@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["krx_agent_analyze", "krx_agent_scan"]
+    },
+    "symbols": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9]{6}$"
+      },
+      "maxItems": 3
+    },
+    "reason": {
+      "type": "string"
+    }
+  },
+  "required": ["mode", "symbols", "reason"]
+}

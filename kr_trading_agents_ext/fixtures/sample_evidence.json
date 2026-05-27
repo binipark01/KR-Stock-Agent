@@ -1,0 +1,69 @@
+﻿{
+  "symbol": "005930",
+  "name": "삼성전자",
+  "as_of_date": "2026-05-27",
+  "collected_at": "2026-05-27T09:30:00+09:00",
+  "source_trace": [
+    "fixture:sample",
+    "kiwoom:flow_snapshot",
+    "kiwoom:symbol_flow_v2",
+    "naver:mobile_stock_news",
+    "theme:leader_scan",
+    "condition:fixture"
+  ],
+  "symbol_flow": {
+    "institution_net_buy_qty": 125000,
+    "foreign_net_buy_qty": 82000,
+    "program_net_buy_qty": 42000,
+    "program_net_buy_amt": 31500000000,
+    "supply_signal": "기관/외국인 동반 순매수"
+  },
+  "flow_snapshot": {
+    "stocks": [
+      {
+        "symbol": "005930",
+        "name": "삼성전자",
+        "basic": {
+          "current_price": 73500,
+          "change_pct": 2.1,
+          "volume": 18500000
+        },
+        "execution_strength": {
+          "execution_strength": 128.4,
+          "accumulated_trading_value": 1360000000000
+        }
+      }
+    ]
+  },
+  "news": [
+    {
+      "title": "삼성전자, AI 반도체 공급 계약 기대감에 강세",
+      "source": "예시뉴스",
+      "datetime": "2026-05-27T08:50:00+09:00"
+    },
+    {
+      "title": "반도체 업황 개선 전망, 대형주 수급 유입",
+      "source": "예시뉴스",
+      "datetime": "2026-05-27T08:10:00+09:00"
+    }
+  ],
+  "theme_context": {
+    "theme_name": "반도체",
+    "leader_rank": 1,
+    "leader_score": 18.5,
+    "money_flow_score": 14.2,
+    "breadth": 6
+  },
+  "condition_result": {
+    "passed": true,
+    "label": "수급+거래대금 통과",
+    "score": 18
+  },
+  "technical": {
+    "close": 73500,
+    "pct_change": 2.1,
+    "ma20_gap": 4.3,
+    "volatility": 3.8
+  },
+  "warnings": []
+}
