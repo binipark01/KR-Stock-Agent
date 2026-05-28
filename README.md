@@ -29,6 +29,29 @@ python -m kr_trading_agents_ext.cli --fixture kr_trading_agents_ext/fixtures/sam
 
 추가 의존성 없이 표준 라이브러리만으로 실행한다.
 
+Windows에서는 아래 스크립트가 포트 정리, `KIWOOM_ENV_FILE`, `PYTHONPATH`, 로그, 헬스체크를 한 번에 처리한다.
+
+```powershell
+.\scripts\restart_web_ui.ps1
+```
+
+기본값:
+
+- URL: `http://127.0.0.1:18765`
+- Kiwoom env: `D:\Agents\stock-research-agent\config\kiwoom.env`
+- Python path: `<repo>\src;<repo>`를 앞에 붙이고 기존 `PYTHONPATH`는 뒤에 보존
+- 로그: `logs\web_ui_18765.log`, `logs\web_ui_18765.err.log`
+
+수동 실행이나 디버깅이 필요하면:
+
+```powershell
+.\scripts\start_web_ui.ps1 -Foreground
+.\scripts\start_web_ui.ps1 -Port 8787 -Restart
+.\scripts\stop_web_ui.ps1
+```
+
+환경변수를 직접 지정해서 실행할 수도 있다.
+
 ```powershell
 $env:KIWOOM_ENV_FILE='D:\Agents\stock-research-agent\config\kiwoom.env'
 $env:KR_TRADING_AGENTS_LLM_MODEL='gpt-5.5'
