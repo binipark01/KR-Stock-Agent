@@ -8,7 +8,7 @@ from typing import Any, Mapping
 from .adapters import build_evidence_from_sources, build_live_evidence
 from .formatters import result_to_dict, result_to_markdown, signal_reason_text, signal_verdict
 from .llm import maybe_enrich_with_llm
-from .llm_pipeline import llm_result_to_markdown, run_llm_analysis, run_llm_candidate_scan, strategy_rows as llm_strategy_rows
+from .llm_pipeline import llm_result_to_markdown, run_llm_analysis, run_llm_candidate_scan, strategy_group_label, strategy_rows as llm_strategy_rows
 from .pipeline import run_analysis
 from .scanner import run_candidate_scan
 from .schemas import AnalysisConfig, EvidenceBundle
@@ -86,6 +86,7 @@ def _short_term_rule_rows(result) -> list[dict[str, Any]]:
     for signal in result.manjoo_strategy_signals:
         rows.append(
             {
+                "group": strategy_group_label(signal.name),
                 "name": signal.name,
                 "verdict": signal_verdict(signal),
                 "score": signal.score,
@@ -100,7 +101,7 @@ def _short_term_rule_rows(result) -> list[dict[str, Any]]:
 
 
 def _short_term_focus(result) -> list[str]:
-    lines = ["## 단기 매매기법별 기준근거"]
+    lines = ["## 매매 기법"]
     for signal in result.manjoo_strategy_signals:
         good = signal_reason_text(signal.triggers[:2], empty="좋은 근거 부족")
         bad = signal_reason_text(signal.risks[:2], empty="없음")

@@ -69,7 +69,9 @@ def run_portfolio_manager(
         task=(
             "최종 UI에 보여줄 판단을 만든다. final_action은 watch/buy_watch/avoid/not_enough_data 중 하나다. "
             "summary는 UI의 '정리' 문단에 그대로 표시되므로 2~4문장의 자연어 코멘트로 쓴다. "
-            "summary에는 source_refs, JSON path, 목록형 나열을 넣지 말고 가격 기준 혼재, 수급 방향, 핵심 기술지표 공백/확증 여부, 주문 지시 배제를 한 문단으로 종합한다. "
+            "summary에는 source_refs, JSON path, 목록형 나열을 넣지 말고 SOR 기준 가격, 수급 방향, 기술 확인 가능/부족 지점, 주문 지시 배제를 한 문단으로 종합한다. "
+            "raw_sections.technical, theme_context, rankings, condition_result에 값이 들어 있으면 빈 섹션이라고 쓰지 않는다. "
+            "이동평균·VWAP·대장주 순위처럼 실제로 없는 하위 항목만 부족하다고 분리한다. "
             "core_evidence/core_risks/strategy_table은 반드시 source_refs 기반이어야 한다. 주문 실행 지시 금지."
         ),
         payload={

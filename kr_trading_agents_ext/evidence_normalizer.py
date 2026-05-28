@@ -35,18 +35,27 @@ def normalize_evidence(evidence: EvidenceBundle, config: AnalysisConfig | None =
     kiwoom_best = evidence.kiwoom_quote.get("best") if isinstance(evidence.kiwoom_quote.get("best"), dict) else {}
     _add_fact(facts, "identity.symbol", "종목코드", evidence.symbol, source="request")
     _add_fact(facts, "identity.name", "종목명", evidence.name, source="request")
+    _add_fact(facts, "data.as_of_date", "기준일", evidence.as_of_date, source="adapter", freshness=evidence.collected_at)
+    _add_fact(facts, "data.collected_at", "수집시각", evidence.collected_at, source="adapter", freshness=evidence.collected_at)
     _add_fact(facts, "quote.kiwoom.sor_price", "Kiwoom SOR 현재가", kiwoom_best.get("current_price"), source="kiwoom:sor_quote", freshness=kiwoom_best.get("collected_at"))
     _add_fact(facts, "quote.kiwoom.sor_change_pct", "Kiwoom SOR 등락률", kiwoom_best.get("change_pct"), source="kiwoom:sor_quote", freshness=kiwoom_best.get("collected_at"))
 
     sf = evidence.symbol_flow if isinstance(evidence.symbol_flow, dict) else {}
-    _add_fact(facts, "flow.program.qty", "프로그램 순매수 수량", sf.get("program_net_buy_qty"), source="kiwoom:symbol_flow")
-    _add_fact(facts, "flow.program.amount", "프로그램 순매수 금액", sf.get("program_net_buy_amt"), source="kiwoom:symbol_flow")
-    _add_fact(facts, "flow.foreign.qty", "외국인 순매수 수량", sf.get("foreign_net_buy_qty"), source="kiwoom:symbol_flow")
-    _add_fact(facts, "flow.foreign.amount", "외국인 순매수 금액", sf.get("foreign_net_buy_amt"), source="kiwoom:symbol_flow")
-    _add_fact(facts, "flow.institution.qty", "기관 순매수 수량", sf.get("institution_net_buy_qty"), source="kiwoom:symbol_flow")
-    _add_fact(facts, "flow.institution.amount", "기관 순매수 금액", sf.get("institution_net_buy_amt"), source="kiwoom:symbol_flow")
-    _add_fact(facts, "flow.individual.qty", "개인 순매수 수량", sf.get("individual_net_buy_qty"), source="kiwoom:symbol_flow")
-    _add_fact(facts, "flow.individual.amount", "개인 순매수 금액", sf.get("individual_net_buy_amt"), source="kiwoom:symbol_flow")
+    sf_freshness = sf.get("collected_at") or evidence.collected_at
+    flow_freshness = sf.get("flow_freshness") if isinstance(sf.get("flow_freshness"), dict) else {}
+
+    def _flow_time(key: str) -> str | None:
+        meta = flow_freshness.get(key) if isinstance(flow_freshness.get(key), dict) else {}
+        return meta.get("time") or meta.get("collected_at") or meta.get("data_date") or sf_freshness
+
+    _add_fact(facts, "flow.program.qty", "프로그램 순매수 수량", sf.get("program_net_buy_qty"), source="kiwoom:symbol_flow", freshness=_flow_time("program"))
+    _add_fact(facts, "flow.program.amount", "프로그램 순매수 금액", sf.get("program_net_buy_amt"), source="kiwoom:symbol_flow", freshness=_flow_time("program"))
+    _add_fact(facts, "flow.foreign.qty", "외국인 순매수 수량", sf.get("foreign_net_buy_qty"), source="kiwoom:symbol_flow", freshness=_flow_time("foreign"))
+    _add_fact(facts, "flow.foreign.amount", "외국인 순매수 금액", sf.get("foreign_net_buy_amt"), source="kiwoom:symbol_flow", freshness=_flow_time("foreign"))
+    _add_fact(facts, "flow.institution.qty", "기관 순매수 수량", sf.get("institution_net_buy_qty"), source="kiwoom:symbol_flow", freshness=_flow_time("institution"))
+    _add_fact(facts, "flow.institution.amount", "기관 순매수 금액", sf.get("institution_net_buy_amt"), source="kiwoom:symbol_flow", freshness=_flow_time("institution"))
+    _add_fact(facts, "flow.individual.qty", "개인 순매수 수량", sf.get("individual_net_buy_qty"), source="kiwoom:symbol_flow", freshness=_flow_time("individual"))
+    _add_fact(facts, "flow.individual.amount", "개인 순매수 금액", sf.get("individual_net_buy_amt"), source="kiwoom:symbol_flow", freshness=_flow_time("individual"))
 
     market_data = {
         "flow_snapshot": evidence.flow_snapshot,
@@ -54,11 +63,13 @@ def normalize_evidence(evidence: EvidenceBundle, config: AnalysisConfig | None =
         "technical": evidence.technical,
         "rankings": evidence.rankings,
     }
-    _add_fact(facts, "market.trading_value", "거래대금", find_first_number(market_data, ["trading_value", "accumulated_trading_value", "accumulatedTradingValue", "거래대금"]), source="kiwoom")
-    _add_fact(facts, "market.volume", "거래량", find_first_number(market_data, ["volume", "trde_qty", "거래량"]), source="kiwoom")
-    _add_fact(facts, "technical.pct_change", "등락률", find_first_number(market_data, ["pct_change", "change_pct", "fluctuationsRatio"]), source="technical/kiwoom")
-    _add_fact(facts, "technical.ma20_gap", "20일선 이격", find_first_number(market_data, ["ma20_gap", "20일선이격"]), source="technical")
-    _add_fact(facts, "technical.breakout", "돌파 신호", find_first_number(market_data, ["breakout", "high_breakout", "전고점돌파"]), source="technical")
+    _add_fact(facts, "market.trading_value", "거래대금", find_first_number(market_data, ["trading_value", "accumulated_trading_value", "accumulatedTradingValue", "거래대금"]), source="kiwoom", freshness=evidence.collected_at)
+    _add_fact(facts, "market.volume", "거래량", find_first_number(market_data, ["volume", "trde_qty", "거래량"]), source="kiwoom", freshness=evidence.collected_at)
+    _add_fact(facts, "technical.pct_change", "등락률", find_first_number(market_data, ["pct_change", "change_pct", "fluctuationsRatio"]), source="technical/kiwoom", freshness=evidence.collected_at)
+    _add_fact(facts, "technical.day_range_position_pct", "당일 가격 위치", find_first_number(market_data, ["day_range_position_pct", "close_position_pct"]), source="technical/kiwoom", freshness=evidence.collected_at)
+    _add_fact(facts, "technical.round_figure_distance_pct", "라운드피겨 거리", find_first_number(market_data, ["round_figure_distance_pct"]), source="technical/kiwoom", freshness=evidence.collected_at)
+    _add_fact(facts, "technical.ma20_gap", "20일선 이격", find_first_number(market_data, ["ma20_gap", "20일선이격"]), source="technical", freshness=evidence.collected_at)
+    _add_fact(facts, "technical.breakout", "돌파 신호", find_first_number(market_data, ["breakout", "high_breakout", "전고점돌파"]), source="technical", freshness=evidence.collected_at)
 
     for idx, item in enumerate(evidence.news[: config.max_news], 1):
         if isinstance(item, dict):
@@ -83,6 +94,11 @@ def normalize_evidence(evidence: EvidenceBundle, config: AnalysisConfig | None =
         "user_request": user_request or "",
         "as_of_date": evidence.as_of_date,
         "collected_at": evidence.collected_at,
+        "price_policy": {
+            "primary_price": "quote.kiwoom.sor_price",
+            "primary_basis": "Kiwoom SOR",
+            "rule": "현재가/등락률 판단은 Kiwoom SOR를 우선하고, ka10066/ka90008 가격은 수급 TR 참조값으로만 사용한다.",
+        },
         "facts": facts,
         "raw_sections": {
             "flow_snapshot": _compact(evidence.flow_snapshot),

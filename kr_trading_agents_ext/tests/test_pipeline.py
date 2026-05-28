@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 from pathlib import Path
@@ -32,8 +32,8 @@ def test_markdown_contains_key_sections() -> None:
     assert "## 최종 판단" in markdown
     assert "## 에이전트별 판단" in markdown
     assert "## 매매기법 매칭" in markdown
-    assert "## 단기 매매기법 매칭" in markdown
-    assert "| 기법 | 판정 | 점수 | 좋은 기준근거 | 나쁜/부족 근거 | 진입 기준 | 무효/청산 |" in markdown
+    assert "## 매매 기법" in markdown
+    assert "| 유형 | 기법 | 판정 | 점수 | 현재 맞는 근거 | 부족/리스크 | 확인할 진입 기준 | 무효/청산 기준 |" in markdown
     assert any(verdict in markdown for verdict in {"좋음", "일부 좋음", "주의", "나쁨", "자료부족"})
     assert "## 매매 시나리오" in markdown
 

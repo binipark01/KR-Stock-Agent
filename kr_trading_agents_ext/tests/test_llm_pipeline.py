@@ -165,7 +165,8 @@ def test_portfolio_summary_prompt_is_ui_comment_style() -> None:
     portfolio_prompt = prompts["portfolio_manager"]
     assert "summary는 UI의 '정리' 문단" in portfolio_prompt
     assert "source_refs, JSON path, 목록형 나열을 넣지 말고" in portfolio_prompt
-    assert "가격 기준 혼재, 수급 방향, 핵심 기술지표 공백" in portfolio_prompt
+    assert "SOR 기준 가격, 수급 방향, 기술 확인 가능/부족 지점" in portfolio_prompt
+    assert "빈 섹션이라고 쓰지 않는다" in portfolio_prompt
 
 
 def test_llm_default_worker_count_is_six_for_parallel_agents(monkeypatch) -> None:
@@ -208,6 +209,7 @@ def test_llm_strategy_rows_have_source_backed_reasons() -> None:
     rows = strategy_rows(result["portfolio_decision"]["strategy_table"])
 
     assert rows[0]["verdict"] in {"좋음", "관망", "나쁨", "자료부족"}
+    assert rows[0]["group"] == "가격 돌파"
     assert "[" in rows[0]["good_reasons"][0]
     assert rows[0]["score"] == "0.64"
 
@@ -218,7 +220,7 @@ def test_llm_result_markdown_contains_llm_sections() -> None:
 
     assert "KR LLM TradingAgents 분석 리포트" in markdown
     assert "## LLM 에이전트별 판단" in markdown
-    assert "## 단기 매매기법별 기준근거" in markdown
+    assert "## 매매 기법" in markdown
     assert "전고점 돌파" in markdown
 
 

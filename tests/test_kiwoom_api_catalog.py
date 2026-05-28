@@ -46,10 +46,19 @@ class KiwoomApiCatalogTest(unittest.TestCase):
             "ka10046": ("체결강도추이시간별요청", "/api/dostk/mrkcond"),
             "ka10063": ("장중투자자별매매요청", "/api/dostk/mrkcond"),
             "ka10066": ("장마감후투자자별매매요청", "/api/dostk/mrkcond"),
+            "ka10059": ("종목별투자자기관별요청", "/api/dostk/stkinfo"),
             "ka10008": ("주식외국인종목별매매동향", "/api/dostk/frgnistt"),
             "ka10009": ("주식기관요청", "/api/dostk/frgnistt"),
             "ka90008": ("종목시간별프로그램매매추이요청", "/api/dostk/mrkcond"),
+            "ka90013": ("종목일별프로그램매매추이요청", "/api/dostk/mrkcond"),
+            "ka90005": ("프로그램매매추이요청 시간대별", "/api/dostk/mrkcond"),
+            "ka90010": ("프로그램매매추이요청 일자별", "/api/dostk/mrkcond"),
             "ka90004": ("종목별프로그램매매현황", "/api/dostk/stkinfo"),
+            "ka10080": ("주식분봉차트조회요청", "/api/dostk/chart"),
+            "ka10081": ("주식일봉차트조회요청", "/api/dostk/chart"),
+            "ka10082": ("주식주봉차트조회요청", "/api/dostk/chart"),
+            "ka10083": ("주식월봉차트조회요청", "/api/dostk/chart"),
+            "ka10094": ("주식년봉차트조회요청", "/api/dostk/chart"),
             "ka10014": ("공매도추이요청", "/api/dostk/shsa"),
             "ka10013": ("신용매매동향요청", "/api/dostk/stkinfo"),
             "ka10068": ("대차거래추이요청", "/api/dostk/slb"),
@@ -84,8 +93,19 @@ class KiwoomApiCatalogTest(unittest.TestCase):
         self.assertIn("updown_incls", get_tr("ka10033").default_body)
         self.assertIn("crd_cnd", get_tr("ka10033").default_body)
         self.assertEqual("2", get_tr("ka10066").default_body["amt_qty_tp"])
+        self.assertEqual("2", get_tr("ka10059").default_body["amt_qty_tp"])
+        self.assertEqual("1", get_tr("ka10059").default_body["unit_tp"])
+        self.assertEqual(("stk_invsr_orgn",), get_tr("ka10059").row_keys)
         self.assertEqual("0", get_tr("ka10099").default_body["mrkt_tp"])
         self.assertEqual(("list",), get_tr("ka10099").row_keys)
+        self.assertEqual(("prm_trde_trnsn",), get_tr("ka90005").row_keys)
+        self.assertEqual(("stk_daly_prm_trde_trnsn",), get_tr("ka90013").row_keys)
+        self.assertEqual("2", get_tr("ka90013").default_body["amt_qty_tp"])
+        self.assertEqual("1", get_tr("ka90005").default_body["min_tic_tp"])
+        self.assertEqual("0", get_tr("ka90010").default_body["min_tic_tp"])
+        self.assertEqual(("stk_min_pole_chart_qry",), get_tr("ka10080").row_keys)
+        self.assertEqual(("stk_dt_pole_chart_qry",), get_tr("ka10081").row_keys)
+        self.assertEqual("5", get_tr("ka10080").default_body["tic_scope"])
 
     def test_order_and_account_apis_are_blocked_by_default(self):
         self.assertEqual("account_readonly", get_tr("kt00001").risk_tier)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -225,3 +227,88 @@ def normalize_realtime_message(message: dict[str, Any], collected_at: str | None
             unknown.update({"event": "unknown", "values": values})
             events.append(unknown)
     return events
+
+
+async def fetch_program_realtime_event_async(
+    client: Any,
+    symbol: Any,
+    *,
+    timeout_seconds: float = 3.0,
+    group_no: str = "91",
+    venue: str = "KRX",
+) -> dict[str, Any]:
+    """WebSocket 0w 종목프로그램매매 event를 1건 수신한다."""
+
+    import websockets
+
+    code, _, _ = split_realtime_item(symbol)
+    if not code:
+        return {}
+    timeout_seconds = max(float(timeout_seconds or 0), 0.1)
+    token = client.get_token()
+    url = getattr(getattr(client, "config", None), "websocket_url", None)
+    if not url:
+        env = getattr(getattr(client, "config", None), "normalized_env", "mock")
+        url = get_websocket_url(env)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    async with websockets.connect(url, ping_interval=None, close_timeout=1) as websocket:
+        await websocket.send(json.dumps({"trnm": "LOGIN", "token": token}, ensure_ascii=False))
+        registered = False
+        while loop.time() < deadline:
+            remaining = max(deadline - loop.time(), 0.1)
+            try:
+                raw = await asyncio.wait_for(websocket.recv(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+            try:
+                message = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                continue
+
+            trnm = str(message.get("trnm") or "")
+            if trnm == "PING":
+                await websocket.send(raw if isinstance(raw, str) else json.dumps(message, ensure_ascii=False))
+                continue
+            if trnm == "LOGIN":
+                if int(message.get("return_code") or 0) != 0:
+                    raise RuntimeError(message.get("return_msg") or "Kiwoom WebSocket LOGIN failed")
+                await websocket.send(
+                    json.dumps(
+                        build_register_message([code], types=["0w"], group_no=group_no, refresh="1", venue=venue),
+                        ensure_ascii=False,
+                    )
+                )
+                registered = True
+                continue
+            if trnm == "REG" and not registered:
+                continue
+
+            for event in normalize_realtime_message(message):
+                if event.get("event") == "program_trading" and event.get("code") == code:
+                    event["realtime"] = True
+                    event["basis"] = "WebSocket 0w"
+                    return event
+    return {}
+
+
+def fetch_program_realtime_event(
+    client: Any,
+    symbol: Any,
+    *,
+    timeout_seconds: float = 3.0,
+    group_no: str = "91",
+    venue: str = "KRX",
+) -> dict[str, Any]:
+    """동기 코드에서 WebSocket 0w 프로그램 수급 1건을 가져온다."""
+
+    return asyncio.run(
+        fetch_program_realtime_event_async(
+            client,
+            symbol,
+            timeout_seconds=timeout_seconds,
+            group_no=group_no,
+            venue=venue,
+        )
+    )

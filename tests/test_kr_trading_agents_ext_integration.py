@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import tempfile
@@ -7,7 +7,8 @@ from pathlib import Path
 
 from src.main import build_response
 from src.request_modes import infer_mode
-from kr_trading_agents_ext.adapters import evidence_from_json
+from kr_trading_agents_ext.adapters import build_evidence_from_sources, evidence_from_json
+from kr_trading_agents_ext.evidence_normalizer import normalize_evidence
 from kr_trading_agents_ext.pipeline import run_analysis
 from kr_trading_agents_ext.llm_client import FakeLLMClient
 from kr_trading_agents_ext.tests.test_llm_pipeline import fake_responses
@@ -47,13 +48,13 @@ class KrTradingAgentsExtIntegrationTests(unittest.TestCase):
         self.assertIn(payload["kr_trading_agents_result"]["portfolio_decision"]["final_action"], {"buy_watch", "watch_to_buy", "watch", "avoid"})
         self.assertEqual(len(payload["kr_trading_agents_result"]["strategy_signals"]), 15)
         self.assertEqual(len(payload["kr_trading_agents_result"]["manjoo_strategy_signals"]), 12)
-        self.assertIn("단기 매매기법 매칭", payload["markdown"])
-        self.assertIn("| 기법 | 판정 | 점수 | 좋은 기준근거 | 나쁜/부족 근거 | 진입 기준 | 무효/청산 |", payload["markdown"])
+        self.assertIn("## 매매 기법", payload["markdown"])
+        self.assertIn("| 유형 | 기법 | 판정 | 점수 | 현재 맞는 근거 | 부족/리스크 | 확인할 진입 기준 | 무효/청산 기준 |", payload["markdown"])
         self.assertEqual(len(payload["short_term_rule_summary"]), 12)
         self.assertIn("verdict", payload["short_term_rule_summary"][0])
         self.assertIn("good_reasons", payload["short_term_rule_summary"][0])
         self.assertIn("bad_or_missing_reasons", payload["short_term_rule_summary"][0])
-        self.assertTrue(any("단기 매매기법별 기준근거" in item for item in payload["focus"]))
+        self.assertTrue(any("## 매매 기법" in item for item in payload["focus"]))
         self.assertIn("markdown", payload)
 
 
@@ -71,6 +72,112 @@ class KrTradingAgentsExtIntegrationTests(unittest.TestCase):
         self.assertEqual(payload["llm_trading_agents_result"]["status"], "ok")
         self.assertEqual(payload["short_term_rule_summary"][0]["score"], "0.64")
         self.assertIn("KR LLM TradingAgents", payload["markdown"])
+
+    def test_adapter_derives_non_empty_context_for_live_like_sources(self):
+        evidence = build_evidence_from_sources(
+            {
+                "symbol": "012450",
+                "name": "한화에어로스페이스",
+                "krx_symbol_flow_snapshot_v2": {
+                    "symbol": "012450",
+                    "requested_date": "20260528",
+                    "collected_at": "2026-05-28T10:15:00+09:00",
+                    "foreign_net_buy_qty": 37125,
+                    "institution_net_buy_qty": -23499,
+                    "program_net_buy_qty": -34825,
+                    "individual_net_buy_qty": 2100,
+                    "raw_evidence": {
+                        "ka10066_qty_row": {"stk_cd": "012450", "stk_nm": "한화에어로스페이스", "cur_prc": "-1244000", "flu_rt": "-0.56"},
+                        "ka90008_row": {"cur_prc": "1244000", "tm": "101500"},
+                    },
+                },
+                "kiwoom_quote": {
+                    "best": {
+                        "venue": "SOR",
+                        "name": "한화에어로스페이스",
+                        "current_price": 1251000,
+                        "change_pct": 0.0,
+                        "open_price": 1276000,
+                        "high_price": 1304000,
+                        "low_price": 1242000,
+                        "base_price": 1251000,
+                        "collected_at": "2026-05-28T10:15:02+09:00",
+                    },
+                    "collected_at": "2026-05-28T10:15:02+09:00",
+                },
+                "news": [{"title": "방산 수출 협력 기대", "source": "news"}],
+            },
+            {},
+            symbols=["012450"],
+        )
+
+        assert evidence is not None
+        self.assertEqual(evidence.as_of_date, "20260528")
+        self.assertEqual(evidence.collected_at, "2026-05-28T10:15:02+09:00")
+        self.assertEqual(evidence.technical["price_basis"], "SOR")
+        self.assertEqual(evidence.technical["current_price"], 1251000)
+        self.assertEqual(evidence.technical["change_pct"], 0.0)
+        self.assertIn("방산", json.dumps(evidence.theme_context, ensure_ascii=False))
+        self.assertEqual(evidence.condition_result["scope"], "single_symbol_derived")
+        self.assertEqual(evidence.rankings["scope"], "single_symbol_context")
+
+        normalized = normalize_evidence(evidence)
+        self.assertNotIn("technical", normalized["missing"])
+        flow_fact = next(item for item in normalized["facts"] if item["id"] == "flow.foreign.qty")
+        self.assertEqual(flow_fact["freshness"], "2026-05-28T10:15:00+09:00")
+        self.assertEqual(normalized["price_policy"]["primary_basis"], "Kiwoom SOR")
+
+    def test_explicit_evidence_is_augmented_before_llm_input(self):
+        explicit = {
+            "symbol": "000880",
+            "name": "한화",
+            "source_trace": ["kiwoom:symbol_flow_v2", "naver:realtime_quote", "naver:mobile_stock_news"],
+            "symbol_flow": {
+                "symbol": "000880",
+                "requested_date": "20260528",
+                "collected_at": "2026-05-28T15:46:00+09:00",
+                "foreign_net_buy_qty": 31670,
+                "institution_net_buy_qty": 643,
+                "program_net_buy_qty": 3938,
+                "individual_net_buy_qty": -66160,
+                "warnings": ["기관 순매수 643주는 materiality threshold 10000주 미만이라 수급 양호 근거로 사용하지 않음"],
+            },
+            "kiwoom_quote": {
+                "best": {
+                    "venue": "SOR",
+                    "current_price": 150800,
+                    "change_pct": 1.75,
+                    "high_price": 160700,
+                    "low_price": 148000,
+                    "base_price": 148200,
+                    "collected_at": "2026-05-28T15:46:02+09:00",
+                },
+                "collected_at": "2026-05-28T15:46:02+09:00",
+            },
+            "news": [{"title": "방산 계열 수주 기대", "source": "news"}],
+            "technical": {},
+            "theme_context": {},
+            "rankings": {},
+            "condition_result": {},
+        }
+        evidence = build_evidence_from_sources({"evidence": explicit}, {})
+
+        assert evidence is not None
+        normalized = normalize_evidence(evidence)
+        self.assertNotIn("technical", normalized["missing"])
+        self.assertNotIn("naver:realtime_quote", normalized["source_trace"])
+        self.assertEqual(normalized["raw_sections"]["technical"]["current_price"], 150800)
+        self.assertTrue(normalized["raw_sections"]["theme_context"])
+        self.assertTrue(normalized["raw_sections"]["rankings"])
+        self.assertTrue(normalized["raw_sections"]["condition_result"])
+        self.assertEqual(normalized["facts"][0]["id"], "identity.symbol")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "evidence.json"
+            path.write_text(json.dumps(explicit, ensure_ascii=False), encoding="utf-8")
+            normalized_from_file = normalize_evidence(evidence_from_json(path))
+        self.assertNotIn("technical", normalized_from_file["missing"])
+        self.assertNotIn("naver:realtime_quote", normalized_from_file["source_trace"])
 
     def test_agent_scan_uses_runtime_candidates(self):
         payload = build_response(

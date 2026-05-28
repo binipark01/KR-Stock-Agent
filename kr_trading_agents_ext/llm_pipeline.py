@@ -219,9 +219,11 @@ def strategy_rows(strategy_table: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for item in strategy_table:
         confidence = item.get("confidence")
+        name = item.get("strategy_name") or item.get("name")
         rows.append(
             {
-                "name": item.get("strategy_name") or item.get("name"),
+                "group": strategy_group_label(str(name or "")),
+                "name": name,
                 "verdict": verdict_to_korean(str(item.get("verdict") or "")),
                 "confidence": confidence,
                 "score": f"{float(confidence):.2f}" if isinstance(confidence, (int, float)) else "-",
@@ -233,6 +235,35 @@ def strategy_rows(strategy_table: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return rows
+
+
+def strategy_group_label(name: str) -> str:
+    text = str(name or "")
+    if any(keyword in text for keyword in ["전고점", "신고가", "라운드", "돌파"]):
+        return "가격 돌파"
+    if "종목선정" in text or "필터" in text:
+        return "기본 필터"
+    if "시장상태" in text or "비중" in text:
+        return "시장 환경"
+    if "장전" in text or "뉴스" in text or "관심종목" in text:
+        return "뉴스"
+    if "수급" in text:
+        return "수급"
+    if "테마" in text or "주도" in text or "짝꿍" in text:
+        return "테마"
+    if "눌림" in text:
+        return "눌림"
+    if "종가" in text or "시간외" in text:
+        return "종가/시간외"
+    if "VI" in text or "상따" in text or "상한가" in text or "광기" in text:
+        return "급등/VI"
+    if "호가" in text or "체결" in text:
+        return "호가/체결"
+    if "낙폭" in text or "낙주" in text or "반등" in text:
+        return "반등"
+    if "신규상장" in text or "공모주" in text:
+        return "신규상장"
+    return "기타"
 
 
 def llm_result_to_markdown(result: dict[str, Any]) -> str:
@@ -285,14 +316,14 @@ def llm_result_to_markdown(result: dict[str, Any]) -> str:
         lines.append(f"| {report.get('agent')} | {report.get('stance')} | {confidence_text} | {str(report.get('summary') or '').replace('|', '/')} |")
 
     lines.append("")
-    lines.append("## 단기 매매기법별 기준근거")
-    lines.append("| 기법 | 판정 | 신뢰도 | 좋은 기준근거 | 나쁜/부족 근거 | 진입 기준 | 무효/청산 |")
-    lines.append("| --- | --- | ---: | --- | --- | --- | --- |")
+    lines.append("## 매매 기법")
+    lines.append("| 유형 | 기법 | 판정 | 신뢰도 | 현재 맞는 근거 | 부족/리스크 | 확인할 진입 기준 | 무효/청산 기준 |")
+    lines.append("| --- | --- | --- | ---: | --- | --- | --- | --- |")
     for row in strategy_rows(portfolio.get("strategy_table") or result.get("strategy_table") or []):
         good = ", ".join(row["good_reasons"][:4]) or "확인 부족"
         bad = ", ".join(row["bad_or_missing_reasons"][:4]) or "없음"
         lines.append(
-            f"| {row.get('name')} | {row.get('verdict')} | {row.get('score')} | "
+            f"| {row.get('group')} | {row.get('name')} | {row.get('verdict')} | {row.get('score')} | "
             f"{good.replace('|', '/')} | {bad.replace('|', '/')} | "
             f"{str(row.get('entry') or '-').replace('|', '/')} | {str(row.get('exit') or '-').replace('|', '/')} |"
         )

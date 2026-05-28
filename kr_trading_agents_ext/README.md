@@ -1,4 +1,4 @@
-﻿# kr_trading_agents_ext
+# kr_trading_agents_ext
 
 기존 `kr-stock-agent` 코드를 수정하지 않고 새 폴더에 추가한 한국장용 TradingAgents식 분석 계층입니다.
 
@@ -46,7 +46,7 @@ kr_trading_agents_ext/
 - 호가/스캘핑
 - 신규상장/공모주
 
-## 단기 매매기법 매칭
+## 매매 기법
 
 공개로 확인 가능한 비법노트/도서 목차 기반 단기매매 원칙을 별도 신호로 평가한다. 이 신호는 주문 지시가 아니라 `EvidenceBundle` 원자료가 출처 기반 단기 매매 조건에 얼마나 맞는지 점수화한다.
 

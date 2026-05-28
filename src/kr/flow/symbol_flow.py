@@ -2,19 +2,22 @@
 
 This module deliberately treats ranking TRs as candidate discovery only. For a
 specific symbol, it validates dated institution/foreign/program flows through
-symbol-level TRs such as ka10009, ka10045 and ka90008.
+symbol-level TRs such as ka10009, ka10045 and ka90013.
 """
 
 from __future__ import annotations
 
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
 try:
     from ..kiwoom.collectors import TRCallResult, call_market_tr
+    from ..kiwoom.realtime import fetch_program_realtime_event
 except ImportError:  # direct script execution via src/main.py
     from kr.kiwoom.collectors import TRCallResult, call_market_tr
+    from kr.kiwoom.realtime import fetch_program_realtime_event
 
 KST = timezone(timedelta(hours=9))
 MATERIAL_QTY = 10_000
@@ -25,6 +28,37 @@ _KA10066_PAGE_CACHE: dict[tuple[str, str, str, str, str], tuple[float, TRCallRes
 
 def today_kst() -> str:
     return datetime.now(KST).strftime("%Y%m%d")
+
+
+def _is_after_close_investor_table_time() -> bool:
+    """ka10066은 장마감후 투자자별 TR이므로 장중 실시간 수급처럼 쓰지 않는다."""
+
+    return datetime.now(KST).time() >= datetime.strptime("15:40:00", "%H:%M:%S").time()
+
+
+def _program_ws_timeout_seconds() -> float:
+    try:
+        return max(float(os.environ.get("KR_STOCK_PROGRAM_WS_TIMEOUT") or "8.0"), 0.1)
+    except ValueError:
+        return 8.0
+
+
+def _program_symbol_venue() -> str:
+    value = str(os.environ.get("KR_STOCK_PROGRAM_SYMBOL_VENUE") or "ALL").strip().upper()
+    if value in {"KRX", "1"}:
+        return "KRX"
+    if value in {"ALL", "SOR", "통합", "3"}:
+        return "ALL"
+    return "NXT"
+
+
+def _program_symbol_code(code: str) -> tuple[str, str]:
+    venue = _program_symbol_venue()
+    if venue == "NXT":
+        return f"{code}_NX", venue
+    if venue == "ALL":
+        return f"{code}_AL", venue
+    return code, venue
 
 
 def _days_before(yyyymmdd: str, days: int) -> str:
@@ -100,6 +134,36 @@ def _market_kind(result: TRCallResult) -> dict[str, Any]:
     }
 
 
+def _first_page_collected_at(call_meta: Mapping[str, Any]) -> str:
+    pages = call_meta.get("pages")
+    if isinstance(pages, list):
+        for page in pages:
+            if isinstance(page, Mapping) and page.get("collected_at"):
+                return str(page.get("collected_at"))
+    return str(call_meta.get("collected_at") or "")
+
+
+def _flow_meta(
+    *,
+    source: str,
+    basis: str,
+    collected_at: str = "",
+    data_date: str = "",
+    time_value: str = "",
+    realtime: bool = False,
+    note: str = "",
+) -> dict[str, Any]:
+    return {
+        "source": source,
+        "basis": basis,
+        "collected_at": collected_at,
+        "data_date": data_date,
+        "time": time_value,
+        "realtime": realtime,
+        "note": note,
+    }
+
+
 def _material(value: int | None, amount: int | None = None) -> bool:
     qty_ok = value is not None and abs(value) >= MATERIAL_QTY
     amt_ok = amount is not None and abs(amount) >= MATERIAL_AMOUNT
@@ -146,12 +210,13 @@ def _current_session_investor_row(
     amt_qty_tp: str,
     max_pages: int = 20,
 ) -> tuple[Mapping[str, Any], dict[str, Any]]:
-    """Find one symbol in ka10066 current-session investor rows.
+    """Find one symbol in ka10066 latest investor rows.
 
     Kiwoom ka10045 currently confirms institution quantity well, but its
     for_daly_nettrde_qty can be 0 even when the after-close investor table has
     non-zero foreign flow. ka10066 exposes both 기관계(orgn) and 외국인
-    (frgnr_invsr) per symbol; call it only for the current session.
+    (frgnr_invsr) per symbol. It is still a REST snapshot row, not a streaming
+    WebSocket feed.
     """
 
     pages: list[dict[str, Any]] = []
@@ -178,6 +243,14 @@ def _current_session_investor_row(
         next_key = result.next_key
 
     return found, {"api_id": "ka10066", "amt_qty_tp": amt_qty_tp, "pages": pages, "rows_seen": rows_seen, "found": bool(found)}
+
+
+def _call_ka10059(client: Any, code: str, requested_date: str, *, amt_qty_tp: str) -> TRCallResult:
+    return call_market_tr(
+        client,
+        "ka10059",
+        {"dt": requested_date, "stk_cd": code, "amt_qty_tp": amt_qty_tp, "trde_tp": "0", "unit_tp": "1"},
+    )
 
 
 def _classify(snapshot: dict[str, Any]) -> str:
@@ -226,12 +299,56 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
     if trend_date:
         data_dates["ka10045"] = trend_date
 
-    program_trend = call_market_tr(client, "ka90008", {"amt_qty_tp": "1", "stk_cd": code, "date": requested_date})
-    calls["program_trend"] = _market_kind(program_trend)
-    program_row = _first_row(program_trend)
-    program_time_value = program_row.get("base_pric_tm") or program_row.get("tm")
+    program_realtime_event: Mapping[str, Any] = {}
+    program_symbol_cd, program_venue = _program_symbol_code(code)
+    program_source_kind = "ka90013"
+
+    if requested_date == today_kst() and str(os.environ.get("KR_STOCK_PROGRAM_USE_WEBSOCKET_0W") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        try:
+            program_realtime_event = fetch_program_realtime_event(
+                client,
+                program_symbol_cd,
+                timeout_seconds=_program_ws_timeout_seconds(),
+                venue=program_venue if program_venue != "ALL" else "SOR",
+            )
+        except Exception as exc:  # pragma: no cover - WebSocket/장중 환경 의존
+            warnings.append(f"프로그램 WebSocket 0w 실시간 수신 실패: {type(exc).__name__}: {exc}")
+
+    if program_realtime_event:
+        program_source_kind = "websocket_0w"
+        calls["program_realtime"] = {
+            "api_id": "websocket_0w",
+            "source": program_realtime_event.get("source"),
+            "source_type": program_realtime_event.get("source_type"),
+            "stk_cd": program_symbol_cd,
+            "venue": program_venue,
+            "collected_at": program_realtime_event.get("collected_at"),
+        }
+        program_row = {
+            "tm": program_realtime_event.get("time"),
+            "cur_prc": program_realtime_event.get("current_price"),
+            "flu_rt": program_realtime_event.get("change_pct"),
+            "prm_sell_amt": program_realtime_event.get("program_sell_amount"),
+            "prm_buy_amt": program_realtime_event.get("program_buy_amount"),
+            "prm_netprps_amt": program_realtime_event.get("program_net_buy_amount"),
+            "prm_sell_qty": program_realtime_event.get("program_sell_quantity"),
+            "prm_buy_qty": program_realtime_event.get("program_buy_quantity"),
+            "prm_netprps_qty": program_realtime_event.get("program_net_buy_quantity"),
+            "stex_tp": program_realtime_event.get("venue") or program_venue,
+            "stk_cd": program_symbol_cd,
+            "source": "websocket_0w",
+        }
+    else:
+        program_trend = call_market_tr(client, "ka90013", {"amt_qty_tp": "2", "stk_cd": program_symbol_cd, "date": requested_date})
+        calls["program_trend"] = {**_market_kind(program_trend), "stk_cd": program_symbol_cd, "venue": program_venue}
+        program_row, program_row_date, program_is_requested = _latest_dated_row(program_trend.rows, requested_date)
+        if program_row_date:
+            data_dates[f"{program_source_kind}_{program_venue.lower()}_date"] = str(program_row_date)
+        if program_row and not program_is_requested:
+            warnings.append(f"ka90013 프로그램 row가 requested_date={requested_date}와 다름: {program_row_date}")
+    program_time_value = program_row.get("tm") or program_row.get("base_pric_tm")
     if program_time_value:
-        data_dates["ka90008_time"] = str(program_time_value)
+        data_dates[f"{program_source_kind}_{program_venue.lower()}_time"] = str(program_time_value)
 
     foreign_trend = call_market_tr(client, "ka10008", {"stk_cd": code})
     calls["foreign_trend"] = _market_kind(foreign_trend)
@@ -239,50 +356,170 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
     if foreign_date:
         data_dates["ka10008"] = foreign_date
 
+    ka10059_qty_row: Mapping[str, Any] = {}
+    ka10059_amt_row: Mapping[str, Any] = {}
+    ka10059_qty_date = ""
+    ka10059_amt_date = ""
+    ka10059_qty_is_requested = False
+    ka10059_amt_is_requested = False
+
+    try:
+        investor_qty = _call_ka10059(client, code, requested_date, amt_qty_tp="2")
+        calls["investor_by_stock_quantity"] = _market_kind(investor_qty)
+        ka10059_qty_row, ka10059_qty_date, ka10059_qty_is_requested = _latest_dated_row(investor_qty.rows, requested_date)
+        if ka10059_qty_date:
+            data_dates["ka10059"] = ka10059_qty_date
+    except Exception as exc:  # pragma: no cover - live API/rate-limit dependent
+        warnings.append(f"ka10059 투자자 수량 조회 실패: {type(exc).__name__}: {exc}")
+
+    try:
+        investor_amt = _call_ka10059(client, code, requested_date, amt_qty_tp="1")
+        calls["investor_by_stock_amount"] = _market_kind(investor_amt)
+        ka10059_amt_row, ka10059_amt_date, ka10059_amt_is_requested = _latest_dated_row(investor_amt.rows, requested_date)
+        if ka10059_amt_date:
+            data_dates["ka10059_amount"] = ka10059_amt_date
+    except Exception as exc:  # pragma: no cover - live API/rate-limit dependent
+        warnings.append(f"ka10059 투자자 금액 조회 실패: {type(exc).__name__}: {exc}")
+
+    if ka10059_qty_row and not ka10059_qty_is_requested:
+        warnings.append(f"ka10059 수량 row가 requested_date={requested_date}와 다름: {ka10059_qty_date}")
+        ka10059_qty_row = {}
+    if ka10059_amt_row and not ka10059_amt_is_requested:
+        warnings.append(f"ka10059 금액 row가 requested_date={requested_date}와 다름: {ka10059_amt_date}")
+        ka10059_amt_row = {}
+
     current_investor_qty_row: Mapping[str, Any] = {}
     current_investor_amt_row: Mapping[str, Any] = {}
-    if requested_date == today_kst():
+    after_close_investor_table = requested_date == today_kst() and _is_after_close_investor_table_time()
+    if not ka10059_qty_row and after_close_investor_table:
         try:
             current_investor_qty_row, qty_call = _current_session_investor_row(client, code, amt_qty_tp="2")
             calls["current_investor_quantity"] = qty_call
             if current_investor_qty_row:
-                data_dates["ka10066"] = "current-session"
+                data_dates["ka10066"] = "after-close"
         except Exception as exc:  # pragma: no cover - live API/rate-limit dependent
-            warnings.append(f"ka10066 현재세션 수량 조회 실패: {type(exc).__name__}: {exc}")
+            warnings.append(f"ka10066 장마감후 투자자 수량 조회 실패: {type(exc).__name__}: {exc}")
         try:
             current_investor_amt_row, amt_call = _current_session_investor_row(client, code, amt_qty_tp="1")
             calls["current_investor_amount"] = amt_call
         except Exception as exc:  # pragma: no cover - live API/rate-limit dependent
-            warnings.append(f"ka10066 현재세션 금액 조회 실패: {type(exc).__name__}: {exc}")
+            warnings.append(f"ka10066 장마감후 투자자 금액 조회 실패: {type(exc).__name__}: {exc}")
+    elif requested_date == today_kst() and not ka10059_qty_row:
+        warnings.append("ka10059 당일 투자자 row가 없어 장중 개별 외국인/기관/개인 수급을 표시하지 않음")
 
-    institution_qty = _to_int(trend_row.get("orgn_daly_nettrde_qty"))
-    foreign_qty = _to_int(trend_row.get("for_daly_nettrde_qty"))
+    institution_qty = _to_int(ka10059_qty_row.get("orgn")) if ka10059_qty_row else _to_int(trend_row.get("orgn_daly_nettrde_qty"))
+    foreign_qty = _to_int(ka10059_qty_row.get("frgnr_invsr")) if ka10059_qty_row else _to_int(trend_row.get("for_daly_nettrde_qty"))
+    current_individual_qty = _to_int(ka10059_qty_row.get("ind_invsr")) if ka10059_qty_row else _to_int(current_investor_qty_row.get("ind_invsr"))
+
     current_institution_qty = _to_int(current_investor_qty_row.get("orgn"))
     current_foreign_qty = _to_int(current_investor_qty_row.get("frgnr_invsr"))
-    current_individual_qty = _to_int(current_investor_qty_row.get("ind_invsr"))
-    if current_institution_qty is not None:
+    if not ka10059_qty_row and current_institution_qty is not None:
         institution_qty = current_institution_qty
-    if current_foreign_qty is not None:
+    if not ka10059_qty_row and current_foreign_qty is not None:
         if foreign_qty == 0 and current_foreign_qty != 0:
             warnings.append(
-                f"ka10045 외국인 일별순매매수량이 0으로 내려왔지만 ka10066 현재세션 외국인={current_foreign_qty}주라 ka10066 값을 사용"
+                f"ka10045 외국인 일별순매매수량이 0으로 내려왔지만 ka10066 장마감후 투자자 row 외국인={current_foreign_qty}주라 ka10066 값을 사용"
             )
         foreign_qty = current_foreign_qty
-    if institution_qty is None:
+
+    intraday_investor_unavailable = requested_date == today_kst() and not ka10059_qty_row and not current_investor_qty_row
+    if institution_qty is None and not intraday_investor_unavailable:
         institution_qty = _to_int(institution_scalar.data.get("orgn_daly_nettrde"))
-    if foreign_qty is None:
+    if foreign_qty is None and not intraday_investor_unavailable:
         foreign_qty = _to_int(institution_scalar.data.get("frgnr_daly_nettrde"))
-    institution_amt = _to_int(current_investor_amt_row.get("orgn"))
-    foreign_amt = _to_int(current_investor_amt_row.get("frgnr_invsr"))
-    individual_amt = _to_int(current_investor_amt_row.get("ind_invsr"))
+
+    institution_amt = _to_int(ka10059_amt_row.get("orgn")) if ka10059_amt_row else _to_int(current_investor_amt_row.get("orgn"))
+    foreign_amt = _to_int(ka10059_amt_row.get("frgnr_invsr")) if ka10059_amt_row else _to_int(current_investor_amt_row.get("frgnr_invsr"))
+    individual_amt = _to_int(ka10059_amt_row.get("ind_invsr")) if ka10059_amt_row else _to_int(current_investor_amt_row.get("ind_invsr"))
+
+    if intraday_investor_unavailable:
+        institution_qty = None
+        foreign_qty = None
+        institution_amt = None
+        foreign_amt = None
+        current_individual_qty = None
+        individual_amt = None
 
     scalar_today = scalar_date == requested_date if scalar_date else False
-    is_today_confirmed = trend_is_requested or scalar_today or bool(current_investor_qty_row)
+    is_today_confirmed = ka10059_qty_is_requested or trend_is_requested or scalar_today or bool(current_investor_qty_row)
     if not is_today_confirmed:
         seen = ", ".join(f"{k}={v}" for k, v in data_dates.items()) or "none"
-        warnings.append(f"requested_date={requested_date} 당일 기관/외인 데이터 미확인; data_dates: {seen}")
+        warnings.append(f"requested_date={requested_date} 당일 기관/외인 데이터 미확정. data_dates: {seen}")
     if institution_qty is not None and abs(institution_qty) < MATERIAL_QTY:
-        warnings.append(f"기관 순매수 {institution_qty}주는 materiality threshold {MATERIAL_QTY}주 미만이라 수급 양호 근거로 사용하지 않음")
+        warnings.append(f"기관 순매매 {institution_qty}주는 materiality threshold {MATERIAL_QTY}주 미만이라 수급 신호 근거로 사용하지 않음")
+
+    investor_qty_collected_at = str(calls.get("investor_by_stock_quantity", {}).get("collected_at") or _first_page_collected_at(calls.get("current_investor_quantity") or {}))
+    investor_amt_collected_at = str(calls.get("investor_by_stock_amount", {}).get("collected_at") or _first_page_collected_at(calls.get("current_investor_amount") or {}))
+    investor_collected_at = investor_qty_collected_at or investor_amt_collected_at or calls.get("institution_trend", {}).get("collected_at", "")
+    program_collected_at = str(
+        calls.get("program_realtime", {}).get("collected_at")
+        or calls.get("program_trend", {}).get("collected_at")
+        or ""
+    )
+
+    if ka10059_qty_row:
+        investor_source = "ka10059"
+        investor_basis = "종목별투자자기관별 당일 row"
+        investor_note = "ka10059 date 기준 개별 외국인/기관/개인 수급"
+    elif current_investor_qty_row:
+        investor_source = "ka10066"
+        investor_basis = "REST 장마감후 투자자 row"
+        investor_note = "ka10066 장마감후 투자자 row 기준이며 장중 실시간 스트리밍 수급은 아님"
+    elif intraday_investor_unavailable:
+        investor_source = ""
+        investor_basis = "장중 개별 투자자 수급 미표시"
+        investor_note = "ka10059 당일 투자자 row가 없어 장중 개별 외국인/기관/개인 수급을 표시하지 않음"
+    else:
+        investor_source = "ka10045" if trend_row else "ka10009"
+        investor_basis = "일별 수급 row"
+        investor_note = "외국인/기관/개인은 Kiwoom REST 조회 기준이며 WebSocket 실시간 스트리밍 수급은 아님"
+
+    investor_data_date = str(data_dates.get("ka10059") or data_dates.get("ka10066") or data_dates.get("ka10045") or data_dates.get("ka10009") or "")
+    if program_realtime_event:
+        program_source = "websocket_0w"
+        program_basis = f"종목시간별프로그램매매 WebSocket 0w {program_venue} event"
+        program_realtime = True
+        program_note = f"프로그램은 {program_symbol_cd} WebSocket 0w 실시간 수신 event 기준"
+    else:
+        program_source = "ka90013"
+        program_basis = f"종목일별프로그램매매추이 REST {program_venue} row"
+        program_realtime = False
+        program_note = f"프로그램은 {program_symbol_cd} ka90013 일별 REST row 기준"
+    flow_freshness = {
+        "program": _flow_meta(
+            source=program_source,
+            basis=program_basis,
+            collected_at=program_collected_at,
+            data_date=requested_date,
+            time_value=str(program_time_value or program_row.get("tm") or ""),
+            realtime=program_realtime,
+            note=program_note,
+        ),
+        "foreign": _flow_meta(
+            source=investor_source,
+            basis=investor_basis,
+            collected_at=investor_collected_at,
+            data_date=investor_data_date,
+            realtime=False,
+            note=investor_note,
+        ),
+        "institution": _flow_meta(
+            source=investor_source,
+            basis=investor_basis,
+            collected_at=investor_collected_at,
+            data_date=investor_data_date,
+            realtime=False,
+            note=investor_note,
+        ),
+        "individual": _flow_meta(
+            source=investor_source if ka10059_qty_row or current_investor_qty_row else "",
+            basis=investor_basis,
+            collected_at=investor_collected_at,
+            data_date=investor_data_date if ka10059_qty_row or current_investor_qty_row else "",
+            realtime=False,
+            note=investor_note,
+        ),
+    }
 
     snapshot: dict[str, Any] = {
         "source": getattr(institution_scalar, "source", "kiwoom"),
@@ -292,6 +529,8 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         "symbol": code,
         "requested_date": requested_date,
         "data_dates": data_dates,
+        "flow_freshness": flow_freshness,
+        "realtime_level": "websocket_0w" if program_realtime_event else "ka90013_symbol_daily_trend",
         "is_today_confirmed": is_today_confirmed,
         "institution_net_buy_qty": institution_qty,
         "institution_net_buy_amt": institution_amt,
@@ -312,7 +551,10 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         "raw_evidence": {
             "ka10009": institution_scalar.data,
             "ka10045_row": dict(trend_row),
-            "ka90008_row": dict(program_row),
+            "ka10059_qty_row": dict(ka10059_qty_row),
+            "ka10059_amt_row": dict(ka10059_amt_row),
+            "ka90013_row": dict(program_row),
+            "websocket_0w_program": dict(program_realtime_event),
             "ka10008_row": dict(foreign_row),
             "ka10066_qty_row": dict(current_investor_qty_row),
             "ka10066_amt_row": dict(current_investor_amt_row),

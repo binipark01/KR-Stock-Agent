@@ -97,7 +97,7 @@
 
 - `kr_trading_agents_ext.pipeline.run_analysis()`가 일반 15개 전략과 함께 단기 매매 12개 신호를 평가한다.
 - JSON 결과에는 `manjoo_strategy_signals`로 들어간다.
-- Markdown 리포트에는 `## 단기 매매기법 매칭` 섹션으로 표시된다.
+- Markdown 리포트에는 `## 매매 기법` 섹션으로 표시된다.
 
 ## 주의
 
