@@ -73,6 +73,26 @@ class CurrentSessionClient(FakeClient):
         return super().post_tr(api_id, endpoint, body, cont_yn, next_key)
 
 
+class PreOpenPreviousSessionClient(CurrentSessionClient):
+    def post_tr(self, api_id, endpoint, body, cont_yn="N", next_key=""):
+        if api_id == "ka10009":
+            self.calls.append((api_id, endpoint, dict(body)))
+            return KiwoomTRResult(
+                data={"date": "20260528", "orgn_daly_nettrde": "-58000", "frgnr_daly_nettrde": "-419000", "return_code": 0, "return_msg": "정상"},
+                status_code=200,
+            )
+        if api_id == "ka10045":
+            self.calls.append((api_id, endpoint, dict(body)))
+            return KiwoomTRResult(
+                data={"stk_orgn_trde_trnsn": [{"dt": "20260528", "orgn_daly_nettrde_qty": "-58000", "for_daly_nettrde_qty": "-419000"}], "return_code": 0, "return_msg": "정상"},
+                status_code=200,
+            )
+        if api_id == "ka10008":
+            self.calls.append((api_id, endpoint, dict(body)))
+            return KiwoomTRResult(data={"stk_frgnr": [{"dt": "20260528", "chg_qty": "-419000"}], "return_code": 0, "return_msg": "정상"}, status_code=200)
+        return super().post_tr(api_id, endpoint, body, cont_yn, next_key)
+
+
 class NoKa10059Client(CurrentSessionClient):
     def post_tr(self, api_id, endpoint, body, cont_yn="N", next_key=""):
         if api_id == "ka10059":
@@ -169,6 +189,7 @@ class KrxSymbolFlowKiwoomTest(unittest.TestCase):
         client = NoKa10059Client()
         with (
             patch("src.kr.flow.symbol_flow.today_kst", return_value="20260528"),
+            patch("src.kr.flow.symbol_flow._is_before_regular_open_time", return_value=False),
             patch("src.kr.flow.symbol_flow._is_after_close_investor_table_time", return_value=False),
             patch("src.kr.flow.symbol_flow.fetch_program_realtime_event", return_value={}),
         ):
@@ -180,6 +201,30 @@ class KrxSymbolFlowKiwoomTest(unittest.TestCase):
         self.assertNotIn("current_investor_quantity", snapshot["calls"])
         self.assertEqual("장중 개별 투자자 수급 미표시", snapshot["flow_freshness"]["foreign"]["basis"])
         self.assertIn("ka10059 당일 투자자 row", "\n".join(snapshot["warnings"]))
+
+    def test_preopen_uses_latest_completed_session_investor_rows(self):
+        client = PreOpenPreviousSessionClient()
+        with (
+            patch("src.kr.flow.symbol_flow.today_kst", return_value="20260529"),
+            patch("src.kr.flow.symbol_flow._is_before_regular_open_time", return_value=True),
+            patch("src.kr.flow.symbol_flow._is_after_close_investor_table_time", return_value=False),
+            patch("src.kr.flow.symbol_flow.fetch_program_realtime_event", return_value={}),
+        ):
+            snapshot = build_krx_symbol_flow_snapshot_v2(client, "005930", as_of_date="20260529")
+
+        self.assertTrue(snapshot["previous_session_fallback"])
+        self.assertTrue(snapshot["is_today_confirmed"])
+        self.assertEqual(-419000, snapshot["foreign_net_buy_qty"])
+        self.assertEqual(-58000, snapshot["institution_net_buy_qty"])
+        self.assertEqual(0, snapshot["individual_net_buy_qty"])
+        self.assertEqual(-126119, snapshot["foreign_net_buy_amt"])
+        self.assertEqual(-17124, snapshot["institution_net_buy_amt"])
+        self.assertEqual(-3800000, snapshot["program_net_buy_qty"])
+        self.assertEqual("20260528", snapshot["flow_freshness"]["program"]["data_date"])
+        self.assertEqual("20260528", snapshot["flow_freshness"]["foreign"]["data_date"])
+        self.assertEqual("ka10059", snapshot["flow_freshness"]["foreign"]["source"])
+        self.assertIn("최신 완료 거래일", snapshot["flow_freshness"]["foreign"]["basis"])
+        self.assertIn("장 시작 전", "\n".join(snapshot["warnings"]))
 
 
 if __name__ == "__main__":

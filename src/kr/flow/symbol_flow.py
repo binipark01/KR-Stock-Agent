@@ -36,6 +36,16 @@ def _is_after_close_investor_table_time() -> bool:
     return datetime.now(KST).time() >= datetime.strptime("15:40:00", "%H:%M:%S").time()
 
 
+def _is_before_regular_open_time() -> bool:
+    """장 시작 전에는 Kiwoom 당일 수급 row가 아직 전일로 내려올 수 있다."""
+
+    return datetime.now(KST).time() < datetime.strptime("09:00:00", "%H:%M:%S").time()
+
+
+def _is_prior_date(row_date: str, requested_date: str) -> bool:
+    return bool(row_date and requested_date and len(row_date) == 8 and len(requested_date) == 8 and row_date < requested_date)
+
+
 def _program_ws_timeout_seconds() -> float:
     try:
         return max(float(os.environ.get("KR_STOCK_PROGRAM_WS_TIMEOUT") or "8.0"), 0.1)
@@ -272,6 +282,9 @@ def _classify(snapshot: dict[str, Any]) -> str:
 
 def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: str | None = None, lookback_days: int = 21) -> dict[str, Any]:
     requested_date = as_of_date or today_kst()
+    current_kst_date = today_kst()
+    allow_previous_session_fallback = requested_date == current_kst_date and _is_before_regular_open_time()
+    previous_session_fallback = False
     code = _clean_code(symbol)
     warnings: list[str] = []
     calls: dict[str, dict[str, Any]] = {}
@@ -316,6 +329,7 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
 
     if program_realtime_event:
         program_source_kind = "websocket_0w"
+        program_row_date = requested_date
         calls["program_realtime"] = {
             "api_id": "websocket_0w",
             "source": program_realtime_event.get("source"),
@@ -345,7 +359,11 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         if program_row_date:
             data_dates[f"{program_source_kind}_{program_venue.lower()}_date"] = str(program_row_date)
         if program_row and not program_is_requested:
-            warnings.append(f"ka90013 프로그램 row가 requested_date={requested_date}와 다름: {program_row_date}")
+            if allow_previous_session_fallback and _is_prior_date(program_row_date, requested_date):
+                previous_session_fallback = True
+                warnings.append(f"장 시작 전이라 requested_date={requested_date} 대신 ka90013 최신 완료 거래일 row={program_row_date}를 사용")
+            else:
+                warnings.append(f"ka90013 프로그램 row가 requested_date={requested_date}와 다름: {program_row_date}")
     program_time_value = program_row.get("tm") or program_row.get("base_pric_tm")
     if program_time_value:
         data_dates[f"{program_source_kind}_{program_venue.lower()}_time"] = str(program_time_value)
@@ -381,16 +399,28 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
     except Exception as exc:  # pragma: no cover - live API/rate-limit dependent
         warnings.append(f"ka10059 투자자 금액 조회 실패: {type(exc).__name__}: {exc}")
 
+    ka10059_qty_latest_session = False
+    ka10059_amt_latest_session = False
     if ka10059_qty_row and not ka10059_qty_is_requested:
-        warnings.append(f"ka10059 수량 row가 requested_date={requested_date}와 다름: {ka10059_qty_date}")
-        ka10059_qty_row = {}
+        if allow_previous_session_fallback and _is_prior_date(ka10059_qty_date, requested_date):
+            previous_session_fallback = True
+            ka10059_qty_latest_session = True
+            warnings.append(f"장 시작 전이라 requested_date={requested_date} 대신 ka10059 수량 최신 완료 거래일 row={ka10059_qty_date}를 사용")
+        else:
+            warnings.append(f"ka10059 수량 row가 requested_date={requested_date}와 다름: {ka10059_qty_date}")
+            ka10059_qty_row = {}
     if ka10059_amt_row and not ka10059_amt_is_requested:
-        warnings.append(f"ka10059 금액 row가 requested_date={requested_date}와 다름: {ka10059_amt_date}")
-        ka10059_amt_row = {}
+        if allow_previous_session_fallback and _is_prior_date(ka10059_amt_date, requested_date):
+            previous_session_fallback = True
+            ka10059_amt_latest_session = True
+            warnings.append(f"장 시작 전이라 requested_date={requested_date} 대신 ka10059 금액 최신 완료 거래일 row={ka10059_amt_date}를 사용")
+        else:
+            warnings.append(f"ka10059 금액 row가 requested_date={requested_date}와 다름: {ka10059_amt_date}")
+            ka10059_amt_row = {}
 
     current_investor_qty_row: Mapping[str, Any] = {}
     current_investor_amt_row: Mapping[str, Any] = {}
-    after_close_investor_table = requested_date == today_kst() and _is_after_close_investor_table_time()
+    after_close_investor_table = requested_date == current_kst_date and _is_after_close_investor_table_time()
     if not ka10059_qty_row and after_close_investor_table:
         try:
             current_investor_qty_row, qty_call = _current_session_investor_row(client, code, amt_qty_tp="2")
@@ -404,7 +434,7 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
             calls["current_investor_amount"] = amt_call
         except Exception as exc:  # pragma: no cover - live API/rate-limit dependent
             warnings.append(f"ka10066 장마감후 투자자 금액 조회 실패: {type(exc).__name__}: {exc}")
-    elif requested_date == today_kst() and not ka10059_qty_row:
+    elif requested_date == current_kst_date and not ka10059_qty_row:
         warnings.append("ka10059 당일 투자자 row가 없어 장중 개별 외국인/기관/개인 수급을 표시하지 않음")
 
     institution_qty = _to_int(ka10059_qty_row.get("orgn")) if ka10059_qty_row else _to_int(trend_row.get("orgn_daly_nettrde_qty"))
@@ -422,7 +452,7 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
             )
         foreign_qty = current_foreign_qty
 
-    intraday_investor_unavailable = requested_date == today_kst() and not ka10059_qty_row and not current_investor_qty_row
+    intraday_investor_unavailable = requested_date == current_kst_date and not ka10059_qty_row and not current_investor_qty_row
     if institution_qty is None and not intraday_investor_unavailable:
         institution_qty = _to_int(institution_scalar.data.get("orgn_daly_nettrde"))
     if foreign_qty is None and not intraday_investor_unavailable:
@@ -441,7 +471,14 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         individual_amt = None
 
     scalar_today = scalar_date == requested_date if scalar_date else False
-    is_today_confirmed = ka10059_qty_is_requested or trend_is_requested or scalar_today or bool(current_investor_qty_row)
+    is_today_confirmed = (
+        ka10059_qty_is_requested
+        or trend_is_requested
+        or scalar_today
+        or bool(current_investor_qty_row)
+        or ka10059_qty_latest_session
+        or ka10059_amt_latest_session
+    )
     if not is_today_confirmed:
         seen = ", ".join(f"{k}={v}" for k, v in data_dates.items()) or "none"
         warnings.append(f"requested_date={requested_date} 당일 기관/외인 데이터 미확정. data_dates: {seen}")
@@ -457,10 +494,15 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         or ""
     )
 
+    investor_data_date = str(data_dates.get("ka10059") or data_dates.get("ka10066") or data_dates.get("ka10045") or data_dates.get("ka10009") or "")
     if ka10059_qty_row:
         investor_source = "ka10059"
-        investor_basis = "종목별투자자기관별 당일 row"
-        investor_note = "ka10059 date 기준 개별 외국인/기관/개인 수급"
+        if ka10059_qty_latest_session or ka10059_amt_latest_session:
+            investor_basis = f"종목별투자자기관별 최신 완료 거래일 row({investor_data_date})"
+            investor_note = f"장 시작 전 최신 완료 거래일 {investor_data_date} ka10059 기준 개별 외국인/기관/개인 수급"
+        else:
+            investor_basis = "종목별투자자기관별 당일 row"
+            investor_note = "ka10059 date 기준 개별 외국인/기관/개인 수급"
     elif current_investor_qty_row:
         investor_source = "ka10066"
         investor_basis = "REST 장마감후 투자자 row"
@@ -474,23 +516,27 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         investor_basis = "일별 수급 row"
         investor_note = "외국인/기관/개인은 Kiwoom REST 조회 기준이며 WebSocket 실시간 스트리밍 수급은 아님"
 
-    investor_data_date = str(data_dates.get("ka10059") or data_dates.get("ka10066") or data_dates.get("ka10045") or data_dates.get("ka10009") or "")
     if program_realtime_event:
+        program_data_date = requested_date
         program_source = "websocket_0w"
         program_basis = f"종목시간별프로그램매매 WebSocket 0w {program_venue} event"
         program_realtime = True
         program_note = f"프로그램은 {program_symbol_cd} WebSocket 0w 실시간 수신 event 기준"
     else:
+        program_data_date = str(program_row_date or requested_date)
         program_source = "ka90013"
-        program_basis = f"종목일별프로그램매매추이 REST {program_venue} row"
+        program_basis = f"종목일별프로그램매매추이 REST {program_venue} row({program_data_date})"
         program_realtime = False
-        program_note = f"프로그램은 {program_symbol_cd} ka90013 일별 REST row 기준"
+        if program_data_date != requested_date and allow_previous_session_fallback:
+            program_note = f"장 시작 전 최신 완료 거래일 {program_data_date} {program_symbol_cd} ka90013 일별 REST row 기준"
+        else:
+            program_note = f"프로그램은 {program_symbol_cd} ka90013 일별 REST row 기준"
     flow_freshness = {
         "program": _flow_meta(
             source=program_source,
             basis=program_basis,
             collected_at=program_collected_at,
-            data_date=requested_date,
+            data_date=program_data_date,
             time_value=str(program_time_value or program_row.get("tm") or ""),
             realtime=program_realtime,
             note=program_note,
@@ -532,6 +578,7 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         "flow_freshness": flow_freshness,
         "realtime_level": "websocket_0w" if program_realtime_event else "ka90013_symbol_daily_trend",
         "is_today_confirmed": is_today_confirmed,
+        "previous_session_fallback": previous_session_fallback,
         "institution_net_buy_qty": institution_qty,
         "institution_net_buy_amt": institution_amt,
         "institution_net_buy_amt_unit": "million_krw" if institution_amt is not None else "",
