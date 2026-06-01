@@ -277,7 +277,7 @@ def build_krx_session_flow_watch_response(report: dict[str, Any]) -> dict[str, A
     focus = format_krx_session_flow_watch_report(report)
     item_count = len(report.get("items", []))
     return {
-        "agent": "stock-research-agent",
+        "agent": "kr-stock-agent",
         "mode": "krx_session_flow_watch",
         "summary": f"KRX NXT/세션 수급 변화 감시: {item_count}개 종목 비교",
         "symbols": [item.get("code") for item in report.get("items", [])],

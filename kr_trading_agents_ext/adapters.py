@@ -1,11 +1,13 @@
 ﻿from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
 from .schemas import EvidenceBundle
+from .context_derivers import ensure_derived_contexts
 from .utils import contains_any, find_first_number, flatten_text, to_number
 
 
@@ -34,6 +36,13 @@ def _first_existing(*values: Any) -> Any:
 
 def _as_mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
 def _news_from_sources(payload: Mapping[str, Any], runtime_context: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -194,6 +203,95 @@ def _theme_memberships(symbol: str, name: str | None = None) -> list[dict[str, A
     return matches
 
 
+def _derive_related_stock_context(symbol: str, name: str | None = None, theme_context: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """기본 테마 유니버스에서 같은 테마/섹터 관련주 후보를 만든다."""
+
+    root = Path(__file__).resolve().parents[1]
+    path = root / "config" / "krx_theme_universe.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {
+            "status": "unavailable",
+            "source": "config/krx_theme_universe.json",
+            "items": [],
+            "notes": ["테마 유니버스 파일을 읽지 못해 관련주 후보를 만들지 못함"],
+        }
+    normalized = str(symbol or "").split(".")[0].strip()
+    stock_name = str(name or "").strip()
+    theme_hints = set()
+    if isinstance(theme_context, Mapping):
+        if theme_context.get("theme_name"):
+            theme_hints.add(str(theme_context.get("theme_name")))
+        for item in theme_context.get("themes") or []:
+            if isinstance(item, Mapping) and item.get("name"):
+                theme_hints.add(str(item.get("name")))
+    matched_themes: list[dict[str, Any]] = []
+    related_by_code: dict[str, dict[str, Any]] = {}
+    for theme in data.get("themes") or []:
+        if not isinstance(theme, Mapping):
+            continue
+        members = [member for member in theme.get("members") or [] if isinstance(member, Mapping)]
+        theme_name = str(theme.get("name") or "")
+        has_target = any(
+            str(member.get("code") or "").strip() == normalized
+            or (stock_name and str(member.get("name") or "").strip() == stock_name)
+            for member in members
+        )
+        if not has_target and theme_hints and theme_name not in theme_hints:
+            continue
+        if not has_target:
+            continue
+        theme_info = {
+            "id": theme.get("id"),
+            "name": theme.get("name"),
+            "parent_theme": theme.get("parent_theme"),
+            "member_count": len(members),
+        }
+        matched_themes.append(theme_info)
+        for member in members:
+            code = str(member.get("code") or "").strip()
+            member_name = str(member.get("name") or "").strip()
+            if not code or code == normalized or (stock_name and member_name == stock_name):
+                continue
+            item = related_by_code.setdefault(
+                code,
+                {
+                    "code": code,
+                    "symbol": code,
+                    "name": member_name or code,
+                    "relationship": "same_theme",
+                    "themes": [],
+                    "parent_themes": [],
+                    "relation_score": 0,
+                    "why_related": [],
+                    "info_gaps": ["현재 관련주 후보는 테마 유니버스 기반이며 개별 실시간 수급/공시는 별도 분석 필요"],
+                },
+            )
+            item["themes"].append(theme.get("name"))
+            if theme.get("parent_theme"):
+                item["parent_themes"].append(theme.get("parent_theme"))
+            item["relation_score"] = len(set(item["themes"])) * 10
+            item["why_related"] = [f"{', '.join(dict.fromkeys(str(v) for v in item['themes'] if v))} 테마를 공유"]
+    items = sorted(related_by_code.values(), key=lambda row: (-int(row.get("relation_score") or 0), row.get("name") or ""))[:12]
+    for item in items:
+        item["themes"] = list(dict.fromkeys(str(v) for v in item.get("themes") or [] if v))
+        item["parent_themes"] = list(dict.fromkeys(str(v) for v in item.get("parent_themes") or [] if v))
+        item["relation_strength"] = "high" if item.get("relation_score", 0) >= 20 else "medium"
+    return {
+        "status": "ok" if items else "no_related_stock_mapping",
+        "source": "config/krx_theme_universe.json",
+        "base_symbol": normalized,
+        "base_name": stock_name,
+        "matched_themes": matched_themes,
+        "items": items,
+        "notes": [
+            "관련주는 같은 테마 유니버스에 포함된 후보이며 매수 우선순위가 아님",
+            *([] if items else ["현재 테마 유니버스에서 같은 테마 관련주를 찾지 못함"]),
+        ],
+    }
+
+
 def _derive_theme_context(symbol: str, name: str | None, news_items: list[dict[str, Any]]) -> dict[str, Any]:
     memberships = _theme_memberships(symbol, name)
     issue_keywords = contains_any(flatten_text({"news": news_items}), ["방산", "반도체", "AI", "전력", "조선", "로봇", "수주", "수출", "실적", "계약"])
@@ -329,6 +427,8 @@ def _augment_evidence(evidence: EvidenceBundle) -> EvidenceBundle:
             evidence.kiwoom_quote.get("collected_at") if isinstance(evidence.kiwoom_quote, Mapping) else None,
             evidence.symbol_flow.get("collected_at") if isinstance(evidence.symbol_flow, Mapping) else None,
             evidence.flow_snapshot.get("collected_at") if isinstance(evidence.flow_snapshot, Mapping) else None,
+            evidence.market_context.get("collected_at") if isinstance(evidence.market_context, Mapping) else None,
+            evidence.global_macro_context.get("collected_at") if isinstance(evidence.global_macro_context, Mapping) else None,
             _now_kst_iso(),
         )
     if not evidence.as_of_date:
@@ -349,6 +449,10 @@ def _augment_evidence(evidence: EvidenceBundle) -> EvidenceBundle:
         evidence.theme_context = _derive_theme_context(evidence.symbol, evidence.name, evidence.news)
         if evidence.theme_context:
             derived_trace.append("derived:theme_context")
+    if not evidence.related_stock_context:
+        evidence.related_stock_context = _derive_related_stock_context(evidence.symbol, evidence.name, evidence.theme_context)
+        if evidence.related_stock_context:
+            derived_trace.append("derived:related_stock_context")
     if not evidence.condition_result:
         evidence.condition_result = _derive_condition_result(
             symbol=evidence.symbol,
@@ -370,7 +474,8 @@ def _augment_evidence(evidence: EvidenceBundle) -> EvidenceBundle:
         )
         if evidence.rankings:
             derived_trace.append("derived:rankings_context")
-    evidence.source_trace = _sanitize_source_trace([*evidence.source_trace, *derived_trace])
+    evidence, context_trace = ensure_derived_contexts(evidence)
+    evidence.source_trace = _sanitize_source_trace([*evidence.source_trace, *derived_trace, *context_trace])
     evidence.warnings = list(dict.fromkeys(str(item) for item in evidence.warnings))
     return evidence
 
@@ -405,6 +510,28 @@ def build_evidence_from_sources(
     theme_context = _as_mapping(_first_existing(payload.get("theme_context"), runtime_context.get("theme_context"), payload.get("krx_theme_leader_scan"), runtime_context.get("krx_theme_leader_scan")))
     condition_result = _as_mapping(_first_existing(payload.get("condition_result"), runtime_context.get("condition_result"), payload.get("krx_condition_scan_report"), runtime_context.get("krx_condition_scan_report")))
     rankings = _as_mapping(_first_existing(payload.get("rankings"), runtime_context.get("rankings"), payload.get("krx_flow_rank_scan"), runtime_context.get("krx_flow_rank_scan")))
+    market_context = _as_mapping(_first_existing(payload.get("market_context"), runtime_context.get("market_context"), payload.get("krx_market_context"), runtime_context.get("krx_market_context")))
+    global_macro_context = _as_mapping(
+        _first_existing(
+            payload.get("global_macro_context"),
+            runtime_context.get("global_macro_context"),
+            payload.get("macro_context"),
+            runtime_context.get("macro_context"),
+            payload.get("overseas_market_context"),
+            runtime_context.get("overseas_market_context"),
+            payload.get("krx_global_macro_context"),
+            runtime_context.get("krx_global_macro_context"),
+        )
+    )
+    disclosure_context = _as_mapping(_first_existing(payload.get("disclosure_context"), runtime_context.get("disclosure_context"), payload.get("dart_context"), runtime_context.get("dart_context"), payload.get("krx_disclosure_context"), runtime_context.get("krx_disclosure_context")))
+    liquidity_context = _as_mapping(_first_existing(payload.get("liquidity_context"), runtime_context.get("liquidity_context"), payload.get("execution_liquidity_context"), runtime_context.get("execution_liquidity_context")))
+    catalyst_context = _as_mapping(_first_existing(payload.get("catalyst_context"), runtime_context.get("catalyst_context"), payload.get("news_catalyst_context"), runtime_context.get("news_catalyst_context")))
+    fundamental_context = _as_mapping(_first_existing(payload.get("fundamental_context"), runtime_context.get("fundamental_context"), payload.get("financial_context"), runtime_context.get("financial_context"), payload.get("finance_context"), runtime_context.get("finance_context")))
+    overhang_context = _as_mapping(_first_existing(payload.get("overhang_context"), runtime_context.get("overhang_context"), payload.get("supply_overhang_context"), runtime_context.get("supply_overhang_context")))
+    relative_strength_context = _as_mapping(_first_existing(payload.get("relative_strength_context"), runtime_context.get("relative_strength_context"), payload.get("relative_context"), runtime_context.get("relative_context")))
+    after_hours_context = _as_mapping(_first_existing(payload.get("after_hours_context"), runtime_context.get("after_hours_context"), payload.get("session_after_hours_context"), runtime_context.get("session_after_hours_context")))
+    memory_context = _as_mapping(_first_existing(payload.get("memory_context"), runtime_context.get("memory_context"), payload.get("history_context"), runtime_context.get("history_context")))
+    related_stock_context = _as_mapping(_first_existing(payload.get("related_stock_context"), runtime_context.get("related_stock_context"), payload.get("peer_context"), runtime_context.get("peer_context"), payload.get("related_stocks_context"), runtime_context.get("related_stocks_context")))
     technical = _as_mapping(_first_existing(payload.get("technical"), runtime_context.get("technical")))
     integration = _as_mapping(_first_existing(payload.get("integration"), runtime_context.get("integration")))
     kiwoom_quote = _as_mapping(
@@ -418,7 +545,7 @@ def build_evidence_from_sources(
     quote: dict[str, Any] = {}
     news = _news_from_sources(payload, runtime_context)
 
-    has_source_data = any([report, symbol_flow, flow_snapshot, theme_context, condition_result, rankings, technical, news, kiwoom_quote])
+    has_source_data = any([report, symbol_flow, flow_snapshot, theme_context, condition_result, rankings, market_context, global_macro_context, disclosure_context, liquidity_context, catalyst_context, fundamental_context, overhang_context, relative_strength_context, after_hours_context, memory_context, related_stock_context, technical, news, kiwoom_quote])
     symbol = _first_existing(
         payload.get("symbol"),
         report.get("symbol"),
@@ -440,6 +567,15 @@ def build_evidence_from_sources(
         kiwoom_quote.get("collected_at"),
         symbol_flow.get("collected_at"),
         flow_snapshot.get("collected_at"),
+        market_context.get("collected_at"),
+        global_macro_context.get("collected_at"),
+        disclosure_context.get("collected_at"),
+        liquidity_context.get("collected_at"),
+        catalyst_context.get("collected_at"),
+        fundamental_context.get("collected_at"),
+        overhang_context.get("collected_at"),
+        relative_strength_context.get("collected_at"),
+        after_hours_context.get("collected_at"),
         _now_kst_iso(),
     )
     as_of_date = _first_existing(payload.get("as_of_date"), runtime_context.get("as_of_date"), symbol_flow.get("requested_date"), _today_kst())
@@ -448,12 +584,16 @@ def build_evidence_from_sources(
     derived_theme_context = False
     derived_condition_result = False
     derived_rankings = False
+    derived_related_stock_context = False
     if not technical:
         technical = _derive_technical(symbol_flow=symbol_flow, flow_snapshot=flow_snapshot, kiwoom_quote=kiwoom_quote)
         derived_technical = bool(technical)
     if not theme_context:
         theme_context = _derive_theme_context(str(symbol), str(name) if name else None, news)
         derived_theme_context = bool(theme_context)
+    if not related_stock_context:
+        related_stock_context = _derive_related_stock_context(str(symbol), str(name) if name else None, theme_context)
+        derived_related_stock_context = bool(related_stock_context)
     if not condition_result:
         condition_result = _derive_condition_result(
             symbol=str(symbol),
@@ -475,7 +615,7 @@ def build_evidence_from_sources(
         derived_rankings = bool(rankings)
 
     warnings = []
-    for source in [payload, runtime_context, report, symbol_flow, flow_snapshot]:
+    for source in [payload, runtime_context, report, symbol_flow, flow_snapshot, market_context, global_macro_context, disclosure_context, liquidity_context, catalyst_context, fundamental_context, overhang_context, relative_strength_context, after_hours_context, memory_context, related_stock_context]:
         value = source.get("warnings") if isinstance(source, Mapping) else None
         if isinstance(value, list):
             warnings.extend(str(item) for item in value)
@@ -487,11 +627,23 @@ def build_evidence_from_sources(
         *("krx_symbol_flow_snapshot_v2" for _ in [0] if symbol_flow),
         *("krx_flow_snapshot" for _ in [0] if flow_snapshot),
         *("derived:theme_context" for _ in [0] if derived_theme_context),
+        *("derived:related_stock_context" for _ in [0] if derived_related_stock_context),
         *("krx_theme_leader_scan" for _ in [0] if theme_context and not derived_theme_context),
         *("derived:condition_result" for _ in [0] if derived_condition_result),
         *("krx_condition_scan_report" for _ in [0] if condition_result and not derived_condition_result),
         *("derived:rankings_context" for _ in [0] if derived_rankings),
         *("krx_flow_rank_scan" for _ in [0] if rankings and not derived_rankings),
+        *("kiwoom:market_context" for _ in [0] if market_context),
+        *("global:macro_context" for _ in [0] if global_macro_context),
+        *("disclosure:context" for _ in [0] if disclosure_context),
+        *("liquidity:context" for _ in [0] if liquidity_context),
+        *("catalyst:context" for _ in [0] if catalyst_context),
+        *("fundamental:context" for _ in [0] if fundamental_context),
+        *("overhang:context" for _ in [0] if overhang_context),
+        *("relative_strength:context" for _ in [0] if relative_strength_context),
+        *("after_hours:context" for _ in [0] if after_hours_context),
+        *("memory:context" for _ in [0] if memory_context),
+        *("related_stock:context" for _ in [0] if related_stock_context and not derived_related_stock_context),
         *("derived:technical" for _ in [0] if derived_technical),
         *("naver_stock_news" for _ in [0] if news),
         *("kiwoom_venue_quote" for _ in [0] if kiwoom_quote),
@@ -505,6 +657,17 @@ def build_evidence_from_sources(
         flow_snapshot=flow_snapshot,
         symbol_flow=symbol_flow,
         rankings=rankings,
+        market_context=market_context,
+        global_macro_context=global_macro_context,
+        disclosure_context=disclosure_context,
+        liquidity_context=liquidity_context,
+        catalyst_context=catalyst_context,
+        fundamental_context=fundamental_context,
+        overhang_context=overhang_context,
+        relative_strength_context=relative_strength_context,
+        after_hours_context=after_hours_context,
+        memory_context=memory_context,
+        related_stock_context=related_stock_context,
         news=news,
         integration=integration,
         kiwoom_quote=kiwoom_quote,
@@ -522,6 +685,8 @@ def build_live_evidence(
     *,
     client: Any | None = None,
     include_rankings: bool = False,
+    include_market_context: bool = True,
+    include_global_macro: bool | None = None,
     include_theme: bool = False,
     include_condition: bool = False,
     max_news: int = 5,
@@ -539,6 +704,17 @@ def build_live_evidence(
     flow_snapshot: dict[str, Any] = {}
     symbol_flow: dict[str, Any] = {}
     rankings: dict[str, Any] = {}
+    market_context: dict[str, Any] = {}
+    global_macro_context: dict[str, Any] = {}
+    disclosure_context: dict[str, Any] = {}
+    liquidity_context: dict[str, Any] = {}
+    catalyst_context: dict[str, Any] = {}
+    fundamental_context: dict[str, Any] = {}
+    overhang_context: dict[str, Any] = {}
+    relative_strength_context: dict[str, Any] = {}
+    after_hours_context: dict[str, Any] = {}
+    memory_context: dict[str, Any] = {}
+    related_stock_context: dict[str, Any] = {}
     news_items: list[dict[str, Any]] = []
     integration: dict[str, Any] = {}
     kiwoom_quote: dict[str, Any] = {}
@@ -605,6 +781,31 @@ def build_live_evidence(
             except Exception as exc:  # pragma: no cover
                 warnings.append(f"Kiwoom 랭킹 스캔 실패: {exc}")
 
+        if include_market_context:
+            try:
+                from src.kr.market.context import build_krx_market_context
+
+                market_context = build_krx_market_context(client)
+                source_trace.append("kiwoom:market_context")
+                for warning in market_context.get("warnings") or []:
+                    warnings.append(str(warning))
+            except Exception as exc:  # pragma: no cover
+                warnings.append(f"Kiwoom 시장 컨텍스트 실패: {exc}")
+
+    if include_global_macro is None:
+        include_global_macro = _env_bool("KR_TRADING_AGENTS_INCLUDE_GLOBAL_MACRO", default=False)
+    if include_global_macro:
+        try:
+            from src.kr.market.global_context import build_global_macro_context
+
+            global_macro_context = build_global_macro_context()
+            if global_macro_context.get("instruments"):
+                source_trace.append("global:macro_context")
+            for warning in global_macro_context.get("warnings") or []:
+                warnings.append(str(warning))
+        except Exception as exc:  # pragma: no cover - 외부 네트워크 의존
+            warnings.append(f"해외/매크로 컨텍스트 실패: {exc}")
+
     if max_news > 0:
         try:
             from src.kr.news.symbol_supply_news import fetch_naver_stock_news
@@ -638,7 +839,34 @@ def build_live_evidence(
         name = ((first_stock.get("basic") or {}).get("name") or first_stock.get("name")) if isinstance(first_stock, dict) else None
     except Exception:
         name = None
-    collected_at = _first_existing(kiwoom_quote.get("collected_at"), symbol_flow.get("collected_at"), flow_snapshot.get("collected_at"), _now_kst_iso())
+    if _env_bool("KR_TRADING_AGENTS_ENABLE_OPENDART", default=True):
+        try:
+            from src.kr.disclosure.opendart import build_opendart_context
+
+            dart_context = build_opendart_context(symbol, name=name)
+            if dart_context.get("status") != "api_key_missing":
+                source_trace.append("opendart:context")
+            disclosure_context = dict(dart_context.get("disclosure_context") or {})
+            if dart_context.get("fundamental_context"):
+                fundamental_context = dict(dart_context.get("fundamental_context") or {})
+            if dart_context.get("overhang_context"):
+                overhang_context = dict(dart_context.get("overhang_context") or {})
+            for warning in dart_context.get("warnings") or []:
+                warnings.append(str(warning))
+        except Exception as exc:  # pragma: no cover - 외부 API/환경 의존
+            warnings.append(f"OpenDART 컨텍스트 실패: {exc}")
+
+    collected_at = _first_existing(
+        kiwoom_quote.get("collected_at"),
+        symbol_flow.get("collected_at"),
+        flow_snapshot.get("collected_at"),
+        market_context.get("collected_at"),
+        global_macro_context.get("collected_at"),
+        disclosure_context.get("collected_at"),
+        fundamental_context.get("collected_at"),
+        overhang_context.get("collected_at"),
+        _now_kst_iso(),
+    )
     as_of_date = _first_existing(symbol_flow.get("requested_date"), _today_kst())
     technical = _derive_technical(symbol_flow=symbol_flow, flow_snapshot=flow_snapshot, kiwoom_quote=kiwoom_quote)
     if chart_bundle:
@@ -657,6 +885,9 @@ def build_live_evidence(
         theme_context = _derive_theme_context(symbol, name, news_items)
         if theme_context:
             source_trace.append("derived:theme_context")
+    related_stock_context = _derive_related_stock_context(symbol, name, theme_context)
+    if related_stock_context:
+        source_trace.append("derived:related_stock_context")
     if not condition_result:
         condition_result = _derive_condition_result(
             symbol=symbol,
@@ -686,6 +917,17 @@ def build_live_evidence(
         flow_snapshot=flow_snapshot,
         symbol_flow=symbol_flow,
         rankings=rankings,
+        market_context=market_context,
+        global_macro_context=global_macro_context,
+        disclosure_context=disclosure_context,
+        liquidity_context=liquidity_context,
+        catalyst_context=catalyst_context,
+        fundamental_context=fundamental_context,
+        overhang_context=overhang_context,
+        relative_strength_context=relative_strength_context,
+        after_hours_context=after_hours_context,
+        memory_context=memory_context,
+        related_stock_context=related_stock_context,
         news=news_items,
         integration=integration,
         kiwoom_quote=kiwoom_quote,

@@ -171,6 +171,29 @@ class SearchRouterTests(unittest.TestCase):
         self.assertTrue(use_shell)
         self.assertIn("custom-model", command)
 
+    def test_llm_router_model_can_be_overridden_from_runtime_context(self):
+        with patch("src.kr.search_router.shutil.which", return_value="C:\\bin\\codex.cmd"), patch(
+            "src.kr.search_router.os.name",
+            "nt",
+        ), patch.dict("src.kr.search_router.os.environ", {"KR_STOCK_AGENT_LLM_ROUTER_MODEL": "env-model"}, clear=True):
+            command, use_shell = _llm_router_command("gpt-5.3-codex-spark")
+
+        self.assertIsInstance(command, str)
+        self.assertTrue(use_shell)
+        self.assertIn("gpt-5.3-codex-spark", command)
+        self.assertNotIn("env-model", command)
+
+    def test_llm_router_reasoning_effort_can_be_overridden_from_runtime_context(self):
+        with patch("src.kr.search_router.shutil.which", return_value="C:\\bin\\codex.cmd"), patch(
+            "src.kr.search_router.os.name",
+            "nt",
+        ), patch.dict("src.kr.search_router.os.environ", {}, clear=True):
+            command, use_shell = _llm_router_command("gpt-5.5", "high")
+
+        self.assertIsInstance(command, str)
+        self.assertTrue(use_shell)
+        self.assertIn('model_reasoning_effort=\\"high\\"', command)
+
 
 if __name__ == "__main__":
     unittest.main()

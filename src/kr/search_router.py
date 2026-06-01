@@ -310,6 +310,11 @@ def _router_reasoning_effort() -> str:
     ).strip()
 
 
+def _safe_reasoning_effort(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in {"minimal", "low", "medium", "high"} else ""
+
+
 def _router_service_tier() -> str | None:
     explicit = os.environ.get("KR_STOCK_AGENT_LLM_ROUTER_SERVICE_TIER")
     if explicit is None:
@@ -354,21 +359,29 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _llm_router_command() -> tuple[str | list[str] | None, bool]:
+_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,79}$")
+
+
+def _safe_model_name(value: Any) -> str:
+    text = str(value or "").strip()
+    return text if _MODEL_NAME_RE.match(text) else ""
+
+
+def _llm_router_command(model: str | None = None, reasoning_effort: str | None = None) -> tuple[str | list[str] | None, bool]:
     command = os.environ.get("KR_STOCK_AGENT_LLM_ROUTER_CMD") or os.environ.get("KR_TRADING_AGENTS_LLM_CMD")
     if command:
         return command, True
     codex = shutil.which("codex")
     if not codex:
         return None, False
-    model = os.environ.get("KR_STOCK_AGENT_LLM_ROUTER_MODEL", "gpt-5.5")
+    model = _safe_model_name(model) or os.environ.get("KR_STOCK_AGENT_LLM_ROUTER_MODEL", "gpt-5.5")
     command = [
         codex,
         "exec",
         "--model",
         model,
         "-c",
-        f'model_reasoning_effort="{_router_reasoning_effort()}"',
+        f'model_reasoning_effort="{_safe_reasoning_effort(reasoning_effort) or _router_reasoning_effort()}"',
         "--sandbox",
         "read-only",
         "--skip-git-repo-check",
@@ -398,10 +411,12 @@ def _call_llm_router(
     candidates: list[dict[str, Any]],
     *,
     requested_mode: str = "auto",
+    model: str | None = None,
+    reasoning_effort: str | None = None,
     timeout: int | None = None,
     warnings: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    command, use_shell = _llm_router_command()
+    command, use_shell = _llm_router_command(model, reasoning_effort)
     if not command:
         if warnings is not None:
             warnings.append("LLM 라우터 명령을 찾지 못해 fallback 라우팅 사용")
@@ -540,7 +555,16 @@ def resolve_search_route(
     llm_decision = None
     if not symbols and llm_enabled:
         llm_attempted = True
-        llm_decision = _call_llm_router(query, candidates, requested_mode=requested_mode, warnings=warnings)
+        router_model = runtime_context.get("llm_router_model") or runtime_context.get("llm_model")
+        router_effort = runtime_context.get("llm_router_reasoning_effort") or runtime_context.get("llm_reasoning_effort")
+        llm_decision = _call_llm_router(
+            query,
+            candidates,
+            requested_mode=requested_mode,
+            model=router_model,
+            reasoning_effort=router_effort,
+            warnings=warnings,
+        )
 
     if llm_decision:
         selected_mode = llm_decision["mode"]

@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +24,25 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18765
 JOB_TTL_SECONDS = 60 * 30
 JOB_POLL_INTERVAL_SECONDS = 1.0
+KST = timezone(timedelta(hours=9))
+KNOWN_KRX_CLOSED_DATES = {
+    "20260101",
+    "20260216",
+    "20260217",
+    "20260218",
+    "20260302",
+    "20260501",
+    "20260505",
+    "20260525",
+    "20260603",
+    "20260817",
+    "20260924",
+    "20260925",
+    "20261005",
+    "20261009",
+    "20261225",
+    "20261231",
+}
 
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
@@ -57,6 +77,31 @@ def _normalize_chart_daily_scope(value: Any, default: str = "1") -> str:
 def _normalize_chart_venue(value: Any, default: str = "SOR") -> str:
     text = str(value or default).strip().upper()
     return text if text in {"SOR", "NXT", "KRX"} else default
+
+
+_LLM_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,79}$")
+
+
+def _normalize_llm_model(value: Any) -> str:
+    text = str(value or "").strip()
+    return text if _LLM_MODEL_RE.match(text) else ""
+
+
+def _normalize_llm_reasoning_effort(value: Any, default: str = "low") -> str:
+    text = str(value or default).strip().lower()
+    return text if text in {"minimal", "low", "medium", "high"} else default
+
+
+def _normalize_as_of_date(value: Any) -> str:
+    text = str(value or "").strip()
+    digits = re.sub(r"\D", "", text)
+    if len(digits) != 8:
+        raise ValueError("수급 기준일은 YYYYMMDD 또는 YYYY-MM-DD 형식이어야 합니다.")
+    try:
+        datetime.strptime(digits, "%Y%m%d")
+    except ValueError as exc:
+        raise ValueError("유효한 수급 기준일을 입력해야 합니다.") from exc
+    return digits
 
 
 def _to_number(value: Any) -> float | None:
@@ -403,12 +448,6 @@ def _supply_item(
     if zero_is_missing and qty == 0:
         qty = None
         notes.append("원자료 0 → 재확인 필요")
-    if freshness:
-        note = str(freshness.get("note") or "").strip()
-        if note:
-            notes.append(note)
-        if freshness.get("realtime") is False:
-            notes.append("실시간 스트리밍 아님 · REST 재조회 기준")
     amount_won = _amount_to_won(amount, unit=amount_unit)
     estimated = False
     if amount_won is None and qty not in (None, 0) and estimate_price:
@@ -584,6 +623,126 @@ def build_chart_live_payload(symbol: Any, *, minute_scope: Any = "5", daily_scop
     }
 
 
+def build_supply_history_payload(symbol: Any, as_of_date: Any) -> dict[str, Any]:
+    """UI 수급 상세에서 특정 거래일의 개별종목 수급만 빠르게 조회한다."""
+
+    clean_symbol = _clean_chart_symbol(symbol)
+    if not re.fullmatch(r"\d{6}", clean_symbol or ""):
+        raise ValueError("6자리 종목코드가 필요합니다.")
+    requested_date = _normalize_as_of_date(as_of_date)
+    try:
+        from .kr.kiwoom.client import build_kiwoom_data_client
+        from .kr.flow.symbol_flow import build_krx_symbol_flow_snapshot_v2
+    except ImportError:  # direct script execution
+        from kr.kiwoom.client import build_kiwoom_data_client
+        from kr.flow.symbol_flow import build_krx_symbol_flow_snapshot_v2
+
+    client = build_kiwoom_data_client()
+    snapshot = build_krx_symbol_flow_snapshot_v2(client, clean_symbol, as_of_date=requested_date)
+    evidence = {
+        "symbol": clean_symbol,
+        "symbol_flow": snapshot,
+        "collected_at": snapshot.get("collected_at"),
+    }
+    return {
+        "ok": True,
+        "symbol": clean_symbol,
+        "as_of_date": requested_date,
+        "requested_date": snapshot.get("requested_date") or requested_date,
+        "data_dates": snapshot.get("data_dates") or {},
+        "supply_signal": snapshot.get("supply_signal"),
+        "supply_summary": build_supply_summary(evidence),
+        "warnings": list(snapshot.get("warnings") or []),
+        "source": "kiwoom_symbol_flow_v2",
+    }
+
+
+def _recent_krx_business_dates(days: Any = 14) -> list[str]:
+    try:
+        span = max(1, min(31, int(days)))
+    except (TypeError, ValueError):
+        span = 14
+    today = datetime.now(KST).date()
+    target_count = sum(1 for offset in range(span) if (today - timedelta(days=offset)).weekday() < 5)
+    dates: list[str] = []
+    offset = 0
+    max_offset = max(span + 14, 45)
+    while len(dates) < target_count and offset < max_offset:
+        day = today - timedelta(days=offset)
+        ymd = day.strftime("%Y%m%d")
+        if _is_krx_business_date(ymd):
+            dates.append(ymd)
+        offset += 1
+    return dates
+
+
+def _is_krx_business_date(value: str) -> bool:
+    try:
+        day = datetime.strptime(value, "%Y%m%d")
+    except ValueError:
+        return False
+    if day.weekday() >= 5:
+        return False
+    return value not in KNOWN_KRX_CLOSED_DATES
+
+
+def build_supply_recent_payload(symbol: Any, *, days: Any = 14) -> dict[str, Any]:
+    """UI에서 최근 2주 영업일 수급을 한 번에 확인한다."""
+
+    clean_symbol = _clean_chart_symbol(symbol)
+    if not re.fullmatch(r"\d{6}", clean_symbol or ""):
+        raise ValueError("6자리 종목코드가 필요합니다.")
+    try:
+        from .kr.kiwoom.client import build_kiwoom_data_client
+        from .kr.flow.symbol_flow import build_krx_symbol_flow_snapshot_v2
+    except ImportError:  # direct script execution
+        from kr.kiwoom.client import build_kiwoom_data_client
+        from kr.flow.symbol_flow import build_krx_symbol_flow_snapshot_v2
+
+    client = build_kiwoom_data_client()
+    items: list[dict[str, Any]] = []
+    recent_dates = _recent_krx_business_dates(days)
+    for as_of_date in recent_dates:
+        try:
+            snapshot = build_krx_symbol_flow_snapshot_v2(client, clean_symbol, as_of_date=as_of_date)
+            evidence = {
+                "symbol": clean_symbol,
+                "symbol_flow": snapshot,
+                "collected_at": snapshot.get("collected_at"),
+            }
+            items.append(
+                {
+                    "ok": True,
+                    "symbol": clean_symbol,
+                    "as_of_date": as_of_date,
+                    "requested_date": snapshot.get("requested_date") or as_of_date,
+                    "data_dates": snapshot.get("data_dates") or {},
+                    "supply_signal": snapshot.get("supply_signal"),
+                    "supply_summary": build_supply_summary(evidence),
+                    "warnings": list(snapshot.get("warnings") or []),
+                }
+            )
+        except Exception as exc:  # pragma: no cover - 실제 API/환경 의존
+            items.append(
+                {
+                    "ok": False,
+                    "symbol": clean_symbol,
+                    "as_of_date": as_of_date,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "supply_summary": [],
+                    "warnings": [],
+                }
+            )
+    return {
+        "ok": True,
+        "symbol": clean_symbol,
+        "days": days,
+        "dates": recent_dates,
+        "items": items,
+        "source": "kiwoom_symbol_flow_v2_recent",
+    }
+
+
 def _explicit_symbols_from_body(body: dict[str, Any]) -> list[str]:
     explicit = body.get("symbols")
     if isinstance(explicit, list):
@@ -601,11 +760,22 @@ def _prepare_ui_request(body: dict[str, Any], runtime_context: dict[str, Any] | 
     if not query and not body.get("symbol") and not body.get("symbols"):
         raise ValueError("검색어, 종목명, 또는 6자리 종목코드를 입력해야 합니다.")
 
+    llm_model = _normalize_llm_model(body.get("llm_model") or body.get("model"))
+    llm_reasoning_effort = _normalize_llm_reasoning_effort(
+        body.get("llm_reasoning_effort") or body.get("reasoning_effort")
+    )
+    route_runtime_context = dict(runtime_context)
+    if llm_model:
+        route_runtime_context.setdefault("llm_model", llm_model)
+        route_runtime_context.setdefault("llm_router_model", llm_model)
+    route_runtime_context.setdefault("llm_reasoning_effort", llm_reasoning_effort)
+    route_runtime_context.setdefault("llm_router_reasoning_effort", llm_reasoning_effort)
+
     route = resolve_search_route(
         query,
         provided_symbols=_explicit_symbols_from_body(body),
         mode=mode,
-        runtime_context=runtime_context,
+        runtime_context=route_runtime_context,
         use_live_lookup=_bool(body.get("use_live_symbol_search"), default=True),
         use_llm_router=body.get("use_llm_router"),
     )
@@ -625,6 +795,9 @@ def _prepare_ui_request(body: dict[str, Any], runtime_context: dict[str, Any] | 
         "chart_daily_scope": _normalize_chart_daily_scope(body.get("chart_daily_scope") or body.get("daily_scope")),
         "chart_venue": _normalize_chart_venue(body.get("chart_venue") or body.get("venue")),
     }
+    if llm_model:
+        request_payload["llm_model"] = llm_model
+    request_payload["llm_reasoning_effort"] = llm_reasoning_effort
     if body.get("horizon"):
         request_payload["horizon"] = body.get("horizon")
     if selected_mode:
@@ -716,6 +889,11 @@ def _strategy_group_label(name: Any, category: Any = None) -> str:
             "intraday_high_risk": "급등/VI",
             "high_risk_momentum": "급등/VI",
             "reversal": "반등",
+            "value_dividend": "가치/배당",
+            "long_term_quality": "장기 품질",
+            "cyclical_recovery": "업황/사이클",
+            "fundamental": "실적",
+            "sector": "섹터",
         }
         if category_text in category_map:
             return category_map[category_text]
@@ -744,6 +922,16 @@ def _strategy_group_label(name: Any, category: Any = None) -> str:
         return "반등"
     if "신규상장" in text or "공모주" in text:
         return "신규상장"
+    if "가치" in text or "배당" in text:
+        return "가치/배당"
+    if "장기" in text or "품질" in text:
+        return "장기 품질"
+    if "업황" in text or "사이클" in text:
+        return "업황/사이클"
+    if "실적" in text or "컨센서스" in text:
+        return "실적"
+    if "섹터" in text or "로테이션" in text:
+        return "섹터"
     return "기타"
 
 
@@ -779,6 +967,8 @@ def project_ui_response(raw: dict[str, Any]) -> dict[str, Any]:
     evidence = result.get("evidence") or {}
     supply_summary = build_supply_summary(evidence) if evidence else []
     chart_payload = build_chart_payload(evidence) if evidence else {}
+    symbol_flow = evidence.get("symbol_flow") if isinstance(evidence.get("symbol_flow"), dict) else {}
+    as_of_date = evidence.get("as_of_date") or symbol_flow.get("requested_date")
 
     if engine == "llm":
         evidence_lines = [_claim_display(item) for item in decision.get("core_evidence") or []]
@@ -791,6 +981,16 @@ def project_ui_response(raw: dict[str, Any]) -> dict[str, Any]:
         next_steps = decision.get("next_steps") or raw.get("next_actions") or []
         risk_level = risk.get("risk_level")
 
+    related_context = evidence.get("related_stock_context") if isinstance(evidence, dict) else {}
+    if not isinstance(related_context, dict):
+        related_context = {}
+    if engine == "llm":
+        related_stocks = result.get("related_stocks") if isinstance(result.get("related_stocks"), list) else []
+        related_stock_caveats = result.get("related_stock_caveats") if isinstance(result.get("related_stock_caveats"), list) else []
+    else:
+        related_stocks = result.get("related_stocks") or related_context.get("items") or []
+        related_stock_caveats = result.get("related_stock_caveats") or related_context.get("notes") or []
+
     return {
         "agent": raw.get("agent"),
         "mode": raw.get("mode"),
@@ -799,6 +999,7 @@ def project_ui_response(raw: dict[str, Any]) -> dict[str, Any]:
         "summary": raw.get("summary"),
         "symbols": raw.get("symbols") or [],
         "name": evidence.get("name"),
+        "as_of_date": as_of_date,
         "stock_header": build_stock_header(raw),
         "decision": {
             "final_rating": decision.get("final_rating"),
@@ -817,6 +1018,23 @@ def project_ui_response(raw: dict[str, Any]) -> dict[str, Any]:
         "report_paths": raw.get("report_paths") or {},
         "scan": raw.get("kr_trading_agents_scan"),
         "search_route": raw.get("search_route"),
+        "llm_model": result.get("llm_model") or raw.get("llm_model") or raw.get("model"),
+        "llm_reasoning_effort": result.get("llm_reasoning_effort") or raw.get("llm_reasoning_effort") or raw.get("reasoning_effort"),
+        "agent_sections": result.get("agent_sections") or [],
+        "related_stocks": related_stocks,
+        "related_stock_caveats": related_stock_caveats,
+        "debate": result.get("debate")
+        or {
+            "bull": result.get("bull_case") or {},
+            "bear": result.get("bear_case") or {},
+            "research_manager": result.get("research_decision") or {},
+        },
+        "research_decision": result.get("research_decision") or {},
+        "trader_scenario": result.get("trader_scenario") or result.get("trader_decision") or {},
+        "risk_reviews": result.get("risk_reviews") or result.get("risk_reports") or ([risk] if risk else []),
+        "data_quality": result.get("data_quality") or (decision.get("data_quality") or {}),
+        "llm_trace": result.get("llm_trace") or [],
+        "llm_failures": result.get("llm_failures") or [],
     }
 
 
@@ -877,6 +1095,8 @@ def _prune_jobs(now: float | None = None) -> None:
 def _set_job(job_id: str, **updates: Any) -> None:
     with _JOBS_LOCK:
         job = _JOBS.setdefault(job_id, {})
+        if job.get("status") == "canceled" and updates.get("status") != "canceled":
+            return
         job.update(updates)
         job["updated_at"] = time.time()
 
@@ -886,6 +1106,45 @@ def get_ui_analysis_job(job_id: str) -> dict[str, Any] | None:
     with _JOBS_LOCK:
         job = _JOBS.get(job_id)
         return dict(job) if job else None
+
+
+def cancel_ui_analysis_job(job_id: str) -> dict[str, Any] | None:
+    """Mark an async UI analysis job as canceled without deleting its latest partial result."""
+
+    clean_job_id = str(job_id or "").strip()
+    if not clean_job_id:
+        return None
+    _prune_jobs()
+    now = time.time()
+    with _JOBS_LOCK:
+        job = _JOBS.get(clean_job_id)
+        if not job:
+            return None
+        if job.get("status") in {"done", "error", "canceled"}:
+            return dict(job)
+        partial = job.get("partial")
+        if isinstance(partial, dict):
+            partial = dict(partial)
+            partial["is_partial"] = True
+            partial["job_status"] = "canceled"
+        job.update(
+            {
+                "status": "canceled",
+                "message": "분석 취소됨",
+                "cancel_requested": True,
+                "canceled_at": now,
+                "updated_at": now,
+            }
+        )
+        if isinstance(partial, dict):
+            job["partial"] = partial
+        return dict(job)
+
+
+def _job_cancel_requested(job_id: str) -> bool:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id) or {}
+        return bool(job.get("cancel_requested") or job.get("status") == "canceled")
 
 
 def _evidence_to_plain(evidence: Any) -> dict[str, Any]:
@@ -900,10 +1159,14 @@ def _evidence_to_plain(evidence: Any) -> dict[str, Any]:
 
 def _run_analysis_job(job_id: str, prepared: dict[str, Any], runtime_context: dict[str, Any]) -> None:
     try:
+        if _job_cancel_requested(job_id):
+            return
         request_payload = dict(prepared["request_payload"])
         symbols = list(prepared.get("symbols") or [])
         selected_mode = prepared.get("selected_mode")
         _set_job(job_id, status="collecting", message="원자료 수집 중", partial=_preview_response(prepared, status="collecting", message="원자료 수집 중"))
+        if _job_cancel_requested(job_id):
+            return
 
         if selected_mode == "krx_agent_analyze":
             try:
@@ -932,6 +1195,8 @@ def _run_analysis_job(job_id: str, prepared: dict[str, Any], runtime_context: di
                 _set_job(job_id, status="analyzing", message=f"원자료 일부 실패 · LLM 분석 중: {type(exc).__name__}")
 
         result = _run_prepared_ui_analysis(prepared, runtime_context)
+        if _job_cancel_requested(job_id):
+            return
         if selected_mode == "krx_agent_analyze" and symbols and str(request_payload.get("analysis_engine") or "").lower() == "llm":
             try:
                 from kr_trading_agents_ext.adapters import build_live_evidence
@@ -962,8 +1227,12 @@ def _run_analysis_job(job_id: str, prepared: dict[str, Any], runtime_context: di
                     }
             except Exception as exc:
                 result["live_refresh"] = {"error": f"{type(exc).__name__}: {exc}"}
+        if _job_cancel_requested(job_id):
+            return
         _set_job(job_id, status="done", message="", result=result, partial=result)
     except Exception as exc:  # pragma: no cover - 실제 API/환경 의존
+        if _job_cancel_requested(job_id):
+            return
         _set_job(job_id, status="error", message=f"{type(exc).__name__}: {exc}", error=f"{type(exc).__name__}: {exc}")
 
 
@@ -979,6 +1248,7 @@ def start_ui_analysis_job(body: dict[str, Any], runtime_context: dict[str, Any] 
             "status": "queued",
             "message": "분석 대기 중",
             "partial": initial,
+            "cancel_requested": False,
             "created_at": now,
             "updated_at": now,
         }
@@ -1007,6 +1277,8 @@ HTML = r"""<!doctype html>
       --mid: #f59e0b;
       --bad: #ef4444;
       --none: #94a3b8;
+      --page-gutter: clamp(12px, 1.6vw, 28px);
+      --dashboard-side-width: clamp(340px, 28vw, 540px);
     }
     * { box-sizing: border-box; }
     body {
@@ -1014,11 +1286,12 @@ HTML = r"""<!doctype html>
       background: radial-gradient(circle at top left, #172554 0, var(--bg) 34rem);
       color: var(--text);
       font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      overflow-x: hidden;
     }
-    header { padding: 28px 24px 12px; max-width: 1280px; margin: 0 auto; }
+    header { padding: 24px var(--page-gutter) 10px; width: 100%; max-width: none; margin: 0 auto; }
     h1 { margin: 0 0 8px; font-size: 28px; }
     .sub { color: var(--muted); margin: 0; line-height: 1.5; }
-    main { max-width: 1280px; margin: 0 auto; padding: 16px 24px 36px; }
+    main { width: 100%; max-width: none; margin: 0 auto; padding: 14px var(--page-gutter) 36px; }
     .panel {
       background: linear-gradient(180deg, rgba(17,24,39,.96), rgba(17,24,39,.90));
       border: 1px solid var(--line);
@@ -1027,11 +1300,116 @@ HTML = r"""<!doctype html>
       box-shadow: 0 20px 60px rgba(0,0,0,.22);
       margin-bottom: 16px;
     }
+    .resizable-box {
+      position: relative;
+      min-width: 0;
+      max-width: 100%;
+      min-height: 86px;
+      overflow: visible;
+    }
+    .resizable-box.box-size-fixed:not(.chart-panel):not(.report-disclosure) {
+      overflow: auto;
+      scrollbar-width: thin;
+    }
+    .resizable-box::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      opacity: 0;
+      box-shadow: inset 0 0 0 1px rgba(96,165,250,.62);
+      transition: opacity .12s ease;
+      z-index: 3;
+    }
+    .resizable-box.edge-hover::after,
+    .resizable-box:hover::after {
+      opacity: 1;
+    }
+    .movable-zone {
+      position: relative;
+    }
+    .movable-zone.move-zone-active {
+      outline: 1px solid rgba(96,165,250,.28);
+      outline-offset: 4px;
+      border-radius: 16px;
+    }
+    .box-resize-edge {
+      position: absolute;
+      z-index: 7;
+      background: transparent;
+      touch-action: none;
+    }
+    .box-resize-edge.n { top: 0; left: 18px; right: 18px; height: 18px; cursor: ns-resize; }
+    .box-resize-edge.s { bottom: 0; left: 18px; right: 18px; height: 18px; cursor: ns-resize; }
+    .box-resize-edge.e { top: 18px; right: 0; bottom: 18px; width: 18px; cursor: ew-resize; }
+    .box-resize-edge.w { top: 18px; left: 0; bottom: 18px; width: 18px; cursor: ew-resize; }
+    .box-resize-edge.ne { top: 0; right: 0; width: 22px; height: 22px; cursor: nesw-resize; }
+    .box-resize-edge.nw { top: 0; left: 0; width: 22px; height: 22px; cursor: nwse-resize; }
+    .box-resize-edge.se { right: 0; bottom: 0; width: 22px; height: 22px; cursor: nwse-resize; }
+    .box-resize-edge.sw { left: 0; bottom: 0; width: 22px; height: 22px; cursor: nesw-resize; }
+    [data-move-id] {
+      position: relative;
+      cursor: grab;
+    }
+    [data-move-id] :is(input, select, textarea, button, a, label, summary, canvas, table, pre, code, [contenteditable="true"], .detail-toggle, .supply-history, .box-resize-edge) {
+      cursor: auto;
+    }
+    [data-move-id].moving-box {
+      opacity: .38;
+      outline: 1px dashed rgba(52,211,153,.78);
+      outline-offset: 3px;
+    }
+    [data-move-id].drop-before::before,
+    [data-move-id].drop-after::after {
+      content: "";
+      position: absolute;
+      z-index: 8;
+      left: 10px;
+      right: 10px;
+      height: 3px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, rgba(96,165,250,.15), rgba(56,189,248,.95), rgba(96,165,250,.15));
+      box-shadow: 0 0 0 1px rgba(96,165,250,.28), 0 0 18px rgba(56,189,248,.32);
+      pointer-events: none;
+    }
+    [data-move-id].drop-before::before { top: -8px; }
+    [data-move-id].drop-after::after { bottom: -8px; }
+    .moving-box-ghost {
+      position: fixed !important;
+      z-index: 9999;
+      margin: 0 !important;
+      pointer-events: none !important;
+      opacity: .92;
+      cursor: grabbing;
+      box-shadow: 0 26px 72px rgba(0,0,0,.48);
+      transform: translate3d(0, 0, 0);
+      will-change: left, top;
+    }
+    .moving-box-ghost .box-resize-edge { display: none !important; }
+    body.moving-layout {
+      cursor: grabbing;
+      user-select: none;
+    }
+    body.moving-layout * {
+      cursor: grabbing !important;
+    }
+    .resizable-card { min-height: 76px; }
+    .resizable-card.box-size-fixed { min-height: 72px; }
+    body.resizing-box {
+      cursor: var(--box-resize-cursor, nwse-resize);
+      user-select: none;
+    }
+    body.resizing-box * {
+      cursor: var(--box-resize-cursor, nwse-resize) !important;
+    }
     .form {
       display: grid;
-      grid-template-columns: minmax(320px, 1fr) 130px 120px;
+      grid-template-columns: minmax(300px, 520px) 220px 120px 108px 112px;
       gap: 10px;
       align-items: end;
+      justify-content: start;
+      max-width: 1180px;
     }
     label { display: block; color: var(--muted); font-size: 13px; margin-bottom: 6px; }
     input, select, button {
@@ -1053,7 +1431,65 @@ HTML = r"""<!doctype html>
       color: white;
     }
     button:disabled { opacity: .55; cursor: wait; }
+    .dashboard-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 10px var(--dashboard-side-width);
+      gap: 10px;
+      align-items: start;
+      overflow: clip;
+    }
+    .dashboard-main, .dashboard-side { min-width: 0; }
+    .layout-resize-handle {
+      position: sticky;
+      top: 12px;
+      align-self: start;
+      width: 10px;
+      height: calc(100vh - 24px);
+      min-height: 240px;
+      padding: 0;
+      border: 1px solid rgba(96,165,250,.22);
+      border-radius: 999px;
+      background: rgba(15,23,42,.58);
+      box-shadow: none;
+      cursor: col-resize;
+    }
+    .layout-resize-handle::before {
+      content: "";
+      display: block;
+      width: 2px;
+      height: 52px;
+      margin: calc(50vh - 52px) auto 0;
+      border-radius: 999px;
+      background: rgba(191,219,254,.55);
+    }
+    .layout-resize-handle:hover,
+    .layout-resize-handle:focus-visible {
+      border-color: rgba(96,165,250,.75);
+      background: rgba(37,99,235,.18);
+    }
+    body.resizing-layout {
+      cursor: col-resize;
+      user-select: none;
+    }
+    body.resizing-layout * {
+      cursor: col-resize !important;
+    }
+    .dashboard-side {
+      position: sticky;
+      top: 12px;
+      max-height: calc(100vh - 24px);
+      overflow: auto;
+      padding-right: 4px;
+      scrollbar-width: thin;
+    }
+    .dashboard-side .panel { margin-bottom: 12px; }
+    .summary-panel .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dashboard-side .supply-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dashboard-side .quick-read-grid,
+    .dashboard-side .decision-grid { grid-template-columns: 1fr; }
     .grid { display: grid; grid-template-columns: 1.2fr .8fr; gap: 16px; }
+    .quick-read-grid { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:12px; }
+    .quick-read-grid .panel { margin-bottom: 12px; }
     .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
     .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 14px; padding: 14px; min-height: 82px; }
     .card .k { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
@@ -1078,7 +1514,7 @@ HTML = r"""<!doctype html>
     .stock-change.good { color: #86efac; }
     .stock-change.bad { color: #fca5a5; }
     .stock-change.neutral, .stock-change.missing { color: var(--muted); }
-    .chart-panel { padding: 0; overflow: hidden; background: #050b18; }
+    .chart-panel { padding: 0; overflow: hidden; background: #050b18; display:flex; flex-direction:column; }
     .chart-top {
       display:flex; align-items:center; justify-content:space-between; gap:10px;
       padding: 14px 16px;
@@ -1089,35 +1525,96 @@ HTML = r"""<!doctype html>
     .chart-title h2 { margin:0; font-size:18px; }
     .chart-sub { color:var(--muted); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .chart-period-picker {
-      display:flex; align-items:center; gap:8px; color:#cbd5e1; font-size:12px; font-weight:900;
+      display:flex; align-items:center; gap:8px; min-height:var(--chart-toolbar-height, 32px); margin:0;
+      color:#cbd5e1; font-size:12px; font-weight:900;
     }
-    .chart-period-row { display:flex; align-items:center; justify-content:flex-end; gap:8px; flex-wrap:wrap; }
+    .chart-period-row, .chart-check-row {
+      display:flex; align-items:center; justify-content:flex-start; gap:8px; flex-wrap:nowrap; flex:0 0 auto;
+      height:var(--chart-toolbar-height, 32px);
+    }
     .chart-period-picker select {
-      width:auto; min-width:118px; padding:7px 10px; border-radius:999px; font-size:12px; font-weight:900;
+      width:auto; min-width:118px; height:var(--chart-toolbar-height, 32px); box-sizing:border-box;
+      padding:0 10px; border-radius:999px; font-size:12px; font-weight:900;
       background:#0f172a; color:#cbd5e1; border:1px solid rgba(96,165,250,.45);
     }
-    .chart-actions { display:flex; flex-direction:column; gap:8px; align-items:flex-end; }
-    .chart-controls { display:flex; gap:8px; align-items:center; justify-content:flex-end; flex-wrap:wrap; }
+    .chart-actions {
+      display:flex; flex-direction:row; gap:8px; align-items:center; justify-content:flex-start;
+      min-width:0; overflow-x:auto; overflow-y:visible; scrollbar-width:thin; --chart-toolbar-height:32px;
+    }
+    .chart-controls {
+      display:flex; gap:8px; align-items:center; justify-content:flex-start; flex-wrap:nowrap; flex:0 0 auto;
+      height:var(--chart-toolbar-height, 32px);
+    }
     .chart-check {
       display:inline-flex; align-items:center; gap:4px; color:#cbd5e1; font-size:12px; font-weight:800;
-      border:1px solid rgba(148,163,184,.22); background:rgba(15,23,42,.72); border-radius:999px; padding:5px 8px;
+      height:var(--chart-toolbar-height, 32px); box-sizing:border-box;
+      border:1px solid rgba(148,163,184,.22); background:rgba(15,23,42,.72); border-radius:999px; padding:0 8px;
+      white-space:nowrap; margin:0;
     }
     .chart-check input { width:auto; padding:0; accent-color:#60a5fa; }
     .chart-controls select {
       width:auto; min-width:92px; padding:6px 9px; border-radius:999px; font-size:12px; font-weight:800;
       background:#0f172a; color:#cbd5e1;
     }
+    .chart-ma-menu { position:relative; display:flex; align-items:center; height:var(--chart-toolbar-height, 32px); flex:0 0 auto; }
+    .chart-ma-button {
+      width:auto; min-width:118px; height:var(--chart-toolbar-height, 32px); box-sizing:border-box;
+      padding:0 11px; border:1px solid rgba(96,165,250,.45); border-radius:999px;
+      background:#0f172a; color:#cbd5e1; font-size:12px; font-weight:900;
+      display:inline-flex; align-items:center; justify-content:space-between; gap:10px;
+    }
+    .chart-ma-button::after { content:"▾"; color:#93c5fd; font-size:10px; }
+    .chart-ma-options {
+      position:fixed; left:0; top:0; z-index:30;
+      width:138px; max-height:min(360px, calc(100vh - 120px)); overflow:auto; padding:6px 0;
+      border:1px solid rgba(96,165,250,.55); background:#0f172a; box-shadow:0 20px 48px rgba(0,0,0,.38);
+    }
+    .chart-ma-options.hidden { display:none; }
+    .chart-ma-options .chart-check {
+      display:flex; width:100%; border:0; border-radius:0; background:transparent; padding:8px 12px;
+    }
+    .chart-ma-options .chart-check:hover { background:#2563eb; color:#fff; }
+    .chart-select-menu { position:relative; display:flex; align-items:center; height:var(--chart-toolbar-height, 32px); flex:0 0 auto; }
+    .chart-select-button {
+      width:auto; min-width:92px; height:var(--chart-toolbar-height, 32px); box-sizing:border-box;
+      padding:0 11px; border:1px solid rgba(96,165,250,.45); border-radius:999px;
+      background:#0f172a; color:#cbd5e1; font-size:12px; font-weight:900;
+      display:inline-flex; align-items:center; justify-content:space-between; gap:10px;
+    }
+    .chart-select-button::after { content:"▾"; color:#93c5fd; font-size:10px; }
+    .chart-select-options {
+      position:fixed; left:0; top:0; z-index:30;
+      width:112px; max-height:min(260px, calc(100vh - 120px)); overflow:auto; padding:6px 0;
+      border:1px solid rgba(96,165,250,.55); background:#0f172a; box-shadow:0 20px 48px rgba(0,0,0,.38);
+    }
+    .chart-select-options.hidden { display:none; }
+    .chart-select-option {
+      display:flex; width:100%; border:0; border-radius:0; background:transparent; padding:8px 12px;
+      color:#cbd5e1; font-size:12px; font-weight:800; text-align:left; cursor:pointer;
+    }
+    .chart-select-option:hover, .chart-select-option.is-selected { background:rgba(96,165,250,.18); color:#eff6ff; }
     .chart-reset {
-      width:auto; padding:7px 10px; border:1px solid rgba(148,163,184,.28); border-radius:999px;
+      width:auto; height:var(--chart-toolbar-height, 32px); box-sizing:border-box;
+      padding:0 10px; border:1px solid rgba(148,163,184,.28); border-radius:999px;
       background:#111827; color:#e5e7eb; font-size:12px; font-weight:800;
     }
-    .chart-wrap { position:relative; height:520px; background:#050b18; }
+    .chart-wrap { position:relative; height:clamp(520px, 48vh, 760px); min-height:320px; flex:1 1 auto; background:#050b18; }
     #priceChart { display:block; width:100%; height:100%; cursor:crosshair; touch-action:none; }
     #priceChart.dragging { cursor:grabbing; }
-    .chart-watermark {
-      position:absolute; left:18px; top:18px; pointer-events:none; color:rgba(148,163,184,.16);
-      font-size:42px; font-weight:900; letter-spacing:-.04em;
+    .chart-volume-resize {
+      position:absolute; z-index:8; display:none; height:14px; transform:translateY(-50%);
+      cursor:ns-resize; touch-action:none;
     }
+    .chart-volume-resize.is-visible { display:block; }
+    .chart-volume-resize::before {
+      content:""; position:absolute; left:0; right:0; top:50%; border-top:1px dashed rgba(96,165,250,.42);
+    }
+    .chart-volume-resize::after {
+      content:""; position:absolute; left:50%; top:50%; width:54px; height:4px;
+      transform:translate(-50%, -50%); border-radius:999px; background:rgba(96,165,250,.72);
+      box-shadow:0 0 0 3px rgba(15,23,42,.78);
+    }
+    .chart-volume-resize:hover::after, .chart-volume-resize.is-dragging::after { background:#bfdbfe; }
     .chart-legend {
       position:absolute; left:16px; top:12px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;
       color:#cbd5e1; font-size:12px; pointer-events:none;
@@ -1143,9 +1640,84 @@ HTML = r"""<!doctype html>
     .supply-label { color:#cbd5e1; font-weight:800; }
     .supply-verdict { border-radius:999px; padding:3px 8px; font-size:12px; font-weight:800; background:rgba(255,255,255,.08); }
     .supply-display { font-size:18px; font-weight:900; word-break:keep-all; }
-    .supply-note { margin-top:7px; color:var(--muted); font-size:11px; line-height:1.35; }
+    .supply-history { margin-top: 10px; background: rgba(15,23,42,.45); border: 1px solid rgba(148,163,184,.18); border-radius: 14px; overflow: hidden; }
+    .supply-history > summary { cursor:pointer; color:#bfdbfe; font-size:12px; font-weight:900; padding:10px 12px; list-style-position: inside; }
+    .supply-history[open] > summary { border-bottom:1px solid rgba(148,163,184,.18); }
+    .supply-history-body { padding: 10px 12px 12px; }
+    .supply-history-controls { display:grid; grid-template-columns: minmax(0, 1fr) 86px; gap:8px; align-items:end; }
+    .supply-history-controls input, .supply-history-controls button { padding:8px 10px; font-size:12px; border-radius:10px; }
+    .supply-history-status { margin-top:8px; min-height:16px; color:var(--muted); font-size:12px; line-height:1.35; }
+    .supply-history-table-wrap { margin-top:8px; overflow-x:auto; scrollbar-width:thin; }
+    .supply-history-table {
+      width:max-content; min-width:100%; border-collapse:separate; border-spacing:0;
+      font-size:11px; line-height:1.25; color:#cbd5e1;
+    }
+    .supply-history-table th, .supply-history-table td {
+      padding:6px 8px; border-right:1px solid rgba(148,163,184,.16); border-bottom:1px solid rgba(148,163,184,.16);
+      white-space:nowrap; text-align:right; background:rgba(2,6,23,.22);
+    }
+    .supply-history-table thead th {
+      color:#bfdbfe; font-weight:900; background:rgba(15,23,42,.86); text-align:center;
+      border-top:1px solid rgba(148,163,184,.16);
+    }
+    .supply-history-table tbody th {
+      position:sticky; left:0; z-index:1; min-width:64px; color:#e5e7eb; font-weight:900; text-align:left;
+      background:#0b1220; border-left:1px solid rgba(148,163,184,.16);
+    }
+    .supply-history-table thead th:first-child {
+      position:sticky; left:0; z-index:2; text-align:left; border-left:1px solid rgba(148,163,184,.16);
+    }
+    .supply-history-value.good { color:#86efac; }
+    .supply-history-value.bad { color:#fca5a5; }
+    .supply-history-value.neutral { color:#fde68a; }
+    .supply-history-value.missing { color:#94a3b8; }
+    .agent-section-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap:12px; }
+    .agent-section-card, .agent-card, .decision-card {
+      background: rgba(15,23,42,.72);
+      border: 1px solid rgba(148,163,184,.22);
+      border-radius: 14px;
+      padding: 13px;
+    }
+    .agent-section-card h3, .decision-card h3 { margin:0; font-size:15px; }
+    .agent-section-meta { color:var(--muted); font-size:12px; margin-top:4px; }
+    .agent-list { display:grid; grid-template-columns: minmax(0, 1fr); gap:10px; margin-top:10px; }
+    .agent-card { background: rgba(2,6,23,.34); }
+    .agent-card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
+    .agent-name { font-weight:900; color:#e5e7eb; }
+    .agent-meta { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; color:var(--muted); font-size:12px; }
+    .pill { display:inline-flex; align-items:center; border-radius:999px; border:1px solid rgba(148,163,184,.30); padding:3px 7px; background:rgba(255,255,255,.05); font-size:12px; font-weight:800; }
+    .agent-summary { color:#dbeafe; line-height:1.55; margin:0 0 8px; }
+    .mini-title { color:#cbd5e1; font-size:12px; font-weight:900; margin-top:8px; }
+    .mini-list { margin-top:4px; }
+    .detail-toggle {
+      margin-top: 8px;
+      border: 1px solid rgba(96,165,250,.22);
+      border-radius: 12px;
+      background: rgba(2,6,23,.22);
+      overflow: hidden;
+    }
+    .detail-toggle summary {
+      cursor: pointer;
+      user-select: none;
+      padding: 9px 10px;
+      color: #bfdbfe;
+      font-size: 12px;
+      font-weight: 900;
+      list-style-position: inside;
+    }
+    .detail-toggle[open] summary { border-bottom: 1px solid rgba(148,163,184,.18); }
+    .detail-body { padding: 0 10px 10px; }
+    .decision-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap:10px; }
+    .scenario-grid { display:grid; grid-template-columns: minmax(0, 1fr); gap:8px; }
+    .scenario-row { border:1px solid rgba(148,163,184,.18); border-radius:12px; padding:10px; background:rgba(2,6,23,.30); }
+    .scenario-row .k { color:var(--muted); font-size:12px; margin-bottom:4px; font-weight:800; }
+    .scenario-row .v { color:#e5e7eb; line-height:1.45; }
+    .empty-note { color:var(--muted); border:1px dashed rgba(148,163,184,.28); border-radius:12px; padding:12px; background:rgba(15,23,42,.38); }
+    .summary-stack { display:flex; flex-direction:column; gap:12px; }
+    .summary-cards { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:10px; }
+    .supply-section { min-width:0; }
     .brief-summary {
-      margin-top: 16px;
+      margin-top: 0;
       padding: 14px;
       border: 1px solid rgba(96,165,250,.25);
       border-radius: 14px;
@@ -1153,8 +1725,9 @@ HTML = r"""<!doctype html>
     }
     .brief-summary .section-title { margin-bottom: 8px; }
     .brief-summary p { color: #dbeafe; line-height: 1.62; margin: 0; }
-    .section-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 12px; }
-    .section-title h2 { margin: 0; font-size: 19px; }
+    .section-title { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; margin: 0 0 12px; }
+    .section-title h2 { flex: 0 0 auto; margin: 0; font-size: 19px; white-space: nowrap; }
+    .section-title .hint { flex: 1 1 180px; min-width: 0; text-align: right; }
     .hint { color: var(--muted); font-size: 13px; }
     .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; }
     table { width: 100%; border-collapse: collapse; min-width: 980px; }
@@ -1182,25 +1755,92 @@ HTML = r"""<!doctype html>
     .error { color: #fecaca; background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.35); padding: 12px; border-radius: 12px; }
     .loading { color: #bfdbfe; }
     .hidden { display: none; }
+    .report-disclosure { padding: 0; overflow: hidden; }
+    .report-disclosure > summary {
+      cursor: pointer;
+      list-style-position: inside;
+      padding: 16px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      color: #e5e7eb;
+      font-weight: 900;
+    }
+    .report-disclosure pre { margin: 0 18px 18px; }
+    @media (max-width: 1060px) {
+      .dashboard-layout { grid-template-columns: 1fr; }
+      .layout-resize-handle { display: none; }
+      .dashboard-side { position: static; max-height: none; overflow: visible; padding-right: 0; }
+      .dashboard-side .decision-grid { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+    }
     @media (max-width: 920px) {
-      .form, .grid, .cards, .supply-grid { grid-template-columns: 1fr; }
-      main, header { padding-left: 14px; padding-right: 14px; }
+      :root { --page-gutter: 14px; }
+      header, main { width: 100%; }
+      header { padding-top: 20px; }
+      h1 { font-size: 26px; }
+      .panel { border-radius: 14px; padding: 16px; margin-bottom: 12px; }
+      .form { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+      .form > div:first-child, .form > button { grid-column: 1 / -1; }
+      input, select, button { padding: 10px 12px; }
+      .grid, .quick-read-grid, .agent-section-grid, .decision-grid { grid-template-columns: 1fr; }
+      .chart-top { align-items:flex-start; flex-direction:column; }
+      .chart-actions { align-items:stretch; justify-content:flex-start; width:100%; }
+      .chart-period-row, .chart-check-row, .chart-controls { justify-content:flex-start; }
+      .chart-top { padding: 12px 14px; }
+      .chart-period-picker select { min-width: 104px; }
+      .chart-actions { gap:6px; }
+      .chart-controls { gap: 6px; overflow: visible; padding-right: 0; }
+      .chart-check { padding: 4px 7px; font-size: 11px; }
+      .chart-controls select, .chart-reset { padding: 6px 9px; font-size: 11px; }
+      .chart-wrap { height: min(48vh, 430px); min-height: 300px; }
+      .report-disclosure > summary { padding: 14px 16px; }
+      .section-title .hint { text-align: left; }
+    }
+    @media (max-width: 560px) {
+      .stock-header { align-items: flex-start; flex-direction: column; }
+      .stock-price-wrap { text-align: left; }
+    }
+    @media (max-width: 420px) {
+      .form { grid-template-columns: 1fr; }
+      .chart-wrap { height: 340px; min-height: 280px; }
+      .chart-controls { max-height: none; overflow: visible; padding-right: 0; }
     }
   </style>
 </head>
 <body>
   <header>
     <h1>KR Stock Agent</h1>
-    <p class="sub">검색어를 넣으면 LLM이 종목/의도를 먼저 해석하고, 수집 원자료 기반 LLM 에이전트들이 근거·리스크·단기 매매기법을 정리합니다. 주문 실행 기능은 없습니다.</p>
+    <p class="sub">검색어를 넣으면 LLM이 종목/의도를 먼저 해석하고, 수집 원자료 기반 에이전트들이 리서치 판단·리스크·조건부 매매 시나리오를 정리합니다.</p>
   </header>
   <main>
-    <section class="panel">
+    <section class="panel resizable-box" data-resize-id="search-controls">
       <div class="form">
         <div>
           <label for="query">검색</label>
           <input id="query" value="" />
         </div>
         <input id="mode" type="hidden" value="auto" />
+        <div>
+          <label for="llmModel">모델</label>
+          <select id="llmModel">
+            <option value="gpt-5.5" selected>gpt-5.5</option>
+            <option value="gpt-5.4">gpt-5.4</option>
+            <option value="gpt-5.4-mini">gpt-5.4-mini</option>
+            <option value="gpt-5.3-codex">gpt-5.3-codex</option>
+            <option value="gpt-5.3-codex-spark">gpt-5.3-codex-spark</option>
+            <option value="gpt-5.2">gpt-5.2</option>
+          </select>
+        </div>
+        <div>
+          <label for="llmEffort">추론</label>
+          <select id="llmEffort">
+            <option value="minimal">minimal</option>
+            <option value="low" selected>low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+          </select>
+        </div>
         <div>
           <label for="cache">캐시</label>
           <select id="cache">
@@ -1215,126 +1855,210 @@ HTML = r"""<!doctype html>
     <div id="status" class="panel hidden"></div>
 
     <section id="result">
-      <div class="panel">
-        <div id="stockHeader" class="stock-header hidden">
-          <div>
-            <div id="stockName" class="stock-name">-</div>
-            <div id="stockCode" class="stock-code">-</div>
-          </div>
-          <div class="stock-price-wrap">
-            <div id="stockPrice" class="stock-price">-</div>
-            <div id="stockChange" class="stock-change">-</div>
-            <div id="stockMeta" class="stock-meta">-</div>
-          </div>
-        </div>
-        <div class="section-title">
-          <h2>요약</h2>
-          <span id="symbol" class="hint"></span>
-        </div>
-        <div class="cards">
-          <div class="card"><div class="k">최종 등급</div><div id="rating" class="v">-</div></div>
-          <div class="card"><div class="k">위험도</div><div id="risk" class="v">-</div></div>
-        </div>
-        <div class="section-title" style="margin-top:16px; margin-bottom:8px;">
-          <h2>수급</h2>
-          <span class="hint">프로그램 · 외국인 · 기관 · 개인</span>
-        </div>
-        <div id="supplyCards" class="supply-grid"></div>
-        <div id="briefSummary" class="brief-summary hidden">
-          <div class="section-title"><h2>정리</h2></div>
-          <p id="summary"></p>
-        </div>
-      </div>
-
-      <section id="chartPanel" class="panel chart-panel hidden">
-        <div class="chart-top">
-          <div class="chart-title">
-            <h2>차트</h2>
-            <span id="chartSub" class="chart-sub">Kiwoom chart</span>
-          </div>
-          <div class="chart-actions">
-            <div class="chart-period-row">
-              <label class="chart-period-picker" for="chartPeriodSelect">
-                주기
-                <select id="chartPeriodSelect"></select>
-              </label>
-              <label id="chartScopePicker" class="chart-period-picker" for="chartScopeSelect">
-                간격
-                <select id="chartScopeSelect"></select>
-              </label>
+      <div class="dashboard-layout">
+        <div class="dashboard-main movable-zone" data-move-zone="dashboard-main">
+          <section id="chartPanel" class="panel chart-panel resizable-box" data-resize-id="chart-panel" data-move-id="chart-panel">
+            <div class="chart-top">
+              <div class="chart-title">
+                <h2>차트</h2>
+                <span id="chartSub" class="chart-sub">Kiwoom chart</span>
+              </div>
+              <div class="chart-actions">
+                <div class="chart-check-row" aria-label="차트 체크 설정">
+                  <label class="chart-check"><input id="chartRealtime" type="checkbox" checked /> 자동갱신</label>
+                  <label class="chart-check"><input id="chartCrosshair" type="checkbox" checked /> 툴팁</label>
+                  <label class="chart-check"><input id="chartVolume" type="checkbox" checked /> 거래량</label>
+                </div>
+                <div class="chart-period-row">
+                  <label class="chart-period-picker" for="chartPeriodSelect">
+                    주기
+                    <select id="chartPeriodSelect"></select>
+                  </label>
+                  <label id="chartScopePicker" class="chart-period-picker" for="chartScopeSelect">
+                    간격
+                    <select id="chartScopeSelect"></select>
+                  </label>
+                </div>
+                <div class="chart-controls" aria-label="차트 설정">
+                  <div id="chartMaMenu" class="chart-ma-menu">
+                    <button id="chartMaMenuButton" class="chart-ma-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="chartMaMenuText">이동평균선</span></button>
+                    <div id="chartMaOptions" class="chart-ma-options hidden" role="menu">
+                      <label class="chart-check"><input id="chartMA3" type="checkbox" /> MA3</label>
+                      <label class="chart-check"><input id="chartMA5" type="checkbox" checked /> MA5</label>
+                      <label class="chart-check"><input id="chartMA10" type="checkbox" /> MA10</label>
+                      <label class="chart-check"><input id="chartMA20" type="checkbox" checked /> MA20</label>
+                      <label class="chart-check"><input id="chartMA50" type="checkbox" /> MA50</label>
+                      <label class="chart-check"><input id="chartMA60" type="checkbox" checked /> MA60</label>
+                      <label class="chart-check"><input id="chartMA120" type="checkbox" /> MA120</label>
+                      <label class="chart-check"><input id="chartMA200" type="checkbox" /> MA200</label>
+                      <label class="chart-check"><input id="chartMA244" type="checkbox" /> MA244</label>
+                    </div>
+                  </div>
+                  <div id="chartVisibleMenu" class="chart-select-menu">
+                    <button id="chartVisibleMenuButton" class="chart-select-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="chartVisibleMenuText">차트 표시</span></button>
+                    <div id="chartVisibleOptions" class="chart-select-options hidden" role="menu" aria-label="차트 표시 개수">
+                      <button class="chart-select-option" type="button" role="menuitemradio" data-visible-count="120">120개</button>
+                      <button class="chart-select-option" type="button" role="menuitemradio" data-visible-count="240">240개</button>
+                      <button class="chart-select-option" type="button" role="menuitemradio" data-visible-count="300">300개</button>
+                      <button class="chart-select-option" type="button" role="menuitemradio" data-visible-count="600">600개</button>
+                      <button class="chart-select-option" type="button" role="menuitemradio" data-visible-count="all">전체</button>
+                    </div>
+                  </div>
+                  <select id="chartVisible" class="hidden" title="표시 캔들 수" aria-hidden="true" tabindex="-1">
+                    <option value="120">120개</option>
+                    <option value="240">240개</option>
+                    <option value="300" selected>300개</option>
+                    <option value="600">600개</option>
+                    <option value="all">전체</option>
+                  </select>
+                  <button id="chartReset" class="chart-reset" type="button">초기화</button>
+                </div>
+              </div>
             </div>
-            <div class="chart-controls" aria-label="차트 설정">
-              <label class="chart-check"><input id="chartRealtime" type="checkbox" checked /> 실시간</label>
-              <label class="chart-check"><input id="chartCrosshair" type="checkbox" checked /> 값표시</label>
-              <label class="chart-check"><input id="chartMA3" type="checkbox" /> MA3</label>
-              <label class="chart-check"><input id="chartMA5" type="checkbox" checked /> MA5</label>
-              <label class="chart-check"><input id="chartMA10" type="checkbox" /> MA10</label>
-              <label class="chart-check"><input id="chartMA20" type="checkbox" checked /> MA20</label>
-              <label class="chart-check"><input id="chartMA50" type="checkbox" /> MA50</label>
-              <label class="chart-check"><input id="chartMA60" type="checkbox" checked /> MA60</label>
-              <label class="chart-check"><input id="chartMA120" type="checkbox" /> MA120</label>
-              <label class="chart-check"><input id="chartMA200" type="checkbox" /> MA200</label>
-              <label class="chart-check"><input id="chartMA244" type="checkbox" /> MA244</label>
-              <label class="chart-check"><input id="chartVolume" type="checkbox" checked /> 거래량</label>
-              <select id="chartVisible" title="표시 캔들 수">
-                <option value="120">120개</option>
-                <option value="240">240개</option>
-                <option value="300" selected>300개</option>
-                <option value="600">600개</option>
-                <option value="all">전체</option>
-              </select>
-              <button id="chartReset" class="chart-reset" type="button">초기화</button>
+            <div class="chart-wrap">
+              <canvas id="priceChart"></canvas>
+              <div id="chartVolumeResize" class="chart-volume-resize" role="separator" aria-orientation="horizontal" aria-label="거래량 높이 조절" tabindex="0"></div>
+              <div id="chartLegend" class="chart-legend"></div>
+              <div id="chartTooltip" class="chart-tooltip hidden"></div>
+              <div id="chartEmpty" class="chart-empty">차트 데이터 대기 중</div>
             </div>
+          </section>
+
+          <section class="panel resizable-box" data-resize-id="agent-research-panel" data-move-id="agent-research-panel">
+            <div class="section-title">
+              <h2>에이전트 리서치</h2>
+              <span class="hint">관점별 LLM 분석 결과</span>
+            </div>
+            <div id="agentSections" class="agent-section-grid movable-zone" data-move-zone="agent-sections"></div>
+          </section>
+
+          <section class="panel resizable-box" data-resize-id="debate-panel-wrap" data-move-id="debate-panel-wrap">
+            <div class="section-title">
+              <h2>찬반 토론 / 1차 결론</h2>
+              <span class="hint">bull · bear · research manager</span>
+            </div>
+            <div id="debatePanel" class="decision-grid movable-zone" data-move-zone="debate-panel"></div>
+          </section>
+
+          <section class="panel resizable-box" data-resize-id="strategy-panel" data-move-id="strategy-panel">
+            <div class="section-title">
+              <h2>매매 기법</h2>
+              <span class="hint">좋음/나쁨은 리포트용 판단이며 매수 지시가 아닙니다.</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>유형</th>
+                    <th>기법</th>
+                    <th>판정</th>
+                    <th>신뢰도</th>
+                    <th>현재 맞는 근거</th>
+                    <th>부족/리스크</th>
+                    <th>확인할 진입 기준</th>
+                    <th>무효/청산 기준</th>
+                  </tr>
+                </thead>
+                <tbody id="rules"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <details class="panel report-disclosure resizable-box" data-resize-id="markdown-report-panel" data-move-id="markdown-report-panel">
+            <summary><span>전체 리포트</span><span class="hint">복사용 markdown</span></summary>
+            <pre id="markdown"></pre>
+          </details>
+        </div>
+
+        <button id="layoutResizeHandle" class="layout-resize-handle" type="button" title="좌우 패널 폭 조절" aria-label="좌우 패널 폭 조절"></button>
+
+        <aside class="dashboard-side movable-zone" data-move-zone="dashboard-side">
+          <section class="panel summary-panel resizable-box" data-resize-id="summary-panel" data-move-id="summary-panel">
+            <div id="stockHeader" class="stock-header hidden">
+              <div>
+                <div id="stockName" class="stock-name">-</div>
+                <div id="stockCode" class="stock-code">-</div>
+              </div>
+              <div class="stock-price-wrap">
+                <div id="stockPrice" class="stock-price">-</div>
+                <div id="stockChange" class="stock-change">-</div>
+                <div id="stockMeta" class="stock-meta">-</div>
+              </div>
+            </div>
+            <div class="section-title">
+              <h2>요약</h2>
+              <span id="symbol" class="hint"></span>
+            </div>
+            <div class="summary-stack movable-zone" data-move-zone="summary-stack">
+              <div id="briefSummary" class="brief-summary hidden resizable-box" data-resize-id="brief-summary" data-move-id="brief-summary">
+                <div class="section-title"><h2>정리</h2></div>
+                <p id="summary"></p>
+              </div>
+              <div class="cards summary-cards movable-zone" data-move-zone="summary-cards" data-move-id="summary-cards-group">
+                <div class="card resizable-box resizable-card" data-resize-id="summary-rating-card" data-move-id="summary-rating-card"><div class="k">최종 등급</div><div id="rating" class="v">-</div></div>
+                <div class="card resizable-box resizable-card" data-resize-id="summary-risk-card" data-move-id="summary-risk-card"><div class="k">위험도</div><div id="risk" class="v">-</div></div>
+              </div>
+              <div class="supply-section" data-move-id="supply-section">
+                <div class="section-title" style="margin-top:0; margin-bottom:8px;">
+                  <h2>수급</h2>
+                  <span class="hint">프로그램 · 외국인 · 기관 · 개인</span>
+                </div>
+                <div id="supplyCards" class="supply-grid movable-zone" data-move-zone="supply-cards"></div>
+                <details id="supplyHistoryPanel" class="supply-history">
+                  <summary>최근 2주 수급 보기</summary>
+                  <div class="supply-history-body">
+                    <div id="supplyHistoryStatus" class="supply-history-status">종목 분석 후 최근 2주 수급을 자동으로 확인합니다.</div>
+                    <div id="supplyHistoryCards" class="supply-history-table-wrap"></div>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </section>
+
+          <div class="quick-read-grid movable-zone" data-move-zone="quick-read">
+            <section class="panel resizable-box" data-resize-id="evidence-panel" data-move-id="evidence-panel">
+              <div class="section-title"><h2>핵심 근거</h2></div>
+              <ul id="evidence"></ul>
+            </section>
+            <section class="panel resizable-box" data-resize-id="risks-panel" data-move-id="risks-panel">
+              <div class="section-title"><h2>핵심 리스크</h2></div>
+              <ul id="risks"></ul>
+            </section>
           </div>
-        </div>
-        <div class="chart-wrap">
-          <canvas id="priceChart"></canvas>
-          <div class="chart-watermark">KR Stock</div>
-          <div id="chartLegend" class="chart-legend"></div>
-          <div id="chartTooltip" class="chart-tooltip hidden"></div>
-          <div id="chartEmpty" class="chart-empty">차트 데이터 대기 중</div>
-        </div>
-      </section>
 
-      <div class="grid">
-        <section class="panel">
-          <div class="section-title"><h2>핵심 근거</h2></div>
-          <ul id="evidence"></ul>
-        </section>
-        <section class="panel">
-          <div class="section-title"><h2>핵심 리스크</h2></div>
-          <ul id="risks"></ul>
-        </section>
+          <section class="panel resizable-box" data-resize-id="related-stocks-panel" data-move-id="related-stocks-panel">
+            <div class="section-title">
+              <h2>관련주 맵</h2>
+              <span class="hint">같은 테마·섹터·뉴스 맥락 후보</span>
+            </div>
+            <div id="relatedStocks" class="decision-grid movable-zone" data-move-zone="related-stocks"></div>
+          </section>
+
+          <section class="panel resizable-box" data-resize-id="trader-scenario-panel" data-move-id="trader-scenario-panel">
+            <div class="section-title">
+              <h2>조건부 매매 시나리오</h2>
+              <span class="hint">브로커 실행은 별도 레이어</span>
+            </div>
+            <div id="traderScenario" class="scenario-grid movable-zone" data-move-zone="trader-scenario"></div>
+          </section>
+
+          <section class="panel resizable-box" data-resize-id="risk-review-panel" data-move-id="risk-review-panel">
+            <div class="section-title">
+              <h2>리스크 검토</h2>
+              <span class="hint">공격 · 중립 · 보수 관점</span>
+            </div>
+            <div id="riskReviews" class="decision-grid movable-zone" data-move-zone="risk-reviews"></div>
+          </section>
+
+          <section class="panel resizable-box" data-resize-id="data-quality-panel" data-move-id="data-quality-panel">
+            <div class="section-title">
+              <h2>데이터 품질 / 실행 기록</h2>
+              <span class="hint">누락 · 경고 · LLM trace</span>
+            </div>
+            <div id="dataQuality" class="scenario-grid movable-zone" data-move-zone="data-quality"></div>
+          </section>
+        </aside>
       </div>
-
-      <section class="panel">
-        <div class="section-title">
-          <h2>매매 기법</h2>
-          <span class="hint">좋음/나쁨은 리포트용 판단이며 매수 지시가 아닙니다.</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>유형</th>
-                <th>기법</th>
-                <th>판정</th>
-                <th>신뢰도</th>
-                <th>현재 맞는 근거</th>
-                <th>부족/리스크</th>
-                <th>확인할 진입 기준</th>
-                <th>무효/청산 기준</th>
-              </tr>
-            </thead>
-            <tbody id="rules"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section class="panel">
-        <div class="section-title"><h2>전체 리포트</h2><span class="hint">복사용 markdown</span></div>
-        <pre id="markdown"></pre>
-      </section>
     </section>
   </main>
   <script>
@@ -1349,17 +2073,657 @@ HTML = r"""<!doctype html>
         ? `<div class="error">${escapeHtml(message)}</div>`
         : `<div class="loading">${escapeHtml(message)}</div>`;
     }
+    function selectedLlmModel() {
+      return $("llmModel").value || "gpt-5.5";
+    }
+    function restoreLlmModel(savedModel) {
+      const modelSelect = $("llmModel");
+      const knownModels = Array.from(modelSelect.options).map(option => option.value);
+      if (savedModel && knownModels.includes(savedModel)) {
+        modelSelect.value = savedModel;
+      }
+    }
+    const dashboardSideWidthKey = "krStockAgent.dashboardSideWidth";
+    const boxHeightsKey = "krStockAgent.boxHeights";
+    const boxSizesKey = "krStockAgent.boxSizes";
+    const boxOrderKey = "krStockAgent.boxOrder";
+    const legacyBoxPositionsKey = "krStockAgent.boxPositions";
+    const uiStateKey = "krStockAgent.uiState.v1";
+    const snapshotDbName = "krStockAgent.uiSnapshot";
+    const snapshotStoreName = "snapshots";
+    const analysisSnapshotKey = "lastAnalysis";
+    let dashboardResizeState = null;
+    let boxResizeState = null;
+    let boxMoveState = null;
+    function isNarrowLayout() {
+      return (window.innerWidth || document.documentElement.clientWidth || 1280) <= 1060;
+    }
+    function dashboardSideWidthBounds() {
+      const viewport = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const min = 320;
+      const max = Math.max(min, Math.min(780, viewport - 620));
+      return {min, max};
+    }
+    function clampDashboardSideWidth(width) {
+      const {min, max} = dashboardSideWidthBounds();
+      return Math.max(min, Math.min(max, Math.round(Number(width) || 0)));
+    }
+    function applyDashboardSideWidth(width, persist = false) {
+      const clamped = clampDashboardSideWidth(width);
+      document.documentElement.style.setProperty("--dashboard-side-width", `${clamped}px`);
+      if (persist) {
+        try { localStorage.setItem(dashboardSideWidthKey, String(clamped)); } catch (_) {}
+      }
+      if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+      return clamped;
+    }
+    function restoreDashboardSideWidth() {
+      try {
+        const saved = Number(localStorage.getItem(dashboardSideWidthKey));
+        if (Number.isFinite(saved) && saved > 0) applyDashboardSideWidth(saved);
+      } catch (_) {}
+    }
+    function beginDashboardResize(event) {
+      if (window.matchMedia("(max-width: 1060px)").matches) return;
+      const side = document.querySelector(".dashboard-side");
+      if (!side) return;
+      event.preventDefault();
+      dashboardResizeState = {
+        startX: event.clientX,
+        startWidth: side.getBoundingClientRect().width,
+      };
+      document.body.classList.add("resizing-layout");
+      try { $("layoutResizeHandle").setPointerCapture(event.pointerId); } catch (_) {}
+    }
+    function updateDashboardResize(event) {
+      if (!dashboardResizeState) return;
+      const nextWidth = dashboardResizeState.startWidth + dashboardResizeState.startX - event.clientX;
+      applyDashboardSideWidth(nextWidth);
+    }
+    function endDashboardResize() {
+      if (!dashboardResizeState) return;
+      const current = getComputedStyle(document.documentElement).getPropertyValue("--dashboard-side-width");
+      applyDashboardSideWidth(parseFloat(current), true);
+      dashboardResizeState = null;
+      document.body.classList.remove("resizing-layout");
+    }
+    function resetDashboardSideWidth() {
+      document.documentElement.style.removeProperty("--dashboard-side-width");
+      try { localStorage.removeItem(dashboardSideWidthKey); } catch (_) {}
+      if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+    }
+    function resizeKey(value) {
+      return String(value ?? "box")
+        .trim()
+        .replace(/\s+/g, "-")
+        .replace(/[^0-9A-Za-z가-힣_.:-]/g, "")
+        .slice(0, 80) || "box";
+    }
+    function resizeAttr(value) {
+      return escapeHtml(resizeKey(value));
+    }
+    function readBoxHeights() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(boxHeightsKey) || "{}");
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch (_) {
+        return {};
+      }
+    }
+    function readBoxSizes() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(boxSizesKey) || "{}");
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch (_) {
+        return {};
+      }
+    }
+    function writeBoxSize(id, size) {
+      if (!id) return;
+      const map = readBoxSizes();
+      const current = map[id] && typeof map[id] === "object" ? map[id] : {};
+      map[id] = {...current};
+      if (Number.isFinite(Number(size.width)) && Number(size.width) > 0) map[id].width = Math.round(Number(size.width));
+      if (Number.isFinite(Number(size.height)) && Number(size.height) > 0) map[id].height = Math.round(Number(size.height));
+      if (Number.isFinite(Number(size.columns)) && Number(size.columns) > 0) map[id].columns = Math.round(Number(size.columns));
+      try { localStorage.setItem(boxSizesKey, JSON.stringify(map)); } catch (_) {}
+    }
+    function removeBoxSize(id) {
+      if (!id) return;
+      const map = readBoxSizes();
+      delete map[id];
+      try { localStorage.setItem(boxSizesKey, JSON.stringify(map)); } catch (_) {}
+      const legacy = readBoxHeights();
+      delete legacy[id];
+      try { localStorage.setItem(boxHeightsKey, JSON.stringify(legacy)); } catch (_) {}
+    }
+    const boxGridUnit = 12;
+    function snapBoxPixels(value) {
+      return Math.max(boxGridUnit, Math.round((Number(value) || 0) / boxGridUnit) * boxGridUnit);
+    }
+    function clampBoxHeight(box, height) {
+      const min = Number(box.dataset.resizeMin || 72);
+      const viewport = window.innerHeight || 900;
+      const viewportLimit = viewport * (isNarrowLayout() ? 0.90 : 1.05);
+      const shrinkMax = shrinkOnlyMaxHeight(box);
+      const maxLimit = shrinkMax ? Math.min(shrinkMax, viewportLimit) : viewportLimit;
+      const max = Math.max(min, Math.min(1100, maxLimit));
+      return Math.max(min, Math.min(max, snapBoxPixels(height || min)));
+    }
+    function gridColumnCount(zone) {
+      if (!zone) return 1;
+      const columns = getComputedStyle(zone).gridTemplateColumns;
+      if (!columns || columns === "none") return 1;
+      return Math.max(1, columns.split(" ").filter(Boolean).length);
+    }
+    function isGridChild(box) {
+      const parent = box && box.parentElement;
+      return Boolean(parent && getComputedStyle(parent).display.includes("grid"));
+    }
+    function isShrinkOnlyBox(box) {
+      return Boolean(box && box.classList && box.classList.contains("resizable-card"));
+    }
+    function rememberShrinkOnlyBaseSize(box) {
+      if (!isShrinkOnlyBox(box)) return;
+      const rect = box.getBoundingClientRect();
+      if (!box.dataset.resizeBaseHeight && rect.height > 0) {
+        box.dataset.resizeBaseHeight = String(Math.round(rect.height));
+      }
+      if (!box.dataset.resizeBaseWidth && rect.width > 0) {
+        box.dataset.resizeBaseWidth = String(Math.round(rect.width));
+      }
+    }
+    function shrinkOnlyMaxHeight(box) {
+      const base = Number(box && box.dataset ? box.dataset.resizeBaseHeight : 0);
+      return Number.isFinite(base) && base > 0 ? base : null;
+    }
+    function shrinkOnlyMaxWidth(box) {
+      const base = Number(box && box.dataset ? box.dataset.resizeBaseWidth : 0);
+      return Number.isFinite(base) && base > 0 ? base : null;
+    }
+    function clampGridSpan(box, span) {
+      const cols = gridColumnCount(box && box.parentElement);
+      return Math.max(1, Math.min(cols, Math.round(Number(span) || 1)));
+    }
+    function gridSpanForWidth(box, width) {
+      const parent = box && box.parentElement;
+      const cols = gridColumnCount(parent);
+      if (!parent || cols <= 1) return 1;
+      const styles = getComputedStyle(parent);
+      const gap = parseFloat(styles.columnGap || styles.gap || "0") || 0;
+      const parentWidth = parent.getBoundingClientRect().width;
+      const colWidth = Math.max(1, (parentWidth - gap * (cols - 1)) / cols);
+      const raw = (Number(width) + gap) / (colWidth + gap);
+      return clampGridSpan(box, Math.ceil(raw));
+    }
+    function applyBoxColumnSpan(box, span) {
+      if (!box) return;
+      const nextSpan = isShrinkOnlyBox(box) ? 1 : clampGridSpan(box, span);
+      box.dataset.gridSpan = String(nextSpan);
+      if (nextSpan > 1) box.style.gridColumn = `span ${nextSpan}`;
+      else box.style.gridColumn = "";
+      box.style.width = "";
+    }
+    function clearBoxColumnSpan(box) {
+      if (!box) return;
+      delete box.dataset.gridSpan;
+      box.style.gridColumn = "";
+    }
+    function clampBoxWidth(box, width) {
+      const requestedMin = Number(box.dataset.resizeMinWidth || 140);
+      const parent = box && box.parentElement ? box.parentElement : null;
+      const parentWidth = parent ? parent.getBoundingClientRect().width : 0;
+      const viewport = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const basis = Math.max(0, parentWidth || viewport);
+      const shrinkMax = shrinkOnlyMaxWidth(box);
+      const maxBasis = shrinkMax ? Math.min(shrinkMax, basis) : basis;
+      const max = Math.max(80, Math.floor(maxBasis - 2));
+      const min = Math.min(Math.max(80, requestedMin), max);
+      return Math.max(min, Math.min(max, snapBoxPixels(width || min)));
+    }
+    function applyBoxInlineSize(box, width) {
+      if (!box) return;
+      if (isGridChild(box)) {
+        applyBoxColumnSpan(box, gridSpanForWidth(box, width));
+      } else if (isNarrowLayout()) {
+        box.style.width = "";
+      } else {
+        box.style.width = `${clampBoxWidth(box, width)}px`;
+      }
+    }
+    function fitBoxSizeToContainer(box) {
+      if (!box) return;
+      const savedSpan = Number(box.dataset.gridSpan || 0);
+      if (isGridChild(box)) {
+        box.style.width = "";
+        if (Number.isFinite(savedSpan) && savedSpan > 0) applyBoxColumnSpan(box, savedSpan);
+      } else {
+        clearBoxColumnSpan(box);
+        const width = parseFloat(box.style.width || "");
+        if (isNarrowLayout()) {
+          box.style.width = "";
+        } else if (Number.isFinite(width) && width > 0) {
+          box.style.width = `${clampBoxWidth(box, width)}px`;
+        }
+      }
+      const height = parseFloat(box.style.height || "");
+      if (Number.isFinite(height) && height > 0) {
+        box.style.height = `${clampBoxHeight(box, height)}px`;
+      }
+      updateBoxFixedState(box);
+    }
+    function fitAllBoxBounds(root = document) {
+      root.querySelectorAll(".resizable-box").forEach(fitBoxSizeToContainer);
+    }
+    const boxEdgeSize = 18;
+    const boxResizeHandleEdges = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
+    function boxResizeEdgeFromEvent(event, box) {
+      if (!event || !box) return "";
+      const rect = box.getBoundingClientRect();
+      if (!rect.width || !rect.height) return "";
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      if (x < 0 || y < 0 || x > rect.width || y > rect.height) return "";
+      const nearLeft = x <= boxEdgeSize;
+      const nearRight = rect.width - x <= boxEdgeSize;
+      const nearTop = y <= boxEdgeSize;
+      const nearBottom = rect.height - y <= boxEdgeSize;
+      let edge = "";
+      if (nearTop) edge += "n";
+      else if (nearBottom) edge += "s";
+      if (nearLeft) edge += "w";
+      else if (nearRight) edge += "e";
+      return edge;
+    }
+    function boxResizeCursor(edge) {
+      if (edge === "n" || edge === "s") return "ns-resize";
+      if (edge === "e" || edge === "w") return "ew-resize";
+      if (edge === "ne" || edge === "sw") return "nesw-resize";
+      if (edge === "nw" || edge === "se") return "nwse-resize";
+      return "";
+    }
+    function updateBoxEdgeCursor(event) {
+      if (boxResizeState || boxMoveState || document.body.classList.contains("moving-layout")) return;
+      const box = event.currentTarget;
+      const edge = boxResizeEdgeFromEvent(event, box);
+      box.classList.toggle("edge-hover", Boolean(edge));
+      box.style.cursor = edge ? boxResizeCursor(edge) : "";
+    }
+    function clearBoxEdgeCursor(event) {
+      const box = event.currentTarget;
+      if (!box) return;
+      box.classList.remove("edge-hover");
+      box.style.cursor = "";
+    }
+    function updateBoxFixedState(box) {
+      if (!box) return;
+      const hasFixedSize = Boolean(box.style.height || box.style.width);
+      box.classList.toggle("box-size-fixed", hasFixedSize);
+    }
+    function installResizableBox(box) {
+      if (!box || box.dataset.resizeReady === "1") return;
+      box.dataset.resizeReady = "1";
+      rememberShrinkOnlyBaseSize(box);
+      const id = box.dataset.resizeId || box.id || "";
+      if (id) {
+        const savedSize = readBoxSizes()[id] || {};
+        const legacyHeight = readBoxHeights()[id];
+        const savedHeight = Number(savedSize.height ?? legacyHeight);
+        const savedWidth = Number(savedSize.width);
+        const savedColumns = Number(savedSize.columns);
+        if (Number.isFinite(savedHeight) && savedHeight > 0) {
+          box.style.height = `${clampBoxHeight(box, savedHeight)}px`;
+        }
+        if (Number.isFinite(savedColumns) && savedColumns > 0 && isGridChild(box)) {
+          applyBoxColumnSpan(box, savedColumns);
+        } else if (Number.isFinite(savedWidth) && savedWidth > 0 && !isGridChild(box) && !isNarrowLayout()) {
+          box.style.width = `${clampBoxWidth(box, savedWidth)}px`;
+        }
+      }
+      fitBoxSizeToContainer(box);
+      boxResizeHandleEdges.forEach(edge => {
+        const handle = document.createElement("div");
+        handle.className = `box-resize-edge ${edge}`;
+        handle.dataset.boxResizeEdge = edge;
+        handle.setAttribute("aria-hidden", "true");
+        handle.addEventListener("pointerdown", beginBoxResize);
+        handle.addEventListener("dblclick", resetBoxSize);
+        box.appendChild(handle);
+      });
+      box.addEventListener("pointermove", updateBoxEdgeCursor);
+      box.addEventListener("pointerleave", clearBoxEdgeCursor);
+      box.addEventListener("pointerdown", beginBoxResize);
+      box.addEventListener("dblclick", resetBoxSize);
+    }
+    function installResizableBoxes(root = document) {
+      root.querySelectorAll(".resizable-box").forEach(installResizableBox);
+    }
+    function beginBoxResize(event) {
+      if (event.button !== 0) return;
+      const rawTarget = event.currentTarget;
+      const box = rawTarget && rawTarget.closest ? rawTarget.closest(".resizable-box") : rawTarget;
+      const edge = rawTarget && rawTarget.dataset && rawTarget.dataset.boxResizeEdge
+        ? rawTarget.dataset.boxResizeEdge
+        : boxResizeEdgeFromEvent(event, box);
+      if (!box || !edge) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const rect = box.getBoundingClientRect();
+      const cursor = boxResizeCursor(edge) || "nwse-resize";
+      document.documentElement.style.setProperty("--box-resize-cursor", cursor);
+      boxResizeState = {
+        box,
+        edge,
+        id: box.dataset.resizeId || box.id || "",
+        startX: event.clientX,
+        startY: event.clientY,
+        startWidth: rect.width,
+        startHeight: rect.height,
+      };
+      box.classList.add("edge-hover");
+      box.style.cursor = cursor;
+      document.body.classList.add("resizing-box");
+      try { rawTarget.setPointerCapture(event.pointerId); } catch (_) {}
+    }
+    function updateBoxResize(event) {
+      if (!boxResizeState) return;
+      event.preventDefault();
+      const {box, edge, startX, startY, startWidth, startHeight} = boxResizeState;
+      const dx = event.clientX - startX;
+      const dy = event.clientY - startY;
+      if (edge.includes("e") || edge.includes("w")) {
+        const nextWidth = edge.includes("w") ? startWidth - dx : startWidth + dx;
+        applyBoxInlineSize(box, nextWidth);
+      }
+      if (edge.includes("n") || edge.includes("s")) {
+        const nextHeight = edge.includes("n") ? startHeight - dy : startHeight + dy;
+        box.style.height = `${clampBoxHeight(box, nextHeight)}px`;
+      }
+      updateBoxFixedState(box);
+      if (box.id === "chartPanel" && chartPayload && activeChartPeriod) {
+        drawChart(activeChartPeriod);
+      }
+    }
+    function endBoxResize() {
+      if (!boxResizeState) return;
+      const box = boxResizeState.box;
+      const id = boxResizeState.id;
+      if (id) {
+        const rect = box.getBoundingClientRect();
+        writeBoxSize(id, {width: rect.width, height: rect.height, columns: box.dataset.gridSpan});
+      }
+      box.classList.remove("edge-hover");
+      box.style.cursor = "";
+      boxResizeState = null;
+      document.body.classList.remove("resizing-box");
+      document.documentElement.style.removeProperty("--box-resize-cursor");
+    }
+    function resetBoxSize(event) {
+      const rawTarget = event.currentTarget;
+      const box = rawTarget && rawTarget.closest ? rawTarget.closest(".resizable-box") : rawTarget;
+      const edge = rawTarget && rawTarget.dataset && rawTarget.dataset.boxResizeEdge
+        ? rawTarget.dataset.boxResizeEdge
+        : boxResizeEdgeFromEvent(event, box);
+      if (!box || !edge) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const id = box.dataset.resizeId || box.id || "";
+      box.style.height = "";
+      box.style.width = "";
+      clearBoxColumnSpan(box);
+      updateBoxFixedState(box);
+      removeBoxSize(id);
+      if (box.id === "chartPanel" && chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+    }
+    function readBoxOrder() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(boxOrderKey) || "{}");
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch (_) {
+        return {};
+      }
+    }
+    function moveZoneId(zone) {
+      return zone && (zone.dataset.moveZone || zone.id || "");
+    }
+    function movableChildren(zone) {
+      return Array.from(zone ? zone.children : []).filter(child => child.dataset && child.dataset.moveId);
+    }
+    function rememberDefaultBoxOrder(zone) {
+      const current = movableChildren(zone).map(child => child.dataset.moveId);
+      if (!current.length) return;
+      let stored = [];
+      try { stored = JSON.parse(zone.dataset.defaultMoveOrder || "[]"); } catch (_) { stored = []; }
+      const sameSet = Array.isArray(stored)
+        && stored.length === current.length
+        && stored.every(moveId => current.includes(moveId));
+      if (!sameSet) zone.dataset.defaultMoveOrder = JSON.stringify(current);
+    }
+    function writeBoxOrder(zone) {
+      const id = moveZoneId(zone);
+      if (!id) return;
+      const map = readBoxOrder();
+      map[id] = movableChildren(zone).map(child => child.dataset.moveId);
+      try { localStorage.setItem(boxOrderKey, JSON.stringify(map)); } catch (_) {}
+    }
+    function restoreDefaultBoxOrder(zone) {
+      let order = [];
+      try { order = JSON.parse(zone.dataset.defaultMoveOrder || "[]"); } catch (_) { order = []; }
+      if (!Array.isArray(order) || !order.length) return;
+      const children = movableChildren(zone);
+      const byId = new Map(children.map(child => [child.dataset.moveId, child]));
+      order.forEach(moveId => {
+        const child = byId.get(moveId);
+        if (child && child.parentElement === zone) zone.appendChild(child);
+      });
+    }
+    function resetBoxOrder(event) {
+      event.preventDefault();
+      event.stopPropagation();
+      const zone = event.currentTarget.closest(".movable-zone");
+      const id = moveZoneId(zone);
+      if (!id) return;
+      const map = readBoxOrder();
+      delete map[id];
+      try { localStorage.setItem(boxOrderKey, JSON.stringify(map)); } catch (_) {}
+      restoreDefaultBoxOrder(zone);
+      if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+    }
+    function applyBoxOrder(zone) {
+      const id = moveZoneId(zone);
+      const order = id ? readBoxOrder()[id] : null;
+      if (!Array.isArray(order) || !order.length) return;
+      const children = movableChildren(zone);
+      const byId = new Map(children.map(child => [child.dataset.moveId, child]));
+      order.forEach(moveId => {
+        const child = byId.get(moveId);
+        if (child && child.parentElement === zone) zone.appendChild(child);
+      });
+    }
+    const boxDragIgnoreSelector = "input, select, textarea, button, a, label, summary, canvas, table, pre, code, [contenteditable='true'], .layout-resize-handle, .chart-controls, .chart-actions, .chart-wrap, .detail-toggle, .supply-history, .box-resize-edge";
+    function isBoxDragIgnoredTarget(target) {
+      return Boolean(target && target.closest && target.closest(boxDragIgnoreSelector));
+    }
+    function installMovableBox(item) {
+      if (!item || item.dataset.moveReady === "1") return;
+      item.dataset.moveReady = "1";
+      item.addEventListener("pointerdown", beginBoxMove);
+    }
+    function installMovableZones(root = document) {
+      root.querySelectorAll(".movable-zone").forEach(zone => {
+        rememberDefaultBoxOrder(zone);
+        applyBoxOrder(zone);
+        movableChildren(zone).forEach(installMovableBox);
+      });
+    }
+    function stripGhostIds(node) {
+      if (!node || !node.querySelectorAll) return;
+      if (node.id) node.removeAttribute("id");
+      node.querySelectorAll("[id]").forEach(child => child.removeAttribute("id"));
+    }
+    function createBoxMoveGhost(item, rect) {
+      const ghost = item.cloneNode(true);
+      stripGhostIds(ghost);
+      ghost.classList.add("moving-box-ghost");
+      ghost.setAttribute("aria-hidden", "true");
+      ghost.style.left = `${Math.round(rect.left)}px`;
+      ghost.style.top = `${Math.round(rect.top)}px`;
+      ghost.style.width = `${Math.round(rect.width)}px`;
+      ghost.style.height = `${Math.round(rect.height)}px`;
+      ghost.style.maxWidth = `${Math.round(rect.width)}px`;
+      ghost.style.maxHeight = `${Math.round(rect.height)}px`;
+      ghost.style.overflow = "hidden";
+      document.body.appendChild(ghost);
+      return ghost;
+    }
+    function moveBoxGhost(event) {
+      if (!boxMoveState || !boxMoveState.ghost) return;
+      const left = event.clientX - boxMoveState.offsetX;
+      const top = event.clientY - boxMoveState.offsetY;
+      boxMoveState.ghost.style.left = `${Math.round(left)}px`;
+      boxMoveState.ghost.style.top = `${Math.round(top)}px`;
+    }
+    function clearBoxDropMarker() {
+      if (!boxMoveState || !boxMoveState.dropTarget) return;
+      boxMoveState.dropTarget.classList.remove("drop-before", "drop-after");
+      boxMoveState.dropTarget = null;
+      boxMoveState.dropPlacement = "";
+    }
+    function setBoxDropMarker(target, placement) {
+      if (!boxMoveState || !target) return;
+      if (boxMoveState.dropTarget === target && boxMoveState.dropPlacement === placement) return;
+      clearBoxDropMarker();
+      target.classList.add(placement === "before" ? "drop-before" : "drop-after");
+      boxMoveState.dropTarget = target;
+      boxMoveState.dropPlacement = placement;
+    }
+    function scrollContainerForMove(zone) {
+      let current = zone;
+      while (current && current !== document.body && current !== document.documentElement) {
+        const style = getComputedStyle(current);
+        if (/(auto|scroll)/.test(style.overflowY) && current.scrollHeight > current.clientHeight + 2) {
+          return current;
+        }
+        current = current.parentElement;
+      }
+      return null;
+    }
+    function autoScrollBoxMove(event) {
+      if (!boxMoveState) return;
+      const margin = 76;
+      const maxStep = 26;
+      const scrollable = scrollContainerForMove(boxMoveState.zone);
+      if (scrollable) {
+        const rect = scrollable.getBoundingClientRect();
+        if (event.clientY < rect.top + margin) {
+          scrollable.scrollTop -= Math.min(maxStep, Math.ceil((rect.top + margin - event.clientY) / 3));
+          return;
+        }
+        if (event.clientY > rect.bottom - margin) {
+          scrollable.scrollTop += Math.min(maxStep, Math.ceil((event.clientY - (rect.bottom - margin)) / 3));
+          return;
+        }
+      }
+      if (event.clientY < margin) {
+        window.scrollBy(0, -Math.min(maxStep, Math.ceil((margin - event.clientY) / 3)));
+      } else if (event.clientY > window.innerHeight - margin) {
+        window.scrollBy(0, Math.min(maxStep, Math.ceil((event.clientY - (window.innerHeight - margin)) / 3)));
+      }
+    }
+    function beginBoxMove(event) {
+      if (event.button !== 0) return;
+      const item = event.currentTarget;
+      const zone = item && item.parentElement && item.parentElement.classList.contains("movable-zone") ? item.parentElement : null;
+      if (!item || !zone) return;
+      if (event.target && event.target.closest && event.target.closest("[data-move-id]") !== item) return;
+      if (isBoxDragIgnoredTarget(event.target)) return;
+      if (item.classList.contains("resizable-box") && boxResizeEdgeFromEvent(event, item)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = item.getBoundingClientRect();
+      const ghost = createBoxMoveGhost(item, rect);
+      boxMoveState = {
+        item,
+        zone,
+        ghost,
+        offsetX: event.clientX - rect.left,
+        offsetY: event.clientY - rect.top,
+        dropTarget: null,
+        dropPlacement: "",
+        moved: false,
+        previousPointerEvents: item.style.pointerEvents || "",
+        previousWillChange: item.style.willChange || "",
+      };
+      item.classList.add("moving-box");
+      zone.classList.add("move-zone-active");
+      item.style.pointerEvents = "none";
+      item.style.willChange = "auto";
+      document.body.classList.add("moving-layout");
+      try { item.setPointerCapture(event.pointerId); } catch (_) {}
+    }
+    function shouldInsertBefore(event, target, zone) {
+      const rect = target.getBoundingClientRect();
+      const display = getComputedStyle(zone).display;
+      if (display.includes("grid")) {
+        const y = event.clientY;
+        if (y < rect.top + rect.height * 0.35) return true;
+        if (y > rect.top + rect.height * 0.65) return false;
+        return event.clientX < rect.left + rect.width / 2;
+      }
+      return event.clientY < rect.top + rect.height / 2;
+    }
+    function updateBoxMove(event) {
+      if (!boxMoveState) return;
+      event.preventDefault();
+      moveBoxGhost(event);
+      autoScrollBoxMove(event);
+      const {item, zone} = boxMoveState;
+      const hovered = document.elementFromPoint(event.clientX, event.clientY);
+      const target = hovered && hovered.closest("[data-move-id]");
+      if (!target || target === item || target.parentElement !== zone) {
+        clearBoxDropMarker();
+        return;
+      }
+      boxMoveState.moved = true;
+      const placement = shouldInsertBefore(event, target, zone) ? "before" : "after";
+      setBoxDropMarker(target, placement);
+      if (placement === "before") zone.insertBefore(item, target);
+      else zone.insertBefore(item, target.nextSibling);
+    }
+    function endBoxMove() {
+      if (!boxMoveState) return;
+      const {item, zone, moved, ghost} = boxMoveState;
+      clearBoxDropMarker();
+      item.classList.remove("moving-box");
+      zone.classList.remove("move-zone-active");
+      item.style.pointerEvents = boxMoveState.previousPointerEvents;
+      item.style.willChange = boxMoveState.previousWillChange;
+      if (ghost && ghost.parentElement) ghost.parentElement.removeChild(ghost);
+      document.body.classList.remove("moving-layout");
+      if (moved) writeBoxOrder(zone);
+      boxMoveState = null;
+      if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+    }
     function escapeHtml(value) {
       return String(value ?? "").replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
     }
+    function displayText(value) {
+      if (Array.isArray(value)) return value.map(displayText).filter(Boolean).join(", ");
+      if (value && typeof value === "object") {
+        const picked = value.claim ?? value.text ?? value.summary ?? value.thesis ?? value.headline ?? value.name ?? value.agent ?? value.role ?? "";
+        if (picked) return displayText(picked);
+        try { return JSON.stringify(value); } catch (_) { return String(value); }
+      }
+      return String(value ?? "");
+    }
     function cleanDisplayText(value) {
-      return String(value ?? "").replace(/\s*\[[^\]]+\]\s*$/g, "").trim();
+      return displayText(value).replace(/\s*\[[^\]]+\]\s*$/g, "").trim();
     }
     function listHtml(items, options = {}) {
       if (!items || !items.length) return `<li>${escapeHtml(options.empty || "없음")}</li>`;
       return items.map(item => {
-        const text = options.stripRefs ? cleanDisplayText(item) : String(item ?? "");
-        return `<li>${escapeHtml(text || item)}</li>`;
+        const text = options.stripRefs ? cleanDisplayText(item) : displayText(item);
+        return `<li>${escapeHtml(text || displayText(item))}</li>`;
       }).join("");
     }
     function textList(items, empty) {
@@ -1370,6 +2734,181 @@ HTML = r"""<!doctype html>
       const cls = String(verdict || "자료부족").replace(/\s+/g, "");
       return `<span class="badge ${escapeHtml(cls)}">${escapeHtml(verdict || "자료부족")}</span>`;
     }
+    function confidenceText(value) {
+      return typeof value === "number" ? `${Math.round(value * 100)}%` : "-";
+    }
+    function agentLabel(value) {
+      const map = {
+        flow_analyst: "수급",
+        macro_market_analyst: "시장/매크로",
+        liquidity_analyst: "유동성",
+        relative_strength_analyst: "상대강도",
+        news_analyst: "뉴스",
+        disclosure_analyst: "공시",
+        catalyst_analyst: "재료",
+        overhang_analyst: "오버행",
+        theme_analyst: "테마",
+        related_stock_analyst: "관련주",
+        technical_analyst: "차트",
+        strategy_analyst: "전략",
+        after_hours_analyst: "시간외",
+        fundamental_analyst: "실적/재무",
+        data_quality_analyst: "데이터 검수",
+        memory_analyst: "이전 기록"
+      };
+      return map[value] || value || "-";
+    }
+    function roleLabel(value) {
+      const map = {aggressive: "공격", neutral: "중립", conservative: "보수", bull: "상방", bear: "하방"};
+      return map[value] || value || "-";
+    }
+    function detailHtml(label, innerHtml) {
+      return `<details class="detail-toggle"><summary>${escapeHtml(label)}</summary><div class="detail-body">${innerHtml}</div></details>`;
+    }
+    function renderAgentSections(sections, pending = false) {
+      const rows = Array.isArray(sections) ? sections : [];
+      $("agentSections").innerHTML = rows.length ? rows.map(section => {
+        const agents = Array.isArray(section.agents) ? section.agents : [];
+        const coverage = section.coverage || {};
+        return `
+          <div class="agent-section-card resizable-box" data-resize-id="agent-section-${resizeAttr(section.id || section.label || "분석")}" data-move-id="agent-section-${resizeAttr(section.id || section.label || "분석")}">
+            <h3>${escapeHtml(section.label || section.id || "분석")}</h3>
+            <div class="agent-section-meta">${escapeHtml(coverage.present ?? agents.length)} / ${escapeHtml(coverage.expected ?? agents.length)}개 관점</div>
+            <div class="agent-list movable-zone" data-move-zone="agent-list-${resizeAttr(section.id || section.label || "section")}">
+              ${agents.length ? agents.map(report => `
+                <article class="agent-card resizable-box resizable-card" data-resize-id="agent-${resizeAttr(section.id || section.label || "section")}-${resizeAttr(report.agent || "agent")}" data-move-id="agent-${resizeAttr(section.id || section.label || "section")}-${resizeAttr(report.agent || "agent")}">
+                  <div class="agent-card-head">
+                    <span class="agent-name">${escapeHtml(agentLabel(report.agent))}</span>
+                    <span class="agent-meta">
+                      <span class="pill">${escapeHtml(report.stance || "-")}</span>
+                      <span class="pill">${escapeHtml(confidenceText(report.confidence))}</span>
+                    </span>
+                  </div>
+                  <p class="agent-summary">${escapeHtml(report.summary || "요약 없음")}</p>
+                  ${detailHtml("근거 / 리스크 / 미확인 보기", `
+                    <div class="mini-title">근거</div>
+                    <ul class="mini-list">${listHtml(report.key_evidence || report.evidence || [], {stripRefs: true, empty: "근거 부족"})}</ul>
+                    <div class="mini-title">리스크/미확인</div>
+                    <ul class="mini-list">${listHtml([...(report.risks || []), ...(report.unknowns || [])], {stripRefs: true, empty: "없음"})}</ul>
+                  `)}
+                </article>`).join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "에이전트 결과 없음")}</div>`}
+            </div>
+          </div>`;
+      }).join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "에이전트 결과 없음")}</div>`;
+    }
+    function relationLabel(value) {
+      const map = {high: "강함", medium: "보통", low: "약함", unknown: "미확인"};
+      return map[value] || value || "미확인";
+    }
+    function renderRelatedStocks(items, caveats = [], pending = false) {
+      const rows = Array.isArray(items) ? items : [];
+      const notes = Array.isArray(caveats) ? caveats : [];
+      const noteHtml = notes.length
+        ? `<article class="decision-card resizable-box resizable-card" data-resize-id="related-caveats" data-move-id="related-caveats"><h3>주의</h3><ul class="mini-list">${listHtml(notes, {stripRefs: true, empty: "없음"})}</ul></article>`
+        : "";
+      $("relatedStocks").innerHTML = rows.length ? rows.slice(0, 12).map(item => {
+        const themes = Array.isArray(item.themes) ? item.themes : [];
+        const relationText = relationLabel(item.relation_strength || item.strength);
+        const code = item.symbol || item.code || "";
+        const name = item.name || code || "관련주";
+        const summary = item.summary || item.relationship || (themes.length ? `${themes.slice(0, 3).join(", ")} 공유` : "관련 후보");
+        const reasons = item.why_related || item.reasons || item.reason || [];
+        const risks = item.risks || [];
+        const gaps = item.info_gaps || item.unknowns || [];
+        return `
+          <article class="decision-card resizable-box resizable-card" data-resize-id="related-${resizeAttr(code || name)}" data-move-id="related-${resizeAttr(code || name)}">
+            <h3>${escapeHtml(name)}${code ? ` <span class="muted">${escapeHtml(code)}</span>` : ""}</h3>
+            <div class="agent-section-meta">관계 강도 ${escapeHtml(relationText)}${item.relationship ? ` · ${escapeHtml(item.relationship)}` : ""}</div>
+            <p class="agent-summary">${escapeHtml(cleanDisplayText(summary) || "관련 후보")}</p>
+            ${detailHtml("관계 근거 / 리스크 / 미확인 보기", `
+              <div class="mini-title">관계 근거</div>
+              <ul class="mini-list">${listHtml(Array.isArray(reasons) ? reasons : [reasons], {stripRefs: true, empty: "근거 부족"})}</ul>
+              <div class="mini-title">테마/섹터</div>
+              <ul class="mini-list">${listHtml(themes, {stripRefs: true, empty: "테마 정보 없음"})}</ul>
+              <div class="mini-title">리스크</div>
+              <ul class="mini-list">${listHtml(risks, {stripRefs: true, empty: "개별 리스크 미분석"})}</ul>
+              <div class="mini-title">미확인</div>
+              <ul class="mini-list">${listHtml(gaps, {stripRefs: true, empty: "없음"})}</ul>
+            `)}
+          </article>`;
+      }).join("") + noteHtml : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "관련주 후보 없음")}</div>`;
+    }
+    function debateCard(title, item, supportKeys = ["support", "key_evidence"], riskKeys = ["challenges", "key_risks"]) {
+      const supports = supportKeys.flatMap(key => Array.isArray(item[key]) ? item[key] : []);
+      const risks = riskKeys.flatMap(key => Array.isArray(item[key]) ? item[key] : []);
+      return `
+        <article class="decision-card resizable-box resizable-card" data-resize-id="debate-${resizeAttr(title)}" data-move-id="debate-${resizeAttr(title)}">
+          <h3>${escapeHtml(title)}</h3>
+          <div class="agent-section-meta">${escapeHtml(item.rating || item.role || "")} ${item.confidence !== undefined ? `· ${escapeHtml(confidenceText(item.confidence))}` : ""}</div>
+          <p class="agent-summary">${escapeHtml(item.thesis || item.summary || "요약 없음")}</p>
+          ${detailHtml("근거 / 반론 보기", `
+            <div class="mini-title">근거</div>
+            <ul class="mini-list">${listHtml(supports, {stripRefs: true, empty: "없음"})}</ul>
+            <div class="mini-title">반론/리스크</div>
+            <ul class="mini-list">${listHtml(risks, {stripRefs: true, empty: "없음"})}</ul>
+          `)}
+        </article>`;
+    }
+    function renderDebate(data, pending = false) {
+      const debate = data.debate || {};
+      const research = debate.research_manager || data.research_decision || {};
+      const cards = [
+        debateCard("상방 논리", debate.bull || {}, ["support"], ["challenges"]),
+        debateCard("하방 논리", debate.bear || {}, ["support"], ["challenges"]),
+        debateCard("1차 결론", research || {}, ["key_evidence"], ["key_risks", "conflicts"])
+      ];
+      const hasContent = [debate.bull, debate.bear, research].some(item => item && Object.keys(item).length);
+      $("debatePanel").innerHTML = hasContent ? cards.join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "토론 결과 없음")}</div>`;
+    }
+    function scenarioRow(label, value, empty = "-") {
+      return `<div class="scenario-row resizable-box resizable-card" data-resize-id="scenario-${resizeAttr(label)}" data-move-id="scenario-${resizeAttr(label)}"><div class="k">${escapeHtml(label)}</div><div class="v">${escapeHtml(cleanDisplayText(value) || empty)}</div></div>`;
+    }
+    function renderTraderScenario(scenario, pending = false) {
+      const item = scenario || {};
+      const hasContent = Object.keys(item).length > 0;
+      $("traderScenario").innerHTML = hasContent ? [
+        scenarioRow("판단", item.action || item.final_action),
+        detailHtml("진입/손절/목표/비중 상세 보기", [
+          scenarioRow("진입 조건", item.entry_plan || item.entry_zone),
+          scenarioRow("무효/손절", item.stop_loss || item.invalidation),
+          scenarioRow("목표 논리", item.target_logic || item.target),
+          scenarioRow("비중", item.position_size_logic || item.position_size)
+        ].join(""))
+      ].join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "시나리오 없음")}</div>`;
+    }
+    function renderRiskReviews(reviews, pending = false) {
+      const rows = Array.isArray(reviews) ? reviews : [];
+      $("riskReviews").innerHTML = rows.length ? rows.map(item => `
+        <article class="decision-card resizable-box resizable-card" data-resize-id="risk-${resizeAttr(item.role || "risk")}" data-move-id="risk-${resizeAttr(item.role || "risk")}">
+          <h3>${escapeHtml(roleLabel(item.role))}</h3>
+          <div class="agent-section-meta">위험도 ${escapeHtml(item.risk_level || "-")} · ${escapeHtml(confidenceText(item.confidence))}</div>
+          ${detailHtml("차단 조건 / 주의 / 다음 확인 보기", `
+            <div class="mini-title">차단 조건</div>
+            <ul class="mini-list">${listHtml(item.blockers || [], {stripRefs: true, empty: "없음"})}</ul>
+            <div class="mini-title">주의</div>
+            <ul class="mini-list">${listHtml(item.cautions || [], {stripRefs: true, empty: "없음"})}</ul>
+            <div class="mini-title">다음 확인</div>
+            <ul class="mini-list">${listHtml(item.required_checks || [], {stripRefs: true, empty: "없음"})}</ul>
+          `)}
+        </article>`).join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "리스크 검토 없음")}</div>`;
+    }
+    function renderDataQuality(data, pending = false) {
+      const quality = data.data_quality || {};
+      const failures = Array.isArray(data.llm_failures) ? data.llm_failures : [];
+      const trace = Array.isArray(data.llm_trace) ? data.llm_trace : [];
+      const failureTexts = failures.map(item => `${item.agent || "agent"}: ${item.error || ""}`);
+      const hasContent = Object.keys(quality).length || failures.length || trace.length;
+      $("dataQuality").innerHTML = hasContent ? [
+        scenarioRow("품질 위험도", quality.risk_level || "-"),
+        detailHtml("누락 / 경고 / 실행 기록 보기", [
+          `<div class="scenario-row resizable-box resizable-card" data-resize-id="quality-missing" data-move-id="quality-missing"><div class="k">누락</div><ul class="mini-list">${listHtml(quality.missing || [], {stripRefs: true, empty: "없음"})}</ul></div>`,
+          `<div class="scenario-row resizable-box resizable-card" data-resize-id="quality-warnings" data-move-id="quality-warnings"><div class="k">경고</div><ul class="mini-list">${listHtml(quality.warnings || [], {stripRefs: true, empty: "없음"})}</ul></div>`,
+          `<div class="scenario-row resizable-box resizable-card" data-resize-id="quality-notes" data-move-id="quality-notes"><div class="k">노트</div><ul class="mini-list">${listHtml(quality.notes || [], {stripRefs: true, empty: "없음"})}</ul></div>`,
+          `<div class="scenario-row resizable-box resizable-card" data-resize-id="quality-llm-failures" data-move-id="quality-llm-failures"><div class="k">LLM 실패</div><ul class="mini-list">${listHtml(failureTexts, {stripRefs: true, empty: "없음"})}</ul></div>`,
+          scenarioRow("Trace", trace.join(" → "), "-")
+        ].join(""))
+      ].join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "품질 기록 없음")}</div>`;
+    }
     function renderSupply(items, pending = false) {
       const rows = items && items.length ? items : [
         {label: "프로그램", verdict: pending ? "분석 중" : "확인 부족", tone: "missing", display: pending ? "분석 중" : "확인 부족"},
@@ -1378,14 +2917,109 @@ HTML = r"""<!doctype html>
         {label: "개인", verdict: pending ? "분석 중" : "확인 부족", tone: "missing", display: pending ? "분석 중" : "확인 부족"}
       ];
       $("supplyCards").innerHTML = rows.map(row => `
-        <div class="supply-card ${escapeHtml(row.tone || "missing")}">
+        <div class="supply-card ${escapeHtml(row.tone || "missing")} resizable-box resizable-card" data-resize-id="supply-${resizeAttr(row.label)}" data-move-id="supply-${resizeAttr(row.label)}">
           <div class="supply-head">
             <span class="supply-label">${escapeHtml(row.label)}</span>
             <span class="supply-verdict">${escapeHtml(row.verdict)}</span>
           </div>
           <div class="supply-display">${escapeHtml(row.display || "확인 필요")}</div>
-          ${(row.notes && row.notes.length) ? `<div class="supply-note">${escapeHtml(row.notes[0])}</div>` : ""}
         </div>`).join("");
+    }
+    function yyyymmddToInput(value) {
+      const digits = String(value || "").replace(/\D/g, "");
+      if (digits.length !== 8) return "";
+      return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+    }
+    function inputToYyyymmdd(value) {
+      return String(value || "").replace(/\D/g, "");
+    }
+    function todayInputValue() {
+      const d = new Date();
+      const p = n => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    }
+    const supplyHistoryLabels = ["프로그램", "외국인", "기관", "개인"];
+    function supplyHistoryDateLabel(day) {
+      const ymd = yyyymmddToInput(day.as_of_date || day.requested_date || "");
+      return ymd ? ymd.slice(5).replace("-", "/") : String(day.as_of_date || day.requested_date || "-");
+    }
+    function supplyHistoryBaseLabel(value) {
+      return String(value || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
+    }
+    function supplyHistoryCell(day, label) {
+      if (day.ok === false) {
+        return {display: "실패", tone: "bad", title: day.error || "수급 조회 실패"};
+      }
+      const summary = Array.isArray(day.supply_summary) ? day.supply_summary : [];
+      const row = summary.find(item => supplyHistoryBaseLabel(item.label) === label) || {};
+      const notes = Array.isArray(row.notes) ? row.notes.filter(Boolean) : [];
+      return {
+        display: row.display || "-",
+        tone: row.tone || "missing",
+        title: [row.verdict, ...notes].filter(Boolean).join(" · ")
+      };
+    }
+    function renderSupplyHistoryRows(items) {
+      const rows = Array.isArray(items) ? items : [];
+      if (!rows.length) {
+        $("supplyHistoryCards").innerHTML = "";
+        return;
+      }
+      const head = supplyHistoryLabels.map(label => `<th>${escapeHtml(label)}</th>`).join("");
+      const body = rows.map(day => `
+        <tr>
+          <th scope="row" title="${escapeHtml(yyyymmddToInput(day.as_of_date || day.requested_date || "") || day.as_of_date || day.requested_date || "-")}">${escapeHtml(supplyHistoryDateLabel(day))}</th>
+          ${supplyHistoryLabels.map(label => {
+            const cell = supplyHistoryCell(day, label);
+            return `<td class="supply-history-value ${escapeHtml(cell.tone)}" title="${escapeHtml(cell.title || "")}">${escapeHtml(cell.display)}</td>`;
+          }).join("")}
+        </tr>`).join("");
+      $("supplyHistoryCards").innerHTML = `
+        <table class="supply-history-table" aria-label="최근 2주 수급 표">
+          <thead><tr><th>날짜</th>${head}</tr></thead>
+          <tbody>${body}</tbody>
+        </table>`;
+    }
+    function setSupplyHistoryStatus(text, tone = "") {
+      const status = $("supplyHistoryStatus");
+      status.textContent = text || "";
+      status.className = `supply-history-status ${tone || ""}`.trim();
+    }
+    async function loadSupplyHistory() {
+      const symbol = currentSupplySymbol;
+      if (!symbol) {
+        setSupplyHistoryStatus("종목 분석 후 최근 2주 수급을 확인할 수 있습니다.", "error");
+        return;
+      }
+      const historyKey = `${symbol}:14`;
+      if (historyKey === lastSupplyHistoryKey && $("supplyHistoryCards").children.length) {
+        return;
+      }
+      if (historyKey === supplyHistoryInFlightKey) {
+        return;
+      }
+      supplyHistoryInFlightKey = historyKey;
+      lastSupplyHistoryKey = historyKey;
+      renderSupplyHistoryRows([]);
+      setSupplyHistoryStatus("최근 2주 수급 미리 조회 중...");
+      try {
+        const res = await fetch(`/api/supply/recent?symbol=${encodeURIComponent(symbol)}&days=14&ts=${Date.now()}`);
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || "수급 조회 실패");
+        if (currentSupplySymbol !== symbol || lastSupplyHistoryKey !== historyKey) return;
+        const items = data.items || [];
+        renderSupplyHistoryRows(items);
+        const failCount = items.filter(item => item.ok === false).length;
+        const okCount = items.length - failCount;
+        setSupplyHistoryStatus(`최근 2주 영업일 ${okCount}건 확인${failCount ? ` · 실패 ${failCount}건` : ""}`);
+      } catch (err) {
+        if (currentSupplySymbol !== symbol) return;
+        renderSupplyHistoryRows([]);
+        lastSupplyHistoryKey = "";
+        setSupplyHistoryStatus(err && err.message ? err.message : "수급 조회 실패", "error");
+      } finally {
+        if (supplyHistoryInFlightKey === historyKey) supplyHistoryInFlightKey = "";
+      }
     }
 
     const minuteScopes = ["1", "3", "5", "10", "15", "30", "45", "60"];
@@ -1419,7 +3053,13 @@ HTML = r"""<!doctype html>
       chartSettings[`ma${windowSize}`] = defaultMaWindows.has(windowSize);
     });
     let chartDrag = null;
+    let chartVolumeRatio = 0.22;
+    let chartVolumeResizeDrag = null;
     let currentChartSymbol = "";
+    let currentSupplySymbol = "";
+    let currentSupplyAsOfDate = "";
+    let lastSupplyHistoryKey = "";
+    let supplyHistoryInFlightKey = "";
     let chartTickTimer = null;
     let chartSyncTimer = null;
     let chartTickInFlight = false;
@@ -1428,6 +3068,9 @@ HTML = r"""<!doctype html>
     let selectedMinuteScope = "5";
     let selectedDailyScope = "1";
     let selectedChartVenue = "SOR";
+    let uiStateSaveTimer = null;
+    let snapshotSaveTimer = null;
+    let restoredUiState = null;
 
     function formatNumber(value) {
       const n = Number(value);
@@ -1590,6 +3233,79 @@ HTML = r"""<!doctype html>
       chartSettings.volume = $("chartVolume").checked;
       chartSettings.crosshair = $("chartCrosshair").checked;
       chartSettings.visibleCount = $("chartVisible").value || "120";
+      updateMaMenuText();
+      updateChartVisibleMenuText();
+    }
+    function selectedMaLabels() {
+      return maWindows.filter(windowSize => $(`chartMA${windowSize}`).checked).map(windowSize => `MA${windowSize}`);
+    }
+    function updateMaMenuText() {
+      $("chartMaMenuText").textContent = "이동평균선";
+    }
+    function placeFloatingMenu(menu, button, align = "left") {
+      const rect = button.getBoundingClientRect();
+      const width = menu.offsetWidth || menu.getBoundingClientRect().width || 140;
+      const height = Math.min(menu.scrollHeight || menu.offsetHeight || 240, window.innerHeight - 16);
+      const topBelow = rect.bottom + 5;
+      const top = topBelow + height <= window.innerHeight - 8 ? topBelow : Math.max(8, rect.top - height - 5);
+      const rawLeft = align === "right" ? rect.right - width : rect.left;
+      const left = Math.max(8, Math.min(window.innerWidth - width - 8, rawLeft));
+      menu.style.left = `${left}px`;
+      menu.style.top = `${top}px`;
+    }
+    function setMaMenuOpen(open) {
+      $("chartMaOptions").classList.toggle("hidden", !open);
+      $("chartMaMenuButton").setAttribute("aria-expanded", String(open));
+      if (open) placeFloatingMenu($("chartMaOptions"), $("chartMaMenuButton"));
+    }
+    function updateChartVisibleMenuText() {
+      $("chartVisibleMenuText").textContent = "차트 표시";
+      document.querySelectorAll("[data-visible-count]").forEach(button => {
+        const selected = button.dataset.visibleCount === chartSettings.visibleCount;
+        button.classList.toggle("is-selected", selected);
+        button.setAttribute("aria-checked", String(selected));
+      });
+    }
+    function setChartVisibleMenuOpen(open) {
+      $("chartVisibleOptions").classList.toggle("hidden", !open);
+      $("chartVisibleMenuButton").setAttribute("aria-expanded", String(open));
+      if (open) placeFloatingMenu($("chartVisibleOptions"), $("chartVisibleMenuButton"), "right");
+    }
+    function selectChartVisible(value) {
+      const next = ["120", "240", "300", "600", "all"].includes(String(value || "")) ? String(value) : "300";
+      $("chartVisible").value = next;
+      readChartSettings();
+      setChartVisibleMenuOpen(false);
+      scheduleSaveUiState();
+      resetChartView(activeChartPeriod);
+    }
+    function chartVolumeHeightBounds(H, pad) {
+      const max = Math.max(48, H - pad.bottom - 16 - pad.top - 120);
+      const min = Math.min(max, 72);
+      return {min, max};
+    }
+    function chartVolumeHeight(H, pad) {
+      const {min, max} = chartVolumeHeightBounds(H, pad);
+      return Math.max(min, Math.min(max, H * chartVolumeRatio));
+    }
+    function setChartVolumeHeight(H, pad, height) {
+      const {min, max} = chartVolumeHeightBounds(H, pad);
+      const next = Math.max(min, Math.min(max, height));
+      chartVolumeRatio = next / Math.max(1, H);
+      scheduleSaveUiState();
+    }
+    function updateChartVolumeResizeHandle(state = null) {
+      const handle = $("chartVolumeResize");
+      if (!handle) return;
+      const visible = Boolean(state && chartSettings.volume && Number.isFinite(state.volumeSeparatorY));
+      handle.classList.toggle("is-visible", visible);
+      if (!visible) return;
+      handle.style.left = `${state.pad.left}px`;
+      handle.style.right = `${state.pad.right}px`;
+      handle.style.top = `${state.volumeSeparatorY}px`;
+      handle.setAttribute("aria-valuemin", String(Math.round(state.volumeBounds.min)));
+      handle.setAttribute("aria-valuemax", String(Math.round(state.volumeBounds.max)));
+      handle.setAttribute("aria-valuenow", String(Math.round(state.volH)));
     }
     function normalizeClientSymbol(value) {
       const match = String(value || "").match(/\d{6}/);
@@ -1868,6 +3584,187 @@ HTML = r"""<!doctype html>
       currentChartSymbol = symbol;
       startChartRealtime(changed);
     }
+    function detailStateKey(detail, index) {
+      if (!detail) return `detail-${index}`;
+      return detail.id
+        || detail.dataset.resizeId
+        || detail.dataset.moveId
+        || (detail.querySelector("summary") && detail.querySelector("summary").textContent.trim())
+        || `detail-${index}`;
+    }
+    function collectDetailsState(root = document) {
+      const state = {};
+      root.querySelectorAll("details").forEach((detail, index) => {
+        state[detailStateKey(detail, index)] = detail.open;
+      });
+      return state;
+    }
+    function restoreDetailsState(state = {}, root = document) {
+      if (!state || typeof state !== "object") return;
+      root.querySelectorAll("details").forEach((detail, index) => {
+        const key = detailStateKey(detail, index);
+        if (Object.prototype.hasOwnProperty.call(state, key)) detail.open = Boolean(state[key]);
+      });
+    }
+    function collectUiState() {
+      const ma = {};
+      maWindows.forEach(windowSize => {
+        const input = $(`chartMA${windowSize}`);
+        if (input) ma[windowSize] = input.checked;
+      });
+      return {
+        query: $("query").value || "",
+        cache: $("cache").value || "false",
+        llmModel: selectedLlmModel(),
+        llmEffort: $("llmEffort").value || "low",
+        chart: {
+          realtime: $("chartRealtime").checked,
+          crosshair: $("chartCrosshair").checked,
+          volume: $("chartVolume").checked,
+          visibleCount: $("chartVisible").value || chartSettings.visibleCount,
+          ma,
+          activePeriod: activeChartPeriod || "",
+          minuteScope: selectedMinuteScope,
+          dailyScope: selectedDailyScope,
+          venue: selectedChartVenue,
+          volumeRatio: chartVolumeRatio,
+          views: Object.fromEntries(Object.entries(chartViews).map(([period, view]) => [period, {
+            start: view.start,
+            end: view.end,
+            visiblePreset: view.visiblePreset,
+            dataKey: view.dataKey,
+            total: view.total
+          }]))
+        },
+        details: collectDetailsState(),
+        scroll: {x: window.scrollX || 0, y: window.scrollY || 0}
+      };
+    }
+    function readUiState() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(uiStateKey) || "{}");
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch (_) {
+        return {};
+      }
+    }
+    function saveUiStateNow() {
+      try { localStorage.setItem(uiStateKey, JSON.stringify(collectUiState())); } catch (_) {}
+    }
+    function scheduleSaveUiState() {
+      clearTimeout(uiStateSaveTimer);
+      uiStateSaveTimer = setTimeout(saveUiStateNow, 180);
+    }
+    function restoreUiState(state = readUiState()) {
+      restoredUiState = state || {};
+      if (typeof restoredUiState.query === "string") $("query").value = restoredUiState.query;
+      if (restoredUiState.cache && Array.from($("cache").options).some(option => option.value === restoredUiState.cache)) $("cache").value = restoredUiState.cache;
+      restoreLlmModel(restoredUiState.llmModel || localStorage.getItem("krStockAgent.llmModel"));
+      if (restoredUiState.llmEffort && ["minimal", "low", "medium", "high"].includes(restoredUiState.llmEffort)) $("llmEffort").value = restoredUiState.llmEffort;
+      const chart = restoredUiState.chart || {};
+      if (typeof chart.realtime === "boolean") $("chartRealtime").checked = chart.realtime;
+      if (typeof chart.crosshair === "boolean") $("chartCrosshair").checked = chart.crosshair;
+      if (typeof chart.volume === "boolean") $("chartVolume").checked = chart.volume;
+      if (chart.visibleCount && Array.from($("chartVisible").options).some(option => option.value === chart.visibleCount)) $("chartVisible").value = chart.visibleCount;
+      maWindows.forEach(windowSize => {
+        if (chart.ma && typeof chart.ma[windowSize] === "boolean") $(`chartMA${windowSize}`).checked = chart.ma[windowSize];
+      });
+      if (periodOrder.includes(chart.activePeriod)) activeChartPeriod = chart.activePeriod;
+      if (minuteScopes.includes(String(chart.minuteScope || ""))) selectedMinuteScope = String(chart.minuteScope);
+      if (dailyScopes.includes(String(chart.dailyScope || ""))) selectedDailyScope = String(chart.dailyScope);
+      if (["SOR", "NXT", "KRX"].includes(String(chart.venue || "").toUpperCase())) selectedChartVenue = String(chart.venue).toUpperCase();
+      if (Number.isFinite(Number(chart.volumeRatio)) && Number(chart.volumeRatio) > 0) chartVolumeRatio = Number(chart.volumeRatio);
+      if (chart.views && typeof chart.views === "object") {
+        Object.keys(chartViews).forEach(key => delete chartViews[key]);
+        Object.entries(chart.views).forEach(([period, view]) => {
+          if (view && typeof view === "object") chartViews[period] = {...view};
+        });
+      }
+      readChartSettings();
+      restoreDetailsState(restoredUiState.details || {});
+    }
+    function openSnapshotDb() {
+      return new Promise((resolve, reject) => {
+        if (!("indexedDB" in window)) {
+          reject(new Error("indexedDB unavailable"));
+          return;
+        }
+        const req = indexedDB.open(snapshotDbName, 1);
+        req.onupgradeneeded = () => {
+          req.result.createObjectStore(snapshotStoreName);
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error("snapshot DB open failed"));
+      });
+    }
+    function snapshotRequest(mode, callback) {
+      return openSnapshotDb().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(snapshotStoreName, mode);
+        const store = tx.objectStore(snapshotStoreName);
+        let request;
+        try {
+          request = callback(store);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        tx.oncomplete = () => {
+          db.close();
+          resolve(request ? request.result : undefined);
+        };
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error || new Error("snapshot transaction failed"));
+        };
+      }));
+    }
+    function compactChartForSnapshot(chart) {
+      if (!chart || !chart.periods) return chart || {};
+      const periods = {};
+      Object.entries(chart.periods).forEach(([key, item]) => {
+        periods[key] = {
+          ...(item || {}),
+          candles: Array.isArray(item && item.candles) ? item.candles.map(candle => {
+            const {raw, ...rest} = candle || {};
+            return rest;
+          }) : []
+        };
+      });
+      return {...chart, periods};
+    }
+    function compactAnalysisSnapshot(data) {
+      if (!data || typeof data !== "object") return null;
+      return {
+        ...data,
+        is_partial: false,
+        job_status: "done",
+        chart: compactChartForSnapshot(data.chart || {})
+      };
+    }
+    function saveAnalysisSnapshotNow(data) {
+      const compact = compactAnalysisSnapshot(data);
+      if (!compact) return;
+      snapshotRequest("readwrite", store => store.put({saved_at: Date.now(), data: compact}, analysisSnapshotKey)).catch(() => {});
+    }
+    function scheduleSaveAnalysisSnapshot(data) {
+      clearTimeout(snapshotSaveTimer);
+      snapshotSaveTimer = setTimeout(() => saveAnalysisSnapshotNow(data), 250);
+    }
+    function loadAnalysisSnapshot() {
+      return snapshotRequest("readonly", store => store.get(analysisSnapshotKey))
+        .then(record => record && record.data ? record.data : null)
+        .catch(() => null);
+    }
+    async function restoreAnalysisSnapshot() {
+      const saved = await loadAnalysisSnapshot();
+      if (!saved) return;
+      render(saved);
+      restoreUiState(restoredUiState || readUiState());
+      const scroll = (restoredUiState && restoredUiState.scroll) || {};
+      if (Number.isFinite(Number(scroll.y)) || Number.isFinite(Number(scroll.x))) {
+        setTimeout(() => window.scrollTo(Number(scroll.x) || 0, Number(scroll.y) || 0), 0);
+      }
+    }
     function renderChart(chart, pending = false) {
       chartPayload = chart || {};
       window.chartPayload = chartPayload;
@@ -1875,8 +3772,8 @@ HTML = r"""<!doctype html>
       const panel = $("chartPanel");
       const empty = $("chartEmpty");
       if (!keys.length) {
-        panel.classList.toggle("hidden", !pending);
-        empty.textContent = pending ? "차트 데이터 대기 중" : "차트 데이터 없음";
+        panel.classList.remove("hidden");
+        empty.textContent = pending ? "차트 데이터 대기 중" : "종목 검색 후 차트 데이터 표시";
         renderChartTabs();
         $("chartLegend").innerHTML = "";
         $("chartTooltip").classList.add("hidden");
@@ -1900,6 +3797,7 @@ HTML = r"""<!doctype html>
       canvas.height = Math.max(1, Math.floor(rect.height * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, rect.width, rect.height);
+      updateChartVolumeResizeHandle(null);
     }
     function drawLine(ctx, points, color, mapX, mapY) {
       ctx.strokeStyle = color;
@@ -1939,7 +3837,8 @@ HTML = r"""<!doctype html>
       const W = rect.width;
       const H = rect.height;
       const pad = {left: 58, right: 76, top: 44, bottom: 30};
-      const volH = chartSettings.volume ? Math.max(92, H * 0.22) : 0;
+      const volumeBounds = chartVolumeHeightBounds(H, pad);
+      const volH = chartSettings.volume ? chartVolumeHeight(H, pad) : 0;
       const priceBottom = chartSettings.volume ? H - pad.bottom - volH - 16 : H - pad.bottom;
       const priceTop = pad.top;
       const priceH = Math.max(120, priceBottom - priceTop);
@@ -1966,6 +3865,7 @@ HTML = r"""<!doctype html>
       const mapY = price => priceTop + (maxP - price) / (maxP - minP) * priceH;
       const volTop = chartSettings.volume ? priceBottom + 18 : priceBottom;
       const volBottom = H - pad.bottom;
+      const volumeSeparatorY = chartSettings.volume ? priceBottom + 9 : null;
 
       ctx.fillStyle = "#050b18";
       ctx.fillRect(0, 0, W, H);
@@ -2040,7 +3940,8 @@ HTML = r"""<!doctype html>
       });
       $("chartLegend").innerHTML = `
         ${legendParts.join("")}`;
-      chartDrawState = {candles, allCandles, view, mapX, mapY, minP, maxP, pad, W, H, priceTop, priceBottom, volTop, volBottom, step, plotW, period};
+      chartDrawState = {candles, allCandles, view, mapX, mapY, minP, maxP, pad, W, H, priceTop, priceBottom, volTop, volBottom, volH, volumeBounds, volumeSeparatorY, step, plotW, period};
+      updateChartVolumeResizeHandle(chartDrawState);
     }
     function updateChartCrosshair(event) {
       if (!chartSettings.crosshair) {
@@ -2083,6 +3984,36 @@ HTML = r"""<!doctype html>
       $("chartTooltip").classList.add("hidden");
       if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
     }
+    function updateChartVolumeResize(event) {
+      if (!chartVolumeResizeDrag || !chartDrawState) return;
+      event.preventDefault();
+      const rect = $("priceChart").getBoundingClientRect();
+      const handleY = event.clientY - rect.top;
+      const nextVolH = chartDrawState.H - chartDrawState.pad.bottom - 7 - handleY;
+      setChartVolumeHeight(chartDrawState.H, chartDrawState.pad, nextVolH);
+      $("chartTooltip").classList.add("hidden");
+      if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+    }
+    function beginChartVolumeResize(event) {
+      if (!chartDrawState || !chartSettings.volume) return;
+      event.preventDefault();
+      event.stopPropagation();
+      chartVolumeResizeDrag = true;
+      $("chartVolumeResize").classList.add("is-dragging");
+      updateChartVolumeResize(event);
+    }
+    function endChartVolumeResize() {
+      if (!chartVolumeResizeDrag) return;
+      chartVolumeResizeDrag = null;
+      $("chartVolumeResize").classList.remove("is-dragging");
+      scheduleSaveUiState();
+    }
+    function adjustChartVolumeHeight(delta) {
+      if (!chartDrawState || !chartSettings.volume) return;
+      setChartVolumeHeight(chartDrawState.H, chartDrawState.pad, chartDrawState.volH + delta);
+      $("chartTooltip").classList.add("hidden");
+      if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+    }
     function zoomChartWheel(event) {
       if (!chartDrawState) return;
       event.preventDefault();
@@ -2103,16 +4034,18 @@ HTML = r"""<!doctype html>
       if (end > total) { start -= end - total; end = total; }
       start = Math.max(0, start);
       chartViews[period] = {...view, start, end, visiblePreset: "custom"};
+      scheduleSaveUiState();
       drawChart(period);
     }
     function beginChartPan(event) {
-      if (!chartDrawState || event.button !== 0) return;
+      if (!chartDrawState || chartVolumeResizeDrag || event.button !== 0) return;
       event.preventDefault();
       const {view, step, period} = chartDrawState;
       chartDrag = {startX: event.clientX, view: {...view}, step: Math.max(1, step), period};
       $("priceChart").classList.add("dragging");
     }
     function handleChartMouseMove(event) {
+      if (chartVolumeResizeDrag) return;
       if (!chartDrag) {
         updateChartCrosshair(event);
         return;
@@ -2128,6 +4061,7 @@ HTML = r"""<!doctype html>
       if (end > total) { start -= end - total; end = total; }
       start = Math.max(0, start);
       chartViews[state.period] = {...chartDrag.view, start, end, visiblePreset: "custom"};
+      scheduleSaveUiState();
       drawChart(state.period);
     }
     function endChartPan() {
@@ -2139,6 +4073,17 @@ HTML = r"""<!doctype html>
       const pending = Boolean(data.is_partial && data.job_status !== "done");
       const decision = data.decision || {};
       const stock = data.stock_header || {};
+      const nextSupplySymbol = stock.symbol || (Array.isArray(data.symbols) && data.symbols.length ? data.symbols[0] : "");
+      const nextSupplyAsOfDate = data.as_of_date || "";
+      if (nextSupplySymbol && (nextSupplySymbol !== currentSupplySymbol || (nextSupplyAsOfDate && nextSupplyAsOfDate !== currentSupplyAsOfDate))) {
+        renderSupplyHistoryRows([]);
+        lastSupplyHistoryKey = "";
+        supplyHistoryInFlightKey = "";
+        setSupplyHistoryStatus("최근 2주 수급 미리 조회 대기 중");
+      }
+      currentSupplySymbol = nextSupplySymbol || currentSupplySymbol;
+      currentSupplyAsOfDate = nextSupplyAsOfDate || currentSupplyAsOfDate;
+      if (currentSupplySymbol) loadSupplyHistory();
       const hasStockHeader = pending || Boolean(stock.name || stock.symbol || stock.price);
       $("stockHeader").classList.toggle("hidden", !hasStockHeader);
       $("stockName").textContent = stock.name || stock.symbol || (pending ? "분석 중" : "-");
@@ -2158,6 +4103,12 @@ HTML = r"""<!doctype html>
       updateChartRuntime(data);
       $("evidence").innerHTML = listHtml(decision.evidence, {stripRefs: true, empty: pending ? "분석 중" : "없음"});
       $("risks").innerHTML = listHtml(decision.risks, {stripRefs: true, empty: pending ? "분석 중" : "없음"});
+      renderAgentSections(data.agent_sections || [], pending);
+      renderRelatedStocks(data.related_stocks || [], data.related_stock_caveats || [], pending);
+      renderDebate(data, pending);
+      renderTraderScenario(data.trader_scenario || {}, pending);
+      renderRiskReviews(data.risk_reviews || [], pending);
+      renderDataQuality(data, pending);
       const ruleRows = data.short_term_rule_summary || [];
       $("rules").innerHTML = ruleRows.length ? ruleRows.map(row => `
         <tr>
@@ -2172,6 +4123,13 @@ HTML = r"""<!doctype html>
         </tr>`).join("") : `<tr><td colspan="8">${escapeHtml(pending ? "분석 중" : "결과 없음")}</td></tr>`;
       $("markdown").textContent = data.markdown || (pending ? "분석 중" : "");
       resultBox.classList.remove("hidden");
+      installResizableBoxes(resultBox);
+      installMovableZones(resultBox);
+      fitAllBoxBounds(resultBox);
+      restoreDetailsState((restoredUiState && restoredUiState.details) || {});
+      scheduleSaveUiState();
+      const hasSnapshotData = Boolean(stock.name || stock.symbol || (data.chart && chartPeriods(data.chart).length) || data.markdown);
+      if (!pending && hasSnapshotData) scheduleSaveAnalysisSnapshot(data);
     }
     function renderPending() {
       render({
@@ -2241,10 +4199,20 @@ HTML = r"""<!doctype html>
       runBtn.disabled = true;
       stopChartRealtime();
       currentChartSymbol = "";
+      currentSupplySymbol = "";
+      currentSupplyAsOfDate = "";
+      lastSupplyHistoryKey = "";
+      supplyHistoryInFlightKey = "";
+      renderSupplyHistoryRows([]);
+      setSupplyHistoryStatus("종목 분석 후 최근 2주 수급을 자동으로 확인합니다.");
       lastChartTick = null;
       renderPending();
       setStatus("분석 중");
       try {
+        const llmModel = selectedLlmModel();
+        const llmEffort = $("llmEffort").value || "low";
+        try { localStorage.setItem("krStockAgent.llmModel", llmModel); } catch (_) {}
+        try { localStorage.setItem("krStockAgent.llmEffort", llmEffort); } catch (_) {}
         const res = await fetch("/api/analyze", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
@@ -2255,6 +4223,8 @@ HTML = r"""<!doctype html>
             chart_minute_scope: chartMinuteScopeValue(),
             chart_daily_scope: chartDailyScopeValue(),
             chart_venue: chartVenueValue(),
+            llm_model: llmModel,
+            llm_reasoning_effort: llmEffort,
             use_llm_router: true,
             analysis_engine: "llm",
             async: true
@@ -2275,18 +4245,81 @@ HTML = r"""<!doctype html>
         runBtn.disabled = false;
       }
     }
+    try {
+      restoredUiState = readUiState();
+      restoreUiState(restoredUiState);
+    } catch (_) {
+      try {
+        const savedModel = localStorage.getItem("krStockAgent.llmModel");
+        restoreLlmModel(savedModel);
+        const savedEffort = localStorage.getItem("krStockAgent.llmEffort");
+        if (savedEffort && ["minimal", "low", "medium", "high"].includes(savedEffort)) $("llmEffort").value = savedEffort;
+      } catch (_) {}
+    }
+    restoreDashboardSideWidth();
     renderIdle();
+    try { restoreUiState(restoredUiState || readUiState()); } catch (_) {}
+    restoreAnalysisSnapshot();
+    installResizableBoxes(document);
+    installMovableZones(document);
+    fitAllBoxBounds(document);
+    document.addEventListener("input", event => {
+      if (event.target && event.target.id === "query") scheduleSaveUiState();
+    }, true);
+    document.addEventListener("change", scheduleSaveUiState, true);
+    document.addEventListener("toggle", event => {
+      if (event.target && event.target.tagName === "DETAILS") scheduleSaveUiState();
+    }, true);
+    window.addEventListener("scroll", scheduleSaveUiState, {passive: true});
+    window.addEventListener("beforeunload", saveUiStateNow);
     $("priceChart").addEventListener("mousemove", handleChartMouseMove);
     $("priceChart").addEventListener("mouseleave", leaveChart);
     $("priceChart").addEventListener("wheel", zoomChartWheel, {passive: false});
     $("priceChart").addEventListener("mousedown", beginChartPan);
     window.addEventListener("mouseup", endChartPan);
+    $("chartVolumeResize").addEventListener("pointerdown", beginChartVolumeResize);
+    $("chartVolumeResize").addEventListener("keydown", event => {
+      if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault();
+        adjustChartVolumeHeight(event.key === "ArrowUp" ? 16 : -16);
+      }
+    });
     [...maWindows.map(windowSize => `chartMA${windowSize}`), "chartVolume", "chartCrosshair"].forEach(id => {
       $(id).addEventListener("change", () => {
         readChartSettings();
         $("chartTooltip").classList.add("hidden");
         if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
       });
+    });
+    updateMaMenuText();
+    updateChartVisibleMenuText();
+    $("chartMaMenuButton").addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      setMaMenuOpen($("chartMaOptions").classList.contains("hidden"));
+    });
+    $("chartMaOptions").addEventListener("click", event => event.stopPropagation());
+    $("chartVisibleMenuButton").addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      setChartVisibleMenuOpen($("chartVisibleOptions").classList.contains("hidden"));
+    });
+    $("chartVisibleOptions").addEventListener("click", event => {
+      const button = event.target.closest("[data-visible-count]");
+      if (!button) return;
+      event.preventDefault();
+      event.stopPropagation();
+      selectChartVisible(button.dataset.visibleCount);
+    });
+    window.addEventListener("click", event => {
+      if (!$("chartMaMenu").contains(event.target)) setMaMenuOpen(false);
+      if (!$("chartVisibleMenu").contains(event.target)) setChartVisibleMenuOpen(false);
+    });
+    window.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        setMaMenuOpen(false);
+        setChartVisibleMenuOpen(false);
+      }
     });
     $("chartPeriodSelect").addEventListener("change", event => selectChartPeriod(event.target.value));
     $("chartScopeSelect").addEventListener("change", event => selectChartScope(event.target.value));
@@ -2300,7 +4333,42 @@ HTML = r"""<!doctype html>
     });
     $("chartReset").addEventListener("click", () => resetChartView(activeChartPeriod));
     window.addEventListener("resize", () => {
+      const current = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--dashboard-side-width"));
+      if (Number.isFinite(current)) applyDashboardSideWidth(current, true);
+      fitAllBoxBounds(document);
       if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+    });
+    $("layoutResizeHandle").addEventListener("pointerdown", beginDashboardResize);
+    window.addEventListener("pointermove", updateDashboardResize);
+    window.addEventListener("pointerup", endDashboardResize);
+    window.addEventListener("pointercancel", endDashboardResize);
+    window.addEventListener("pointermove", updateBoxResize);
+    window.addEventListener("pointerup", endBoxResize);
+    window.addEventListener("pointercancel", endBoxResize);
+    window.addEventListener("pointermove", updateBoxMove);
+    window.addEventListener("pointerup", endBoxMove);
+    window.addEventListener("pointercancel", endBoxMove);
+    window.addEventListener("pointermove", updateChartVolumeResize);
+    window.addEventListener("pointerup", endChartVolumeResize);
+    window.addEventListener("pointercancel", endChartVolumeResize);
+    $("layoutResizeHandle").addEventListener("dblclick", resetDashboardSideWidth);
+    $("layoutResizeHandle").addEventListener("keydown", event => {
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        const current = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--dashboard-side-width"));
+        const delta = event.key === "ArrowLeft" ? 24 : -24;
+        applyDashboardSideWidth((Number.isFinite(current) ? current : 440) + delta, true);
+      }
+      if (event.key === "Home") {
+        event.preventDefault();
+        resetDashboardSideWidth();
+      }
+    });
+    $("supplyHistoryPanel").addEventListener("toggle", () => {
+      if (!$("supplyHistoryPanel").open) return;
+      if (!currentSupplySymbol) {
+        setSupplyHistoryStatus("종목 분석 후 최근 2주 수급을 확인할 수 있습니다.");
+      }
     });
     runBtn.addEventListener("click", analyze);
     $("query").addEventListener("keydown", event => {
@@ -2347,6 +4415,28 @@ class TradingAgentUIHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(HTTPStatus.OK, job)
             return
+        if path == "/api/supply/history":
+            params = parse_qs(parsed.query)
+            symbol = str((params.get("symbol") or [""])[0]).strip()
+            as_of_date = str((params.get("as_of_date") or params.get("date") or [""])[0]).strip()
+            try:
+                self._send_json(HTTPStatus.OK, build_supply_history_payload(symbol, as_of_date))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:  # pragma: no cover - 실제 API/환경 의존
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        if path == "/api/supply/recent":
+            params = parse_qs(parsed.query)
+            symbol = str((params.get("symbol") or [""])[0]).strip()
+            days = str((params.get("days") or ["14"])[0]).strip()
+            try:
+                self._send_json(HTTPStatus.OK, build_supply_recent_payload(symbol, days=days))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:  # pragma: no cover - 실제 API/환경 의존
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+            return
         if path in {"/api/chart", "/api/chart/tick"}:
             params = parse_qs(parsed.query)
             symbol = str((params.get("symbol") or [""])[0]).strip()
@@ -2366,7 +4456,7 @@ class TradingAgentUIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         parsed = urlparse(self.path)
-        if parsed.path != "/api/analyze":
+        if parsed.path not in {"/api/analyze", "/api/analyze/cancel"}:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
         try:
@@ -2374,6 +4464,16 @@ class TradingAgentUIHandler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             if not isinstance(body, dict):
                 raise ValueError("JSON object가 필요합니다.")
+            if parsed.path == "/api/analyze/cancel":
+                job_id = str(body.get("job_id") or "").strip()
+                if not job_id:
+                    raise ValueError("job_id가 필요합니다.")
+                job = cancel_ui_analysis_job(job_id)
+                if not job:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "job을 찾지 못했습니다."})
+                    return
+                self._send_json(HTTPStatus.OK, job)
+                return
             if _bool(body.get("async"), default=False):
                 self._send_json(HTTPStatus.OK, start_ui_analysis_job(body))
                 return

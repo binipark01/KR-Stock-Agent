@@ -265,7 +265,7 @@ def format_krx_flow_watch_focus(report: dict[str, Any]) -> list[str]:
 def build_krx_flow_watch_response(report: dict[str, Any]) -> dict[str, Any]:
     symbols = [diff.get("code") for diff in report.get("diffs") or [] if diff.get("code")]
     return {
-        "agent": "stock-research-agent",
+        "agent": "kr-stock-agent",
         "mode": "krx_flow_watch",
         "summary": f"Kiwoom KRX 수급/매매 변화 감시: {', '.join(symbols) if symbols else '비교종목 없음'}",
         "symbols": symbols,
@@ -284,7 +284,7 @@ def build_krx_flow_response(snapshot: dict[str, Any]) -> dict[str, Any]:
     focus = format_krx_flow_focus(snapshot)
     symbols = snapshot.get("symbols") or [stock.get("code") for stock in snapshot.get("stocks") or [] if stock.get("code")]
     return {
-        "agent": "stock-research-agent",
+        "agent": "kr-stock-agent",
         "mode": "krx_flow_snapshot",
         "summary": f"Kiwoom KRX 수급 스냅샷: {', '.join(symbols) if symbols else '종목 없음'}",
         "symbols": symbols,

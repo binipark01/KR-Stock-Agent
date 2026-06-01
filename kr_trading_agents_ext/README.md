@@ -22,7 +22,7 @@ kr_trading_agents_ext/
   researchers/         # bull/bear 케이스
   managers/            # research/risk/portfolio 판단
   trader.py            # 매매 시나리오
-  strategies.py        # 국장 매매기법 15종 평가
+  strategies.py        # 국장 매매기법 18종 평가
   manjoo_strategies.py # 공개 자료 기반 단타 기준 평가
   fixtures/            # 샘플 원자료
   tests/               # 독립 테스트

@@ -29,6 +29,17 @@ class EvidenceBundle:
     flow_snapshot: dict[str, Any] = field(default_factory=dict)
     symbol_flow: dict[str, Any] = field(default_factory=dict)
     rankings: dict[str, Any] = field(default_factory=dict)
+    market_context: dict[str, Any] = field(default_factory=dict)
+    global_macro_context: dict[str, Any] = field(default_factory=dict)
+    disclosure_context: dict[str, Any] = field(default_factory=dict)
+    liquidity_context: dict[str, Any] = field(default_factory=dict)
+    catalyst_context: dict[str, Any] = field(default_factory=dict)
+    fundamental_context: dict[str, Any] = field(default_factory=dict)
+    overhang_context: dict[str, Any] = field(default_factory=dict)
+    relative_strength_context: dict[str, Any] = field(default_factory=dict)
+    after_hours_context: dict[str, Any] = field(default_factory=dict)
+    memory_context: dict[str, Any] = field(default_factory=dict)
+    related_stock_context: dict[str, Any] = field(default_factory=dict)
     news: list[dict[str, Any]] = field(default_factory=list)
     integration: dict[str, Any] = field(default_factory=dict)
     kiwoom_quote: dict[str, Any] = field(default_factory=dict)
@@ -60,6 +71,23 @@ class EvidenceBundle:
             flow_snapshot=dict(payload.get("flow_snapshot") or {}),
             symbol_flow=dict(payload.get("symbol_flow") or payload.get("flow") or {}),
             rankings=dict(payload.get("rankings") or {}),
+            market_context=dict(payload.get("market_context") or payload.get("krx_market_context") or {}),
+            global_macro_context=dict(
+                payload.get("global_macro_context")
+                or payload.get("macro_context")
+                or payload.get("overseas_market_context")
+                or payload.get("krx_global_macro_context")
+                or {}
+            ),
+            disclosure_context=dict(payload.get("disclosure_context") or payload.get("dart_context") or payload.get("krx_disclosure_context") or {}),
+            liquidity_context=dict(payload.get("liquidity_context") or payload.get("execution_liquidity_context") or {}),
+            catalyst_context=dict(payload.get("catalyst_context") or payload.get("news_catalyst_context") or {}),
+            fundamental_context=dict(payload.get("fundamental_context") or payload.get("financial_context") or payload.get("finance_context") or {}),
+            overhang_context=dict(payload.get("overhang_context") or payload.get("supply_overhang_context") or {}),
+            relative_strength_context=dict(payload.get("relative_strength_context") or payload.get("relative_context") or {}),
+            after_hours_context=dict(payload.get("after_hours_context") or payload.get("session_after_hours_context") or {}),
+            memory_context=dict(payload.get("memory_context") or payload.get("history_context") or {}),
+            related_stock_context=dict(payload.get("related_stock_context") or payload.get("peer_context") or payload.get("related_stocks_context") or {}),
             news=news_items,
             integration=dict(payload.get("integration") or {}),
             kiwoom_quote=dict(payload.get("kiwoom_quote") or payload.get("kiwoom_venue_quote") or {}),

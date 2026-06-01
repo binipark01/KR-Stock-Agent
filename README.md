@@ -1,6 +1,6 @@
 # KR Stock Agent
 
-Dedicated Korean/KRX stock agent extracted from stock-research-agent. Orchestrator remains central.
+Dedicated Korean/KRX stock agent. Runs standalone from this repository; no source monorepo checkout is required at runtime.
 
 ## KR TradingAgents 확장
 
@@ -35,10 +35,12 @@ Windows에서는 아래 스크립트가 포트 정리, `KIWOOM_ENV_FILE`, `PYTHO
 .\scripts\restart_web_ui.ps1
 ```
 
+처음 옮긴 PC에서는 `config\kiwoom.env.example`을 `config\kiwoom.env`로 복사한 뒤 키를 채운다.
+
 기본값:
 
 - URL: `http://127.0.0.1:18765`
-- Kiwoom env: `D:\Agents\stock-research-agent\config\kiwoom.env`
+- Kiwoom env: `<repo>\config\kiwoom.env` (로컬 비밀 파일, Git 제외)
 - Python path: `<repo>\src;<repo>`를 앞에 붙이고 기존 `PYTHONPATH`는 뒤에 보존
 - 로그: `logs\web_ui_18765.log`, `logs\web_ui_18765.err.log`
 
@@ -53,7 +55,7 @@ Windows에서는 아래 스크립트가 포트 정리, `KIWOOM_ENV_FILE`, `PYTHO
 환경변수를 직접 지정해서 실행할 수도 있다.
 
 ```powershell
-$env:KIWOOM_ENV_FILE='D:\Agents\stock-research-agent\config\kiwoom.env'
+$env:KIWOOM_ENV_FILE=(Resolve-Path .\config\kiwoom.env).Path
 $env:KR_TRADING_AGENTS_LLM_MODEL='gpt-5.5'
 $env:KR_TRADING_AGENTS_LLM_REASONING_EFFORT='low'
 $env:KR_TRADING_AGENTS_LLM_SPEED='fast'

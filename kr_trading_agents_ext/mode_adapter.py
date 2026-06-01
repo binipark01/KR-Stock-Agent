@@ -2,12 +2,14 @@
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Mapping
 
 from .adapters import build_evidence_from_sources, build_live_evidence
 from .formatters import result_to_dict, result_to_markdown, signal_reason_text, signal_verdict
 from .llm import maybe_enrich_with_llm
+from .llm_client import CodexCLIClient
 from .llm_pipeline import llm_result_to_markdown, run_llm_analysis, run_llm_candidate_scan, strategy_group_label, strategy_rows as llm_strategy_rows
 from .pipeline import run_analysis
 from .scanner import run_candidate_scan
@@ -32,6 +34,45 @@ def _analysis_engine(payload: Mapping[str, Any], runtime_context: Mapping[str, A
     )
     engine = str(raw).strip().lower()
     return "legacy" if engine in {"legacy", "rule", "rules", "code"} else "llm"
+
+
+_LLM_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,79}$")
+
+
+def _safe_llm_model(value: Any) -> str:
+    text = str(value or "").strip()
+    return text if _LLM_MODEL_RE.match(text) else ""
+
+
+def _safe_reasoning_effort(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in {"minimal", "low", "medium", "high"} else ""
+
+
+def _llm_client_from_payload(payload: Mapping[str, Any], runtime_context: Mapping[str, Any]) -> Any | None:
+    if runtime_context.get("llm_client") is not None:
+        return runtime_context.get("llm_client")
+    model = _safe_llm_model(payload.get("llm_model") or payload.get("model") or runtime_context.get("llm_model"))
+    reasoning_effort = _safe_reasoning_effort(
+        payload.get("llm_reasoning_effort")
+        or payload.get("reasoning_effort")
+        or runtime_context.get("llm_reasoning_effort")
+    )
+    if model or reasoning_effort:
+        return CodexCLIClient(model=model or None, reasoning_effort=reasoning_effort or None)
+    return None
+
+
+def _llm_model_label(payload: Mapping[str, Any], runtime_context: Mapping[str, Any]) -> str:
+    return _safe_llm_model(payload.get("llm_model") or payload.get("model") or runtime_context.get("llm_model")) or os.environ.get("KR_TRADING_AGENTS_LLM_MODEL", "gpt-5.5")
+
+
+def _llm_reasoning_effort_label(payload: Mapping[str, Any], runtime_context: Mapping[str, Any]) -> str:
+    return _safe_reasoning_effort(
+        payload.get("llm_reasoning_effort")
+        or payload.get("reasoning_effort")
+        or runtime_context.get("llm_reasoning_effort")
+    ) or os.environ.get("KR_TRADING_AGENTS_LLM_REASONING_EFFORT", "low")
 
 
 def _claim_text(item: Any) -> str:
@@ -115,10 +156,12 @@ def build_agent_response(
     runtime_context: dict[str, Any],
     request_text: str,
     symbols: list[str],
-) -> dict[str, Any]:
+    ) -> dict[str, Any]:
     analysis_engine = _analysis_engine(payload, runtime_context)
     config = _config_from_payload(payload, runtime_context, default_horizon="auto" if analysis_engine == "llm" else "swing")
-    llm_client = runtime_context.get("llm_client")
+    llm_client = _llm_client_from_payload(payload, runtime_context)
+    llm_model = _llm_model_label(payload, runtime_context)
+    llm_reasoning_effort = _llm_reasoning_effort_label(payload, runtime_context)
     if mode == "krx_agent_scan":
         candidates = payload.get("trade_candidates") or runtime_context.get("trade_candidates") or payload.get("candidates") or runtime_context.get("candidates")
         rank_scan = payload.get("krx_flow_rank_scan") or runtime_context.get("krx_flow_rank_scan")
@@ -177,6 +220,8 @@ def build_agent_response(
             "mode": mode,
             "summary": f"KR TradingAgents 후보 스캔({analysis_engine}): {len(rows)}개 후보 분석",
             "symbols": [row.get("symbol") for row in rows if row.get("symbol")],
+            "llm_model": llm_model if analysis_engine == "llm" else "",
+            "llm_reasoning_effort": llm_reasoning_effort if analysis_engine == "llm" else "",
             "focus": focus,
             "next_actions": ["상위 후보는 krx_agent_analyze로 개별 live 수급/뉴스를 재확인"],
             "features": ["kr_trading_agents_ext", f"{analysis_engine}_candidate_scan", "rank_scan_adapter"],
@@ -206,7 +251,13 @@ def build_agent_response(
     if evidence is None:
         if not symbol:
             raise ValueError("krx_agent mode requires symbol/symbols or evidence")
-        evidence = build_live_evidence(str(symbol), max_news=config.max_news)
+        include_global_macro = _bool(
+            payload.get("include_global_macro")
+            or runtime_context.get("include_global_macro")
+            or os.environ.get("KR_TRADING_AGENTS_INCLUDE_GLOBAL_MACRO"),
+            default=False,
+        )
+        evidence = build_live_evidence(str(symbol), max_news=config.max_news, include_global_macro=include_global_macro)
 
     if analysis_engine == "llm":
         llm_result = run_llm_analysis(evidence, config=config, llm_client=llm_client, user_request=request_text)
@@ -227,16 +278,29 @@ def build_agent_response(
             "mode": mode,
             "summary": f"{evidence.symbol} KR LLM TradingAgents 최종 판단: {decision.get('final_rating')} / {decision.get('final_action')}",
             "symbols": [evidence.symbol],
+            "llm_model": llm_model,
+            "llm_reasoning_effort": llm_reasoning_effort,
             "focus": focus,
             "next_actions": decision.get("next_checks") or ["LLM 결과와 원자료 재확인"],
             "features": [
                 "kr_trading_agents_ext",
                 "llm_first_analysis",
                 "llm_flow_analyst",
+                "llm_macro_market_analyst",
                 "llm_news_analyst",
+                "llm_disclosure_analyst",
+                "llm_catalyst_analyst",
                 "llm_theme_analyst",
+                "llm_related_stock_analyst",
+                "llm_relative_strength_analyst",
                 "llm_technical_analyst",
+                "llm_liquidity_analyst",
+                "llm_after_hours_analyst",
+                "llm_fundamental_analyst",
+                "llm_overhang_analyst",
+                "llm_data_quality_analyst",
                 "llm_strategy_analyst",
+                "llm_memory_analyst",
                 "llm_bull_bear_debate",
                 "llm_risk_managers",
                 "llm_portfolio_manager",
@@ -246,6 +310,8 @@ def build_agent_response(
             "short_term_rule_summary": short_term_summary,
             "llm_trading_agents_result": llm_result,
         }
+        if getattr(evidence, "global_macro_context", None):
+            response["features"].insert(3, "global_macro_context")
         if _bool(payload.get("include_legacy_debug") or runtime_context.get("include_legacy_debug"), default=False):
             legacy = run_analysis(evidence, config=config)
             response["kr_trading_agents_result"] = result_to_dict(legacy)

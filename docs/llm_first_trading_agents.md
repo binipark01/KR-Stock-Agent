@@ -38,7 +38,7 @@ LLM-first 경로에서는 `feature_hints`/체크리스트로만 들어가고, �
 ## 실행 옵션
 
 ```powershell
-$env:KIWOOM_ENV_FILE="D:\Agents\stock-research-agent\config\kiwoom.env"
+$env:KIWOOM_ENV_FILE=(Resolve-Path .\config\kiwoom.env).Path
 $env:KR_TRADING_AGENTS_ANALYSIS_ENGINE="llm"
 $env:KR_TRADING_AGENTS_LLM_MODEL="gpt-5.5"
 $env:KR_STOCK_AGENT_LLM_ROUTER_MODEL="gpt-5.5"

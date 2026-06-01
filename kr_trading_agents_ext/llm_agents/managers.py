@@ -25,7 +25,7 @@ def run_trader(client: LLMClient, research: dict[str, Any], analyst_reports: lis
     return invoke_agent(
         client,
         agent="trader",
-        task="주문 지시가 아닌 조건부 매매 시나리오를 작성한다. 진입/손절/목표/비중은 근거 기반 조건문으로만 쓴다.",
+        task="조건부 매매 시나리오와 의사결정 계획을 작성한다. 진입/손절/목표/비중은 근거 기반 조건문으로 쓰고, 브로커 주문이 실행된 것처럼 표현하지 않는다.",
         payload={"research": research, "analyst_reports": analyst_reports, "strategy_table": strategy_table},
         schema=TRADER_SCHEMA,
     )
@@ -69,10 +69,10 @@ def run_portfolio_manager(
         task=(
             "최종 UI에 보여줄 판단을 만든다. final_action은 watch/buy_watch/avoid/not_enough_data 중 하나다. "
             "summary는 UI의 '정리' 문단에 그대로 표시되므로 2~4문장의 자연어 코멘트로 쓴다. "
-            "summary에는 source_refs, JSON path, 목록형 나열을 넣지 말고 SOR 기준 가격, 수급 방향, 기술 확인 가능/부족 지점, 주문 지시 배제를 한 문단으로 종합한다. "
+            "summary에는 source_refs, JSON path, 목록형 나열을 넣지 말고 SOR 기준 가격, 수급 방향, 기술 확인 가능/부족 지점, 실행은 별도 레이어라는 점을 한 문단으로 종합한다. "
             "raw_sections.technical, theme_context, rankings, condition_result에 값이 들어 있으면 빈 섹션이라고 쓰지 않는다. "
             "이동평균·VWAP·대장주 순위처럼 실제로 없는 하위 항목만 부족하다고 분리한다. "
-            "core_evidence/core_risks/strategy_table은 반드시 source_refs 기반이어야 한다. 주문 실행 지시 금지."
+            "core_evidence/core_risks/strategy_table은 반드시 source_refs 기반이어야 한다. 브로커 주문이 실행됐다고 쓰지 않는다."
         ),
         payload={
             "evidence": normalized,

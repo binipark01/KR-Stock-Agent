@@ -84,6 +84,42 @@ STRATEGY_ANALYST_SCHEMA: dict[str, Any] = {
     },
 }
 
+RELATED_STOCK_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "symbol",
+        "name",
+        "relationship",
+        "relation_strength",
+        "summary",
+        "why_related",
+        "risks",
+        "info_gaps",
+    ],
+    "properties": {
+        "symbol": {"type": "string"},
+        "name": {"type": "string"},
+        "relationship": {"type": "string"},
+        "relation_strength": {"type": "string", "enum": ["high", "medium", "low", "unknown"]},
+        "summary": {"type": "string"},
+        "why_related": {"type": "array", "items": CLAIM_SCHEMA},
+        "risks": {"type": "array", "items": RISK_SCHEMA},
+        "info_gaps": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+RELATED_STOCK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["report", "related_stocks", "caveats"],
+    "properties": {
+        "report": ANALYST_SCHEMA,
+        "related_stocks": {"type": "array", "items": RELATED_STOCK_ITEM_SCHEMA},
+        "caveats": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
 DEBATE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -230,6 +266,7 @@ def schema_for_agent(kind: str) -> dict[str, Any]:
     return {
         "analyst": ANALYST_SCHEMA,
         "strategy_analyst": STRATEGY_ANALYST_SCHEMA,
+        "related_stock_analyst": RELATED_STOCK_SCHEMA,
         "debate": DEBATE_SCHEMA,
         "research": RESEARCH_SCHEMA,
         "trader": TRADER_SCHEMA,

@@ -14,7 +14,7 @@ try:
 except ImportError:  # pragma: no cover - direct script fallback
     from watchlists import load_watchlist
 
-USER_AGENT = "Mozilla/5.0 (stock-research-agent)"
+USER_AGENT = "Mozilla/5.0 (kr-stock-agent)"
 
 THEME_DISPLAY_NAMES = {
     "krx_stockcrew_semiconductors": "반도체/HBM",
@@ -240,7 +240,7 @@ def build_krx_theme_leader_report(
 
 def build_krx_theme_leader_response(report: dict[str, Any]) -> dict[str, Any]:
     return {
-        "agent": "stock-research-agent",
+        "agent": "kr-stock-agent",
         "mode": "krx_theme_leader_scan",
         "summary": report.get("summary") or "국장 주도테마/대장주 스캔",
         "symbols": [theme.get("leader", {}).get("symbol") for theme in report.get("themes", [])[:5] if theme.get("leader")],

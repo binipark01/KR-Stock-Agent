@@ -32,6 +32,14 @@ def _market_data(evidence: EvidenceBundle) -> dict[str, Any]:
         "integration": evidence.integration,
         "rankings": evidence.rankings,
         "news": evidence.news,
+        "disclosure_context": evidence.disclosure_context,
+        "liquidity_context": evidence.liquidity_context,
+        "catalyst_context": evidence.catalyst_context,
+        "fundamental_context": evidence.fundamental_context,
+        "overhang_context": evidence.overhang_context,
+        "relative_strength_context": evidence.relative_strength_context,
+        "after_hours_context": evidence.after_hours_context,
+        "memory_context": evidence.memory_context,
     }
 
 
@@ -66,6 +74,20 @@ def _flow_values(data: dict[str, Any]) -> tuple[float | None, float | None, floa
     foreign = find_first_number(data, ["foreign_net_buy_qty", "foreignerPureBuyQuant", "외국인"])
     program = find_first_number(data, ["program_net_buy_amt", "program_net_buy_qty", "program", "프로그램"])
     return institution, foreign, program
+
+
+def _fundamental_data(evidence: EvidenceBundle) -> dict[str, Any]:
+    return {
+        "fundamental_context": evidence.fundamental_context,
+        "integration": evidence.integration,
+        "disclosure_context": evidence.disclosure_context,
+        "news": evidence.news,
+        "kiwoom_quote": evidence.kiwoom_quote,
+    }
+
+
+def _fundamental_number(evidence: EvidenceBundle, *keys: str) -> float | None:
+    return find_first_number(_fundamental_data(evidence), keys)
 
 
 def _signal(
@@ -420,6 +442,150 @@ def eval_ipo_new_listing(evidence: EvidenceBundle) -> StrategySignal:
     return _signal("신규상장/공모주", "ipo", score, triggers, risks, entry="상장 초반 가격 발견 후 VWAP/시초가 지지 확인", exit="시초가/VWAP 이탈 또는 거래대금 급감", best_for="상장일~5거래일 변동성 매매", refs=["technical", "listing"])
 
 
+def eval_value_dividend(evidence: EvidenceBundle) -> StrategySignal:
+    per = _fundamental_number(evidence, "per", "PER")
+    pbr = _fundamental_number(evidence, "pbr", "PBR")
+    dividend_yield = _fundamental_number(evidence, "dividend_yield", "dividendYield", "배당수익률", "시가배당률")
+    roe = _fundamental_number(evidence, "roe", "ROE")
+    debt = _fundamental_number(evidence, "debt_ratio_pct", "debtRatio", "부채비율")
+    net_income = _fundamental_number(evidence, "net_income", "순이익")
+    score = 0
+    triggers: list[str] = []
+    risks: list[str] = []
+    if per is not None:
+        if 0 < per <= 12:
+            score += 14; triggers.append(f"PER 저평가권({per:.2f})")
+        elif per > 30:
+            score -= 8; risks.append(f"PER 부담({per:.2f})")
+    if pbr is not None:
+        if 0 < pbr <= 1.2:
+            score += 14; triggers.append(f"PBR 부담 낮음({pbr:.2f})")
+        elif pbr > 4:
+            score -= 8; risks.append(f"PBR 고평가 부담({pbr:.2f})")
+    if dividend_yield is not None:
+        if dividend_yield >= 3:
+            score += 12; triggers.append(f"배당수익률 매력({dividend_yield:.2f}%)")
+        elif dividend_yield <= 0:
+            risks.append("배당 매력 확인 부족")
+    if roe is not None and roe >= 8:
+        score += 8; triggers.append(f"ROE 양호({roe:.2f}%)")
+    if debt is not None and debt >= 200:
+        score -= 14; risks.append(f"부채비율 부담({debt:.1f}%)")
+    if net_income is not None and net_income < 0:
+        score -= 16; risks.append("순손실 구간이라 가치/배당 논리 약화")
+    if not triggers:
+        risks.append("가치/배당 판단용 재무·밸류 원자료 부족")
+    return _signal(
+        "가치/배당",
+        "value_dividend",
+        score,
+        triggers,
+        risks,
+        entry="밸류 부담이 낮고 배당/ROE가 확인될 때 중기 이상 관점으로 분할 검토",
+        exit="실적 훼손, 배당 축소, 저평가 근거 소멸",
+        best_for="중기·장기 현금흐름/배당형 종목",
+        refs=["fundamental_context", "integration.consensusInfo", "disclosure_context"],
+        base_confidence=0.34,
+    )
+
+
+def eval_long_term_quality(evidence: EvidenceBundle) -> StrategySignal:
+    revenue = _fundamental_number(evidence, "revenue", "매출")
+    op = _fundamental_number(evidence, "operating_profit", "영업이익")
+    net_income = _fundamental_number(evidence, "net_income", "순이익")
+    margin = _fundamental_number(evidence, "operating_margin", "op_margin", "영업이익률")
+    roe = _fundamental_number(evidence, "roe", "ROE")
+    debt = _fundamental_number(evidence, "debt_ratio_pct", "부채비율")
+    research_count = _fundamental_number(evidence, "research_count", "research_report_count", "리서치")
+    score = 0
+    triggers: list[str] = []
+    risks: list[str] = []
+    if revenue is not None and revenue > 0:
+        score += 6; triggers.append("매출 기반 확인")
+    if op is not None:
+        if op > 0:
+            score += 12; triggers.append("영업이익 흑자")
+        else:
+            score -= 12; risks.append("영업손실 구간")
+    if net_income is not None:
+        if net_income > 0:
+            score += 10; triggers.append("순이익 흑자")
+        else:
+            score -= 10; risks.append("순손실 구간")
+    if margin is not None and margin >= 8:
+        score += 8; triggers.append(f"영업이익률 양호({margin:.1f}%)")
+    if roe is not None and roe >= 10:
+        score += 10; triggers.append(f"ROE 두 자릿수({roe:.1f}%)")
+    if debt is not None:
+        if debt <= 120:
+            score += 7; triggers.append(f"부채비율 안정권({debt:.1f}%)")
+        elif debt >= 220:
+            score -= 10; risks.append(f"부채비율 부담({debt:.1f}%)")
+    if research_count and research_count >= 2:
+        score += 5; triggers.append(f"리서치 커버리지 {research_count:.0f}건")
+    if not triggers:
+        risks.append("장기 품질 판단용 실적/재무 원자료 부족")
+    return _signal(
+        "장기 품질",
+        "long_term_quality",
+        score,
+        triggers,
+        risks,
+        entry="이익 체력과 재무 안정성이 확인되고 가격 과열이 완화될 때 장기 관찰",
+        exit="이익 훼손, 재무 악화, 장기 thesis 훼손",
+        best_for="중장기 보유 후보와 실적 체력이 중요한 대형/우량주",
+        refs=["fundamental_context", "integration", "disclosure_context"],
+        base_confidence=0.33,
+    )
+
+
+def eval_cyclical_recovery(evidence: EvidenceBundle) -> StrategySignal:
+    data = _market_data(evidence)
+    text = flatten_text(data)
+    recovery_keywords = contains_any(
+        text,
+        ["업황", "턴어라운드", "회복", "수주", "수출", "운임", "반도체", "조선", "철강", "화학", "정유", "자동차", "방산", "전력"],
+    )
+    op = _fundamental_number(evidence, "operating_profit", "영업이익")
+    op_growth = _fundamental_number(evidence, "operating_profit_growth", "영업이익증가율", "op_growth")
+    sector_breadth = find_first_number(data, ["breadth", "상승종목", "sector_breadth"])
+    rel_gap = find_first_number(data, ["market_gap_pctp", "시장대비", "relative_gap"])
+    score = 0
+    triggers: list[str] = []
+    risks: list[str] = []
+    if recovery_keywords:
+        score += min(24, len(recovery_keywords) * 6)
+        triggers.append(f"업황/사이클 키워드({', '.join(recovery_keywords[:4])})")
+    if op is not None and op > 0:
+        score += 8; triggers.append("영업이익 흑자 기반")
+    if op_growth is not None:
+        if op_growth >= 10:
+            score += 12; triggers.append(f"영업이익 개선률 우호({op_growth:.1f}%)")
+        elif op_growth < 0:
+            score -= 10; risks.append(f"영업이익 감소({op_growth:.1f}%)")
+    if sector_breadth is not None and sector_breadth >= 3:
+        score += 8; triggers.append(f"섹터 동반 확산({sector_breadth:.0f}개)")
+    if rel_gap is not None:
+        if rel_gap >= 1.5:
+            score += 8; triggers.append(f"시장 대비 강함(+{rel_gap:.2f}%p)")
+        elif rel_gap <= -2:
+            score -= 8; risks.append(f"시장 대비 약함({rel_gap:.2f}%p)")
+    if not triggers:
+        risks.append("업황 회복 판단용 키워드/실적/상대강도 근거 부족")
+    return _signal(
+        "업황/사이클 회복",
+        "cyclical_recovery",
+        score,
+        triggers,
+        risks,
+        entry="업황 회복 뉴스와 실적/섹터 상대강도가 함께 확인될 때 중기 관찰",
+        exit="업황 지표 둔화, 실적 개선 실패, 섹터 상대강도 훼손",
+        best_for="반도체·조선·철강·화학·정유·자동차 등 사이클 민감 업종",
+        refs=["news", "fundamental_context", "theme_context", "relative_strength_context"],
+        base_confidence=0.34,
+    )
+
+
 STRATEGY_EVALUATORS: list[Callable[[EvidenceBundle], StrategySignal]] = [
     eval_supply_following,
     eval_theme_leader,
@@ -436,6 +602,9 @@ STRATEGY_EVALUATORS: list[Callable[[EvidenceBundle], StrategySignal]] = [
     eval_sector_rotation,
     eval_orderbook_scalping,
     eval_ipo_new_listing,
+    eval_value_dividend,
+    eval_long_term_quality,
+    eval_cyclical_recovery,
 ]
 
 

@@ -17,7 +17,8 @@ $logsDir = Join-Path $repoRoot "logs"
 New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 
 if (-not $KiwoomEnvFile) {
-    $KiwoomEnvFile = if ($env:KIWOOM_ENV_FILE) { $env:KIWOOM_ENV_FILE } else { "D:\Agents\stock-research-agent\config\kiwoom.env" }
+    $defaultKiwoomEnvFile = Join-Path $repoRoot "config\kiwoom.env"
+    $KiwoomEnvFile = if ($env:KIWOOM_ENV_FILE) { $env:KIWOOM_ENV_FILE } else { $defaultKiwoomEnvFile }
 }
 if (-not $PythonPath) {
     $repoPythonPath = "$repoRoot\src;$repoRoot"
