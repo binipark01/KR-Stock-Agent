@@ -134,6 +134,26 @@ class NoKa10059Client(CurrentSessionClient):
         return super().post_tr(api_id, endpoint, body, cont_yn, next_key)
 
 
+class RateLimitedKa10059OnceClient(FakeClient):
+    def __init__(self):
+        super().__init__()
+        self.failed_ka10059_types = set()
+
+    def post_tr(self, api_id, endpoint, body, cont_yn="N", next_key=""):
+        if api_id == "ka10059":
+            self.calls.append((api_id, endpoint, dict(body)))
+            amt_qty_tp = str(body.get("amt_qty_tp") or "")
+            if amt_qty_tp not in self.failed_ka10059_types:
+                self.failed_ka10059_types.add(amt_qty_tp)
+                raise RuntimeError("429 Client Error: rate limited")
+            if amt_qty_tp == "2":
+                row = {"dt": "20260508", "orgn": "-138096", "frgnr_invsr": "-1584", "ind_invsr": "100", "cur_prc": "100000"}
+            else:
+                row = {"dt": "20260508", "orgn": "-12000", "frgnr_invsr": "-150", "ind_invsr": "10", "cur_prc": "100000"}
+            return KiwoomTRResult(data={"stk_invsr_orgn": [row], "return_code": 0, "return_msg": "?뺤긽"}, status_code=200)
+        return super().post_tr(api_id, endpoint, body, cont_yn, next_key)
+
+
 class KrxSymbolFlowKiwoomTest(unittest.TestCase):
     def test_symbol_flow_uses_ka10059_for_investor_rows_and_ka90013_for_program(self):
         client = FakeClient()
@@ -150,6 +170,18 @@ class KrxSymbolFlowKiwoomTest(unittest.TestCase):
         self.assertEqual(-913990, snapshot["program_net_buy_qty"])
         self.assertEqual("ka10059", snapshot["flow_freshness"]["foreign"]["source"])
         self.assertEqual("ka10059", snapshot["flow_freshness"]["institution"]["source"])
+        self.assertEqual("ka10059", snapshot["flow_freshness"]["individual"]["source"])
+
+    def test_symbol_flow_retries_ka10059_rate_limit_for_quantity_and_amount(self):
+        client = RateLimitedKa10059OnceClient()
+        with patch("src.kr.flow.symbol_flow.time.sleep") as sleep_mock:
+            snapshot = build_krx_symbol_flow_snapshot_v2(client, "000660", as_of_date="20260508")
+
+        ka10059_calls = [call for call in client.calls if call[0] == "ka10059"]
+        self.assertEqual(["2", "2", "1", "1"], [call[2]["amt_qty_tp"] for call in ka10059_calls])
+        self.assertEqual(2, sleep_mock.call_count)
+        self.assertEqual(100, snapshot["individual_net_buy_qty"])
+        self.assertEqual(10, snapshot["individual_net_buy_amt"])
         self.assertEqual("ka10059", snapshot["flow_freshness"]["individual"]["source"])
 
     def test_symbol_flow_warns_when_latest_rows_are_stale_or_tiny(self):
