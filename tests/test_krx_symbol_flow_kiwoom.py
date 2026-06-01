@@ -134,23 +134,23 @@ class NoKa10059Client(CurrentSessionClient):
         return super().post_tr(api_id, endpoint, body, cont_yn, next_key)
 
 
-class PreferredProgramFallbackClient(CurrentSessionClient):
+class RateLimitedKa10059OnceClient(FakeClient):
+    def __init__(self):
+        super().__init__()
+        self.failed_ka10059_types = set()
+
     def post_tr(self, api_id, endpoint, body, cont_yn="N", next_key=""):
-        if api_id == "ka10099":
+        if api_id == "ka10059":
             self.calls.append((api_id, endpoint, dict(body)))
-            rows = [
-                {"stk_cd": "066570", "stk_nm": "LG전자"},
-                {"stk_cd": "066575", "stk_nm": "LG전자우"},
-            ] if body.get("mrkt_tp") == "0" else []
-            return KiwoomTRResult(data={"list": rows, "return_code": 0, "return_msg": "정상"}, status_code=200)
-        if api_id == "ka90013":
-            self.calls.append((api_id, endpoint, dict(body)))
-            stk_cd = str(body.get("stk_cd") or "")
-            if stk_cd.startswith("066575"):
-                row = {"dt": "20260528", "prm_netprps_qty": "0", "prm_netprps_amt": "0", "trde_qty": "1000000", "stex_tp": "통합"}
+            amt_qty_tp = str(body.get("amt_qty_tp") or "")
+            if amt_qty_tp not in self.failed_ka10059_types:
+                self.failed_ka10059_types.add(amt_qty_tp)
+                raise RuntimeError("429 Client Error: rate limited")
+            if amt_qty_tp == "2":
+                row = {"dt": "20260508", "orgn": "-138096", "frgnr_invsr": "-1584", "ind_invsr": "100", "cur_prc": "100000"}
             else:
-                row = {"dt": "20260528", "prm_netprps_qty": "--664723", "prm_netprps_amt": "--244479", "stex_tp": "통합"}
-            return KiwoomTRResult(data={"stk_daly_prm_trde_trnsn": [row], "return_code": 0, "return_msg": "정상"}, status_code=200)
+                row = {"dt": "20260508", "orgn": "-12000", "frgnr_invsr": "-150", "ind_invsr": "10", "cur_prc": "100000"}
+            return KiwoomTRResult(data={"stk_invsr_orgn": [row], "return_code": 0, "return_msg": "?뺤긽"}, status_code=200)
         return super().post_tr(api_id, endpoint, body, cont_yn, next_key)
 
 
@@ -170,6 +170,18 @@ class KrxSymbolFlowKiwoomTest(unittest.TestCase):
         self.assertEqual(-913990, snapshot["program_net_buy_qty"])
         self.assertEqual("ka10059", snapshot["flow_freshness"]["foreign"]["source"])
         self.assertEqual("ka10059", snapshot["flow_freshness"]["institution"]["source"])
+        self.assertEqual("ka10059", snapshot["flow_freshness"]["individual"]["source"])
+
+    def test_symbol_flow_retries_ka10059_rate_limit_for_quantity_and_amount(self):
+        client = RateLimitedKa10059OnceClient()
+        with patch("src.kr.flow.symbol_flow.time.sleep") as sleep_mock:
+            snapshot = build_krx_symbol_flow_snapshot_v2(client, "000660", as_of_date="20260508")
+
+        ka10059_calls = [call for call in client.calls if call[0] == "ka10059"]
+        self.assertEqual(["2", "2", "1", "1"], [call[2]["amt_qty_tp"] for call in ka10059_calls])
+        self.assertEqual(2, sleep_mock.call_count)
+        self.assertEqual(100, snapshot["individual_net_buy_qty"])
+        self.assertEqual(10, snapshot["individual_net_buy_amt"])
         self.assertEqual("ka10059", snapshot["flow_freshness"]["individual"]["source"])
 
     def test_symbol_flow_warns_when_latest_rows_are_stale_or_tiny(self):
@@ -207,23 +219,6 @@ class KrxSymbolFlowKiwoomTest(unittest.TestCase):
         ka90013_calls = [call for call in client.calls if call[0] == "ka90013"]
         self.assertEqual("005930_AL", ka90013_calls[0][2]["stk_cd"])
         self.assertNotIn("ka10066", [call[0] for call in client.calls])
-
-    def test_preferred_share_program_falls_back_to_common_stock_when_program_row_is_zero(self):
-        client = PreferredProgramFallbackClient()
-        with (
-            patch("src.kr.flow.symbol_flow.today_kst", return_value="20260528"),
-            patch("src.kr.flow.symbol_flow._is_after_close_investor_table_time", return_value=False),
-        ):
-            snapshot = build_krx_symbol_flow_snapshot_v2(client, "066575", as_of_date="20260528")
-
-        self.assertEqual(-664723, snapshot["program_net_buy_qty"])
-        self.assertEqual(-244479, snapshot["program_net_buy_amt"])
-        self.assertEqual("066570", snapshot["program_reference"]["common_code"])
-        self.assertEqual("066575", snapshot["program_reference"]["preferred_code"])
-        self.assertIn("program_trend_common_stock", snapshot["calls"])
-        ka90013_calls = [call for call in client.calls if call[0] == "ka90013"]
-        self.assertEqual("066575_AL", ka90013_calls[0][2]["stk_cd"])
-        self.assertEqual("066570_AL", ka90013_calls[1][2]["stk_cd"])
 
     def test_current_session_defaults_to_all_symbol_ka90013_even_if_websocket_mock_exists(self):
         client = CurrentSessionClient()

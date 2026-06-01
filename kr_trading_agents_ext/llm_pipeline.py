@@ -10,25 +10,14 @@ from .evidence_normalizer import build_feature_hints, evidence_to_plain, normali
 from .llm_agents import (
     run_bear_researcher,
     run_bull_researcher,
-    run_data_quality_analyst,
-    run_flow_analyst,
-    run_after_hours_analyst,
-    run_catalyst_analyst,
-    run_disclosure_analyst,
-    run_fundamental_analyst,
-    run_liquidity_analyst,
-    run_memory_analyst,
-    run_overhang_analyst,
-    run_related_stock_analyst,
-    run_relative_strength_analyst,
-    run_macro_market_analyst,
-    run_news_analyst,
+    run_fundamentals_analyst,
+    run_market_analyst,
+    run_news_sentiment_analyst,
     run_portfolio_manager,
     run_research_manager,
     run_risk_manager,
     run_strategy_analyst,
-    run_technical_analyst,
-    run_theme_analyst,
+    run_theme_peer_analyst,
     run_trader,
 )
 from .llm_client import LLMCallError, LLMClient, build_default_llm_client
@@ -38,7 +27,7 @@ from .schemas import AnalysisConfig, EvidenceBundle
 
 KST = timezone(timedelta(hours=9))
 
-AGENT_SECTIONS = [
+_LEGACY_AGENT_SECTIONS = [
     {
         "id": "market_flow",
         "label": "시장/수급",
@@ -63,6 +52,33 @@ AGENT_SECTIONS = [
         "id": "company_quality",
         "label": "기업/품질",
         "agents": ["fundamental_analyst", "data_quality_analyst", "memory_analyst"],
+    },
+]
+AGENT_SECTIONS = [
+    {
+        "id": "market",
+        "label": "시장/수급/차트",
+        "agents": ["market_analyst"],
+    },
+    {
+        "id": "news_sentiment",
+        "label": "뉴스/공시/심리",
+        "agents": ["news_sentiment_analyst"],
+    },
+    {
+        "id": "theme_peer",
+        "label": "테마/관련주",
+        "agents": ["theme_peer_analyst"],
+    },
+    {
+        "id": "strategy",
+        "label": "전략",
+        "agents": ["strategy_analyst"],
+    },
+    {
+        "id": "fundamentals",
+        "label": "실적/품질",
+        "agents": ["fundamental_analyst"],
     },
 ]
 
@@ -195,6 +211,14 @@ def _strategy_unavailable(error: str) -> dict[str, Any]:
 def _related_stock_unavailable(error: str) -> dict[str, Any]:
     return {
         "report": _analyst_unavailable("related_stock_analyst", error),
+        "related_stocks": [],
+        "caveats": [_public_llm_error(error)],
+    }
+
+
+def _theme_peer_unavailable(error: str) -> dict[str, Any]:
+    return {
+        "report": _analyst_unavailable("theme_peer_analyst", error),
         "related_stocks": [],
         "caveats": [_public_llm_error(error)],
     }
@@ -519,44 +543,22 @@ def run_llm_analysis(evidence: EvidenceBundle, config: AnalysisConfig | None = N
     llm_failures: list[dict[str, str]] = []
     try:
         analyst_tasks = {
-            "flow_analyst": _safe_task("flow_analyst", lambda: run_flow_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("flow_analyst", error), llm_failures),
-            "macro_market_analyst": _safe_task("macro_market_analyst", lambda: run_macro_market_analyst(client, normalized), lambda error: _analyst_unavailable("macro_market_analyst", error), llm_failures),
-            "news_analyst": _safe_task("news_analyst", lambda: run_news_analyst(client, normalized), lambda error: _analyst_unavailable("news_analyst", error), llm_failures),
-            "disclosure_analyst": _safe_task("disclosure_analyst", lambda: run_disclosure_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("disclosure_analyst", error), llm_failures),
-            "catalyst_analyst": _safe_task("catalyst_analyst", lambda: run_catalyst_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("catalyst_analyst", error), llm_failures),
-            "relative_strength_analyst": _safe_task("relative_strength_analyst", lambda: run_relative_strength_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("relative_strength_analyst", error), llm_failures),
-            "liquidity_analyst": _safe_task("liquidity_analyst", lambda: run_liquidity_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("liquidity_analyst", error), llm_failures),
-            "after_hours_analyst": _safe_task("after_hours_analyst", lambda: run_after_hours_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("after_hours_analyst", error), llm_failures),
-            "fundamental_analyst": _safe_task("fundamental_analyst", lambda: run_fundamental_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("fundamental_analyst", error), llm_failures),
-            "overhang_analyst": _safe_task("overhang_analyst", lambda: run_overhang_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("overhang_analyst", error), llm_failures),
-            "memory_analyst": _safe_task("memory_analyst", lambda: run_memory_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("memory_analyst", error), llm_failures),
-            "theme_analyst": _safe_task("theme_analyst", lambda: run_theme_analyst(client, normalized), lambda error: _analyst_unavailable("theme_analyst", error), llm_failures),
-            "related_stock_analyst": _safe_task("related_stock_analyst", lambda: run_related_stock_analyst(client, normalized, feature_hints), _related_stock_unavailable, llm_failures),
-            "technical_analyst": _safe_task("technical_analyst", lambda: run_technical_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("technical_analyst", error), llm_failures),
-            "data_quality_analyst": _safe_task("data_quality_analyst", lambda: run_data_quality_analyst(client, normalized), lambda error: _analyst_unavailable("data_quality_analyst", error), llm_failures),
+            "market_analyst": _safe_task("market_analyst", lambda: run_market_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("market_analyst", error), llm_failures),
+            "news_sentiment_analyst": _safe_task("news_sentiment_analyst", lambda: run_news_sentiment_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("news_sentiment_analyst", error), llm_failures),
+            "theme_peer_analyst": _safe_task("theme_peer_analyst", lambda: run_theme_peer_analyst(client, normalized, feature_hints), _theme_peer_unavailable, llm_failures),
             "strategy_analyst": _safe_task("strategy_analyst", lambda: run_strategy_analyst(client, normalized, feature_hints), _strategy_unavailable, llm_failures),
+            "fundamental_analyst": _safe_task("fundamental_analyst", lambda: run_fundamentals_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("fundamental_analyst", error), llm_failures),
         }
         analyst_outputs = _run_named_tasks(analyst_tasks)
-        trace.extend(["flow_analyst", "macro_market_analyst", "news_analyst", "disclosure_analyst", "catalyst_analyst", "theme_analyst", "related_stock_analyst", "relative_strength_analyst", "technical_analyst", "liquidity_analyst", "after_hours_analyst", "fundamental_analyst", "overhang_analyst", "data_quality_analyst", "strategy_analyst", "memory_analyst"])
+        trace.extend(["market_analyst", "news_sentiment_analyst", "theme_peer_analyst", "strategy_analyst", "fundamental_analyst"])
         strategy_bundle = analyst_outputs["strategy_analyst"]
-        related_stock_bundle = analyst_outputs["related_stock_analyst"]
+        theme_peer_bundle = analyst_outputs["theme_peer_analyst"]
         analyst_reports = [
-            analyst_outputs["flow_analyst"],
-            analyst_outputs["macro_market_analyst"],
-            analyst_outputs["news_analyst"],
-            analyst_outputs["disclosure_analyst"],
-            analyst_outputs["catalyst_analyst"],
-            analyst_outputs["theme_analyst"],
-            related_stock_bundle["report"],
-            analyst_outputs["relative_strength_analyst"],
-            analyst_outputs["technical_analyst"],
-            analyst_outputs["liquidity_analyst"],
-            analyst_outputs["after_hours_analyst"],
-            analyst_outputs["fundamental_analyst"],
-            analyst_outputs["overhang_analyst"],
-            analyst_outputs["data_quality_analyst"],
+            analyst_outputs["market_analyst"],
+            analyst_outputs["news_sentiment_analyst"],
+            theme_peer_bundle["report"],
             strategy_bundle["report"],
-            analyst_outputs["memory_analyst"],
+            analyst_outputs["fundamental_analyst"],
         ]
         strategy_table = list(strategy_bundle.get("strategy_assessments") or [])
 
@@ -615,8 +617,8 @@ def run_llm_analysis(evidence: EvidenceBundle, config: AnalysisConfig | None = N
             "feature_hints": feature_hints,
             "analyst_reports": analyst_reports,
             "strategy_table": strategy_table,
-            "related_stocks": related_stock_bundle.get("related_stocks") or [],
-            "related_stock_caveats": related_stock_bundle.get("caveats") or [],
+            "related_stocks": theme_peer_bundle.get("related_stocks") or [],
+            "related_stock_caveats": theme_peer_bundle.get("caveats") or [],
             "bull_case": bull,
             "bear_case": bear,
             "debate": debate,

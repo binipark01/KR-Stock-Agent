@@ -8,7 +8,6 @@ symbol-level TRs such as ka10009, ka10045 and ka90013.
 from __future__ import annotations
 
 import os
-import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
@@ -24,9 +23,8 @@ KST = timezone(timedelta(hours=9))
 MATERIAL_QTY = 10_000
 MATERIAL_AMOUNT = 100_000
 KA10066_CACHE_TTL_SECONDS = 30
-STOCK_LIST_CACHE_TTL_SECONDS = 60 * 60 * 6
 _KA10066_PAGE_CACHE: dict[tuple[str, str, str, str, str], tuple[float, TRCallResult]] = {}
-_STOCK_LIST_CACHE: dict[tuple[str, str], tuple[float, list[dict[str, str]]]] = {}
+_KA10059_LAST_CALL_TS = 0.0
 
 
 def today_kst() -> str:
@@ -107,15 +105,6 @@ def _to_int(value: Any) -> int | None:
         return None
 
 
-def _first_text(row: Mapping[str, Any], *keys: str) -> str:
-    for key in keys:
-        value = row.get(key)
-        text = str(value or "").strip()
-        if text:
-            return text
-    return ""
-
-
 def _first_row(result: TRCallResult) -> Mapping[str, Any]:
     return result.rows[0] if result.rows and isinstance(result.rows[0], Mapping) else {}
 
@@ -161,74 +150,6 @@ def _market_kind(result: TRCallResult) -> dict[str, Any]:
         "row_count": result.row_count,
         "collected_at": result.collected_at,
     }
-
-
-def _stock_list_cache_key(client: Any) -> tuple[str, str]:
-    config = getattr(client, "config", None)
-    return (str(getattr(config, "normalized_env", "unknown")), str(getattr(config, "rest_base_url", "")))
-
-
-def _fetch_stock_list_rows(client: Any) -> list[dict[str, str]]:
-    key = _stock_list_cache_key(client)
-    now = time.monotonic()
-    cached = _STOCK_LIST_CACHE.get(key)
-    if cached and now - cached[0] <= STOCK_LIST_CACHE_TTL_SECONDS:
-        return list(cached[1])
-
-    rows: list[dict[str, str]] = []
-    for market in ("0", "10"):
-        result = call_market_tr(client, "ka10099", {"mrkt_tp": market})
-        for row in result.rows:
-            if not isinstance(row, Mapping):
-                continue
-            code = _clean_code(_first_text(row, "code", "stk_cd", "stk_code", "symbol", "종목코드"))
-            name = _first_text(row, "name", "stk_nm", "stk_name", "종목명", "kor_name")
-            if code and name:
-                rows.append({"code": code, "name": name, "market": market})
-    _STOCK_LIST_CACHE[key] = (now, rows)
-    return list(rows)
-
-
-def _common_stock_name_for_preferred(name: str) -> str:
-    text = str(name or "").strip()
-    return re.sub(r"(?:\d*우B?|우)$", "", text).strip()
-
-
-def _resolve_common_stock_for_preferred(client: Any, code: str) -> dict[str, str]:
-    clean_code = _clean_code(code)
-    if not clean_code:
-        return {}
-    try:
-        rows = _fetch_stock_list_rows(client)
-    except Exception:
-        return {}
-    current = next((row for row in rows if row.get("code") == clean_code), {})
-    name = str(current.get("name") or "").strip()
-    common_name = _common_stock_name_for_preferred(name)
-    if not name or not common_name or common_name == name:
-        return {}
-    for row in rows:
-        if row.get("name") == common_name and row.get("code") != clean_code:
-            return {"code": str(row.get("code") or ""), "name": common_name, "preferred_name": name}
-    return {}
-
-
-def _program_values(row: Mapping[str, Any]) -> list[int]:
-    values: list[int] = []
-    for key in ("prm_sell_qty", "prm_buy_qty", "prm_netprps_qty", "prm_sell_amt", "prm_buy_amt", "prm_netprps_amt"):
-        value = _to_int(row.get(key))
-        if value is not None:
-            values.append(value)
-    return values
-
-
-def _program_row_has_program_values(row: Mapping[str, Any]) -> bool:
-    return any(value != 0 for value in _program_values(row))
-
-
-def _program_row_is_zero_or_empty(row: Mapping[str, Any]) -> bool:
-    values = _program_values(row)
-    return not values or all(value == 0 for value in values)
 
 
 def _first_page_collected_at(call_meta: Mapping[str, Any]) -> str:
@@ -300,6 +221,55 @@ def _call_ka10066_page(client: Any, *, amt_qty_tp: str, cont_yn: str, next_key: 
     raise last_exc
 
 
+def _is_real_kiwoom_rest_client(client: Any) -> bool:
+    return client.__class__.__name__ == "KiwoomRestClient"
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_rate_limited_error(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) == 429:
+        return True
+    return "429" in str(exc)
+
+
+def _retry_after_seconds(exc: Exception, fallback: float) -> float:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", {}) or {}
+    value = headers.get("Retry-After") if hasattr(headers, "get") else None
+    try:
+        return max(float(value), fallback) if value is not None else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _throttle_ka10059(client: Any) -> None:
+    global _KA10059_LAST_CALL_TS
+    if not _is_real_kiwoom_rest_client(client):
+        return
+    interval = max(_env_float("KR_STOCK_KA10059_MIN_INTERVAL", 0.45), 0.0)
+    if interval <= 0:
+        return
+    now = time.monotonic()
+    wait = interval - (now - _KA10059_LAST_CALL_TS)
+    if wait > 0:
+        time.sleep(wait)
+    _KA10059_LAST_CALL_TS = time.monotonic()
+
+
 def _current_session_investor_row(
     client: Any,
     code: str,
@@ -343,11 +313,24 @@ def _current_session_investor_row(
 
 
 def _call_ka10059(client: Any, code: str, requested_date: str, *, amt_qty_tp: str) -> TRCallResult:
-    return call_market_tr(
-        client,
-        "ka10059",
-        {"dt": requested_date, "stk_cd": code, "amt_qty_tp": amt_qty_tp, "trde_tp": "0", "unit_tp": "1"},
-    )
+    last_exc: Exception | None = None
+    attempts = max(_env_int("KR_STOCK_KA10059_RETRIES", 4), 1)
+    for attempt in range(attempts):
+        try:
+            _throttle_ka10059(client)
+            return call_market_tr(
+                client,
+                "ka10059",
+                {"dt": requested_date, "stk_cd": code, "amt_qty_tp": amt_qty_tp, "trde_tp": "0", "unit_tp": "1"},
+            )
+        except Exception as exc:  # pragma: no cover - live API/rate-limit dependent
+            last_exc = exc
+            if not _is_rate_limited_error(exc) or attempt == attempts - 1:
+                break
+            fallback = _env_float("KR_STOCK_KA10059_RETRY_DELAY", 0.9) * (attempt + 1)
+            time.sleep(_retry_after_seconds(exc, fallback))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _classify(snapshot: dict[str, Any]) -> str:
@@ -405,7 +388,6 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
     program_realtime_event: Mapping[str, Any] = {}
     program_symbol_cd, program_venue = _program_symbol_code(code)
     program_source_kind = "ka90013"
-    program_reference: dict[str, str] = {}
 
     if requested_date == today_kst() and str(os.environ.get("KR_STOCK_PROGRAM_USE_WEBSOCKET_0W") or "").strip().lower() in {"1", "true", "yes", "on"}:
         try:
@@ -455,49 +437,6 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
                 warnings.append(f"{previous_session_fallback_reason}이라 requested_date={requested_date} 대신 ka90013 최신 완료 거래일 row={program_row_date}를 사용")
             else:
                 warnings.append(f"ka90013 프로그램 row가 requested_date={requested_date}와 다름: {program_row_date}")
-        if _program_row_is_zero_or_empty(program_row):
-            common_stock = _resolve_common_stock_for_preferred(client, code)
-            common_code = common_stock.get("code")
-            if common_code:
-                common_program_symbol_cd, common_program_venue = _program_symbol_code(common_code)
-                try:
-                    common_program_trend = call_market_tr(
-                        client,
-                        "ka90013",
-                        {"amt_qty_tp": "2", "stk_cd": common_program_symbol_cd, "date": requested_date},
-                    )
-                    common_program_row, common_program_row_date, common_program_is_requested = _latest_dated_row(common_program_trend.rows, requested_date)
-                    calls["program_trend_common_stock"] = {
-                        **_market_kind(common_program_trend),
-                        "stk_cd": common_program_symbol_cd,
-                        "venue": common_program_venue,
-                        "preferred_code": code,
-                        "preferred_name": common_stock.get("preferred_name") or "",
-                    }
-                    if _program_row_has_program_values(common_program_row):
-                        program_row = common_program_row
-                        program_row_date = common_program_row_date
-                        program_is_requested = common_program_is_requested
-                        program_symbol_cd = common_program_symbol_cd
-                        program_venue = common_program_venue
-                        program_reference = {
-                            "reason": "preferred_common_stock_program_fallback",
-                            "preferred_code": code,
-                            "preferred_name": common_stock.get("preferred_name") or "",
-                            "common_code": common_code,
-                            "common_name": common_stock.get("name") or "",
-                        }
-                        if common_program_row_date:
-                            data_dates[f"{program_source_kind}_{program_venue.lower()}_common_date"] = str(common_program_row_date)
-                except Exception as exc:  # pragma: no cover - live API/rate-limit dependent
-                    calls["program_trend_common_stock"] = {
-                        "api_id": "ka90013",
-                        "status": "error",
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "stk_cd": common_program_symbol_cd,
-                        "venue": common_program_venue,
-                        "preferred_code": code,
-                    }
     program_time_value = program_row.get("tm") or program_row.get("base_pric_tm")
     if program_time_value:
         data_dates[f"{program_source_kind}_{program_venue.lower()}_time"] = str(program_time_value)
@@ -624,7 +563,6 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
     investor_collected_at = investor_qty_collected_at or investor_amt_collected_at or calls.get("institution_trend", {}).get("collected_at", "")
     program_collected_at = str(
         calls.get("program_realtime", {}).get("collected_at")
-        or calls.get("program_trend_common_stock", {}).get("collected_at")
         or calls.get("program_trend", {}).get("collected_at")
         or ""
     )
@@ -662,16 +600,7 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         program_source = "ka90013"
         program_basis = f"종목일별프로그램매매추이 REST {program_venue} row({program_data_date})"
         program_realtime = False
-        if program_reference:
-            program_basis = (
-                f"우선주 프로그램 미집계로 보통주 {program_reference.get('common_code')} "
-                f"종목일별프로그램매매추이 REST {program_venue} row({program_data_date})"
-            )
-            program_note = (
-                f"{program_reference.get('preferred_code')} {program_reference.get('preferred_name')} 프로그램 row가 0이라 "
-                f"{program_reference.get('common_code')} {program_reference.get('common_name')} ka90013 row를 사용"
-            )
-        elif program_data_date != requested_date and allow_previous_session_fallback:
+        if program_data_date != requested_date and allow_previous_session_fallback:
             program_note = f"{previous_session_fallback_reason} 최신 완료 거래일 {program_data_date} {program_symbol_cd} ka90013 일별 REST row 기준"
         else:
             program_note = f"프로그램은 {program_symbol_cd} ka90013 일별 REST row 기준"
@@ -723,7 +652,6 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         "realtime_level": "websocket_0w" if program_realtime_event else "ka90013_symbol_daily_trend",
         "is_today_confirmed": is_today_confirmed,
         "previous_session_fallback": previous_session_fallback,
-        "program_reference": program_reference,
         "institution_net_buy_qty": institution_qty,
         "institution_net_buy_amt": institution_amt,
         "institution_net_buy_amt_unit": "million_krw" if institution_amt is not None else "",

@@ -265,6 +265,9 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
 def schema_for_agent(kind: str) -> dict[str, Any]:
     return {
         "analyst": ANALYST_SCHEMA,
+        "market_analyst": ANALYST_SCHEMA,
+        "news_sentiment_analyst": ANALYST_SCHEMA,
+        "theme_peer_analyst": RELATED_STOCK_SCHEMA,
         "strategy_analyst": STRATEGY_ANALYST_SCHEMA,
         "related_stock_analyst": RELATED_STOCK_SCHEMA,
         "debate": DEBATE_SCHEMA,

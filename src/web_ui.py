@@ -1514,7 +1514,7 @@ HTML = r"""<!doctype html>
     .stock-change.good { color: #86efac; }
     .stock-change.bad { color: #fca5a5; }
     .stock-change.neutral, .stock-change.missing { color: var(--muted); }
-    .chart-panel { padding: 0; overflow: hidden; background: #050b18; display:flex; flex-direction:column; }
+    .chart-panel { padding: 0; overflow: hidden; background: #000; display:flex; flex-direction:column; }
     .chart-top {
       display:flex; align-items:center; justify-content:space-between; gap:10px;
       padding: 14px 16px;
@@ -1598,7 +1598,7 @@ HTML = r"""<!doctype html>
       padding:0 10px; border:1px solid rgba(148,163,184,.28); border-radius:999px;
       background:#111827; color:#e5e7eb; font-size:12px; font-weight:800;
     }
-    .chart-wrap { position:relative; height:clamp(520px, 48vh, 760px); min-height:320px; flex:1 1 auto; background:#050b18; }
+    .chart-wrap { position:relative; height:clamp(520px, 48vh, 760px); min-height:320px; flex:1 1 auto; background:#000; }
     #priceChart { display:block; width:100%; height:100%; cursor:crosshair; touch-action:none; }
     #priceChart.dragging { cursor:grabbing; }
     .chart-volume-resize {
@@ -1640,39 +1640,53 @@ HTML = r"""<!doctype html>
     .supply-label { color:#cbd5e1; font-weight:800; }
     .supply-verdict { border-radius:999px; padding:3px 8px; font-size:12px; font-weight:800; background:rgba(255,255,255,.08); }
     .supply-display { font-size:18px; font-weight:900; word-break:keep-all; }
-    .supply-history { margin-top: 10px; background: rgba(15,23,42,.45); border: 1px solid rgba(148,163,184,.18); border-radius: 14px; overflow: hidden; }
-    .supply-history > summary { cursor:pointer; color:#bfdbfe; font-size:12px; font-weight:900; padding:10px 12px; list-style-position: inside; }
+    .supply-history {
+      --supply-history-font: 11px;
+      --supply-history-pad-x: calc(var(--supply-history-font) * 1.08);
+      --supply-history-pad-y: calc(var(--supply-history-font) * .72);
+      margin-top: 10px; background: rgba(15,23,42,.45); border: 1px solid rgba(148,163,184,.18); border-radius: 14px; overflow: hidden;
+      container-type: inline-size;
+    }
+    .supply-history > summary {
+      cursor:pointer; color:#bfdbfe; font-size:clamp(10px, calc(var(--supply-history-font) * 1.04), 12px); font-weight:900;
+      padding:var(--supply-history-pad-y) var(--supply-history-pad-x); list-style-position: inside;
+    }
     .supply-history[open] > summary { border-bottom:1px solid rgba(148,163,184,.18); }
-    .supply-history-body { padding: 10px 12px 12px; }
+    .supply-history-body { padding: var(--supply-history-pad-y) var(--supply-history-pad-x) calc(var(--supply-history-pad-y) * 1.12); }
     .supply-history-controls { display:grid; grid-template-columns: minmax(0, 1fr) 86px; gap:8px; align-items:end; }
     .supply-history-controls input, .supply-history-controls button { padding:8px 10px; font-size:12px; border-radius:10px; }
-    .supply-history-status { margin-top:8px; min-height:16px; color:var(--muted); font-size:12px; line-height:1.35; }
-    .supply-history-table-wrap { margin-top:8px; overflow-x:auto; scrollbar-width:thin; }
+    .supply-history-status {
+      margin-top:calc(var(--supply-history-font) * .66); min-height:calc(var(--supply-history-font) * 1.35);
+      color:var(--muted); font-size:clamp(10px, var(--supply-history-font), 12px); line-height:1.35;
+    }
+    .supply-history-table-wrap { margin-top:calc(var(--supply-history-font) * .66); overflow-x:auto; scrollbar-width:thin; container-type:inline-size; }
     .supply-history-table {
-      width:max-content; min-width:100%; border-collapse:separate; border-spacing:0;
-      font-size:11px; line-height:1.25; color:#cbd5e1;
+      width:100%; min-width:0; table-layout:fixed; border-collapse:separate; border-spacing:0;
+      font-size:var(--supply-history-font); line-height:1.24; color:#cbd5e1; font-variant-numeric:tabular-nums;
     }
     .supply-history-table th, .supply-history-table td {
-      padding:6px 8px; border-right:1px solid rgba(148,163,184,.16); border-bottom:1px solid rgba(148,163,184,.16);
-      white-space:nowrap; text-align:right; background:rgba(2,6,23,.22);
+      padding:calc(var(--supply-history-font) * .48) calc(var(--supply-history-font) * .58);
+      border-right:1px solid rgba(148,163,184,.16); border-bottom:1px solid rgba(148,163,184,.16);
+      white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:right; background:rgba(2,6,23,.22);
     }
     .supply-history-table thead th {
       color:#bfdbfe; font-weight:900; background:rgba(15,23,42,.86); text-align:center;
       border-top:1px solid rgba(148,163,184,.16);
     }
     .supply-history-table tbody th {
-      position:sticky; left:0; z-index:1; min-width:64px; color:#e5e7eb; font-weight:900; text-align:left;
+      position:sticky; left:0; z-index:1; width:calc(var(--supply-history-font) * 5.45); color:#e5e7eb; font-weight:900; text-align:left;
       background:#0b1220; border-left:1px solid rgba(148,163,184,.16);
     }
     .supply-history-table thead th:first-child {
-      position:sticky; left:0; z-index:2; text-align:left; border-left:1px solid rgba(148,163,184,.16);
+      position:sticky; left:0; z-index:2; width:calc(var(--supply-history-font) * 5.45); text-align:left; border-left:1px solid rgba(148,163,184,.16);
     }
     .supply-history-value.good { color:#86efac; }
     .supply-history-value.bad { color:#fca5a5; }
     .supply-history-value.neutral { color:#fde68a; }
     .supply-history-value.missing { color:#94a3b8; }
-    .agent-section-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap:12px; }
-    .agent-section-card, .agent-card, .decision-card {
+    .agent-research-panel, .debate-panel-wrap { width:100%; min-width:0; }
+    .agent-section-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 520px), 1fr)); gap:14px; }
+    .agent-section-card, .decision-card {
       background: rgba(15,23,42,.72);
       border: 1px solid rgba(148,163,184,.22);
       border-radius: 14px;
@@ -1680,12 +1694,7 @@ HTML = r"""<!doctype html>
     }
     .agent-section-card h3, .decision-card h3 { margin:0; font-size:15px; }
     .agent-section-meta { color:var(--muted); font-size:12px; margin-top:4px; }
-    .agent-list { display:grid; grid-template-columns: minmax(0, 1fr); gap:10px; margin-top:10px; }
-    .agent-card { background: rgba(2,6,23,.34); }
-    .agent-card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
-    .agent-name { font-weight:900; color:#e5e7eb; }
-    .agent-meta { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; color:var(--muted); font-size:12px; }
-    .pill { display:inline-flex; align-items:center; border-radius:999px; border:1px solid rgba(148,163,184,.30); padding:3px 7px; background:rgba(255,255,255,.05); font-size:12px; font-weight:800; }
+    .agent-section-summary { margin:10px 0 0; padding-left:18px; color:#dbeafe; font-size:13px; line-height:1.45; }
     .agent-summary { color:#dbeafe; line-height:1.55; margin:0 0 8px; }
     .mini-title { color:#cbd5e1; font-size:12px; font-weight:900; margin-top:8px; }
     .mini-list { margin-top:4px; }
@@ -1708,6 +1717,7 @@ HTML = r"""<!doctype html>
     .detail-toggle[open] summary { border-bottom: 1px solid rgba(148,163,184,.18); }
     .detail-body { padding: 0 10px 10px; }
     .decision-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap:10px; }
+    #debatePanel.decision-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap:12px; }
     .scenario-grid { display:grid; grid-template-columns: minmax(0, 1fr); gap:8px; }
     .scenario-row { border:1px solid rgba(148,163,184,.18); border-radius:12px; padding:10px; background:rgba(2,6,23,.30); }
     .scenario-row .k { color:var(--muted); font-size:12px; margin-bottom:4px; font-weight:800; }
@@ -1865,7 +1875,7 @@ HTML = r"""<!doctype html>
               </div>
               <div class="chart-actions">
                 <div class="chart-check-row" aria-label="차트 체크 설정">
-                  <label class="chart-check"><input id="chartRealtime" type="checkbox" checked /> 자동갱신</label>
+                  <label class="chart-check"><input id="chartLogScale" type="checkbox" /> 로그축</label>
                   <label class="chart-check"><input id="chartCrosshair" type="checkbox" checked /> 툴팁</label>
                   <label class="chart-check"><input id="chartVolume" type="checkbox" checked /> 거래량</label>
                 </div>
@@ -1924,7 +1934,7 @@ HTML = r"""<!doctype html>
             </div>
           </section>
 
-          <section class="panel resizable-box" data-resize-id="agent-research-panel" data-move-id="agent-research-panel">
+          <section class="panel agent-research-panel" data-move-id="agent-research-panel">
             <div class="section-title">
               <h2>에이전트 리서치</h2>
               <span class="hint">관점별 LLM 분석 결과</span>
@@ -1932,7 +1942,7 @@ HTML = r"""<!doctype html>
             <div id="agentSections" class="agent-section-grid movable-zone" data-move-zone="agent-sections"></div>
           </section>
 
-          <section class="panel resizable-box" data-resize-id="debate-panel-wrap" data-move-id="debate-panel-wrap">
+          <section class="panel debate-panel-wrap" data-move-id="debate-panel-wrap">
             <div class="section-title">
               <h2>찬반 토론 / 1차 결론</h2>
               <span class="hint">bull · bear · research manager</span>
@@ -2095,6 +2105,8 @@ HTML = r"""<!doctype html>
     let dashboardResizeState = null;
     let boxResizeState = null;
     let boxMoveState = null;
+    let supplyHistoryFitFrame = 0;
+    let supplyHistoryFitTimer = 0;
     function isNarrowLayout() {
       return (window.innerWidth || document.documentElement.clientWidth || 1280) <= 1060;
     }
@@ -2115,6 +2127,7 @@ HTML = r"""<!doctype html>
         try { localStorage.setItem(dashboardSideWidthKey, String(clamped)); } catch (_) {}
       }
       if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+      scheduleSupplyHistoryFit();
       return clamped;
     }
     function restoreDashboardSideWidth() {
@@ -2151,6 +2164,7 @@ HTML = r"""<!doctype html>
       document.documentElement.style.removeProperty("--dashboard-side-width");
       try { localStorage.removeItem(dashboardSideWidthKey); } catch (_) {}
       if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+      scheduleSupplyHistoryFit();
     }
     function resizeKey(value) {
       return String(value ?? "box")
@@ -2457,6 +2471,7 @@ HTML = r"""<!doctype html>
       boxResizeState = null;
       document.body.classList.remove("resizing-box");
       document.documentElement.style.removeProperty("--box-resize-cursor");
+      scheduleSupplyHistoryFit();
     }
     function resetBoxSize(event) {
       const rawTarget = event.currentTarget;
@@ -2739,6 +2754,9 @@ HTML = r"""<!doctype html>
     }
     function agentLabel(value) {
       const map = {
+        market_analyst: "시장/수급/차트",
+        news_sentiment_analyst: "뉴스/공시/심리",
+        theme_peer_analyst: "테마/관련주",
         flow_analyst: "수급",
         macro_market_analyst: "시장/매크로",
         liquidity_analyst: "유동성",
@@ -2765,34 +2783,72 @@ HTML = r"""<!doctype html>
     function detailHtml(label, innerHtml) {
       return `<details class="detail-toggle"><summary>${escapeHtml(label)}</summary><div class="detail-body">${innerHtml}</div></details>`;
     }
-    function renderAgentSections(sections, pending = false) {
+    const compactAgentGroups = [
+      {id: "market", label: "시장/수급/차트", sourceIds: ["market", "market_flow"]},
+      {id: "news_sentiment", label: "뉴스/공시/심리", sourceIds: ["news_sentiment", "news_disclosure"]},
+      {id: "theme_peer", label: "테마/관련주", sourceIds: ["theme_peer", "theme"]},
+      {id: "strategy", label: "전략", sourceIds: ["strategy", "chart_strategy"]},
+      {id: "fundamentals", label: "실적/품질", sourceIds: ["fundamentals", "company_quality"]},
+    ];
+    function sectionKey(section) {
+      return String(section?.id || section?.label || "").trim();
+    }
+    function compactAgentSections(sections) {
       const rows = Array.isArray(sections) ? sections : [];
+      const byKey = new Map(rows.map(section => [sectionKey(section), section]));
+      const used = new Set();
+      const grouped = compactAgentGroups.map(group => {
+        const agents = [];
+        const missing = [];
+        let expected = 0;
+        let present = 0;
+        group.sourceIds.forEach(sourceId => {
+          const section = byKey.get(sourceId);
+          if (!section) return;
+          used.add(sourceId);
+          const sourceAgents = Array.isArray(section.agents) ? section.agents : [];
+          const coverage = section.coverage || {};
+          expected += Number.isFinite(Number(coverage.expected)) ? Number(coverage.expected) : sourceAgents.length;
+          present += Number.isFinite(Number(coverage.present)) ? Number(coverage.present) : sourceAgents.length;
+          if (Array.isArray(coverage.missing)) missing.push(...coverage.missing);
+          agents.push(...sourceAgents);
+        });
+        return {id: group.id, label: group.label, agents, coverage: {expected, present, missing}};
+      }).filter(section => section.agents.length || section.coverage.expected);
+      const leftovers = rows.filter(section => !used.has(sectionKey(section)));
+      return [...grouped, ...leftovers];
+    }
+    function agentSummaryHtml(agents, pending) {
+      const summaries = agents
+        .filter(report => report && report.summary)
+        .slice(0, 2)
+        .map(report => `<li>${escapeHtml(agentLabel(report.agent))}: ${escapeHtml(report.summary)}</li>`);
+      if (summaries.length) return `<ul class="agent-section-summary">${summaries.join("")}</ul>`;
+      return `<p class="agent-summary">${escapeHtml(pending ? "분석 중" : "요약 없음")}</p>`;
+    }
+    function agentEvidenceDetail(agents) {
+      const reports = Array.isArray(agents) ? agents : [];
+      const evidence = reports.flatMap(report => report.key_evidence || report.evidence || []);
+      const risks = reports.flatMap(report => [...(report.risks || []), ...(report.unknowns || [])]);
+      return detailHtml("근거 / 리스크 / 미확인 보기", `
+        <div class="mini-title">근거</div>
+        <ul class="mini-list">${listHtml(evidence, {stripRefs: true, empty: "근거 부족"})}</ul>
+        <div class="mini-title">리스크/미확인</div>
+        <ul class="mini-list">${listHtml(risks, {stripRefs: true, empty: "없음"})}</ul>
+      `);
+    }
+    function renderAgentSections(sections, pending = false) {
+      const rows = compactAgentSections(sections);
       $("agentSections").innerHTML = rows.length ? rows.map(section => {
         const agents = Array.isArray(section.agents) ? section.agents : [];
-        const coverage = section.coverage || {};
+        const sectionId = resizeAttr(section.id || section.label || "분석");
         return `
-          <div class="agent-section-card resizable-box" data-resize-id="agent-section-${resizeAttr(section.id || section.label || "분석")}" data-move-id="agent-section-${resizeAttr(section.id || section.label || "분석")}">
+          <div class="agent-section-card resizable-box" data-resize-id="agent-section-${sectionId}" data-move-id="agent-section-${sectionId}">
             <h3>${escapeHtml(section.label || section.id || "분석")}</h3>
-            <div class="agent-section-meta">${escapeHtml(coverage.present ?? agents.length)} / ${escapeHtml(coverage.expected ?? agents.length)}개 관점</div>
-            <div class="agent-list movable-zone" data-move-zone="agent-list-${resizeAttr(section.id || section.label || "section")}">
-              ${agents.length ? agents.map(report => `
-                <article class="agent-card resizable-box resizable-card" data-resize-id="agent-${resizeAttr(section.id || section.label || "section")}-${resizeAttr(report.agent || "agent")}" data-move-id="agent-${resizeAttr(section.id || section.label || "section")}-${resizeAttr(report.agent || "agent")}">
-                  <div class="agent-card-head">
-                    <span class="agent-name">${escapeHtml(agentLabel(report.agent))}</span>
-                    <span class="agent-meta">
-                      <span class="pill">${escapeHtml(report.stance || "-")}</span>
-                      <span class="pill">${escapeHtml(confidenceText(report.confidence))}</span>
-                    </span>
-                  </div>
-                  <p class="agent-summary">${escapeHtml(report.summary || "요약 없음")}</p>
-                  ${detailHtml("근거 / 리스크 / 미확인 보기", `
-                    <div class="mini-title">근거</div>
-                    <ul class="mini-list">${listHtml(report.key_evidence || report.evidence || [], {stripRefs: true, empty: "근거 부족"})}</ul>
-                    <div class="mini-title">리스크/미확인</div>
-                    <ul class="mini-list">${listHtml([...(report.risks || []), ...(report.unknowns || [])], {stripRefs: true, empty: "없음"})}</ul>
-                  `)}
-                </article>`).join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "에이전트 결과 없음")}</div>`}
-            </div>
+            ${agentSummaryHtml(agents, pending)}
+            ${agents.length
+              ? agentEvidenceDetail(agents)
+              : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "에이전트 결과 없음")}</div>`}
           </div>`;
       }).join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "에이전트 결과 없음")}</div>`;
     }
@@ -2959,10 +3015,70 @@ HTML = r"""<!doctype html>
         title: [row.verdict, ...notes].filter(Boolean).join(" · ")
       };
     }
+    function supplyHistoryFontForWidth(width) {
+      const base = Number(width) / 58;
+      return Math.round(Math.max(8.2, Math.min(12, base)) * 100) / 100;
+    }
+    function setSupplyHistoryFont(panel, value) {
+      const next = `${Math.round(Number(value) * 100) / 100}px`;
+      if (panel.style.getPropertyValue("--supply-history-font") !== next) {
+        panel.style.setProperty("--supply-history-font", next);
+      }
+    }
+    function fitSupplyHistoryTable() {
+      const panel = $("supplyHistoryPanel");
+      const wrap = $("supplyHistoryCards");
+      if (!panel || !wrap) return;
+      const table = wrap.querySelector(".supply-history-table");
+      if (!table) {
+        if (panel.style.getPropertyValue("--supply-history-font")) panel.style.removeProperty("--supply-history-font");
+        return;
+      }
+      const available = Math.max(1, wrap.clientWidth || wrap.getBoundingClientRect().width || 1);
+      const base = supplyHistoryFontForWidth(available);
+      setSupplyHistoryFont(panel, base);
+
+      const previousWidth = table.style.width;
+      const previousMinWidth = table.style.minWidth;
+      const previousLayout = table.style.tableLayout;
+      table.style.width = "max-content";
+      table.style.minWidth = "0";
+      table.style.tableLayout = "auto";
+      const naturalWidth = Math.max(table.scrollWidth, table.getBoundingClientRect().width);
+      table.style.width = previousWidth;
+      table.style.minWidth = previousMinWidth;
+      table.style.tableLayout = previousLayout;
+
+      if (naturalWidth > available) {
+        const fitted = Math.max(8.2, Math.min(base, (base * available * .98) / naturalWidth));
+        setSupplyHistoryFont(panel, fitted);
+      }
+    }
+    function scheduleSupplyHistoryFit() {
+      if (supplyHistoryFitFrame) cancelAnimationFrame(supplyHistoryFitFrame);
+      if (supplyHistoryFitTimer) clearTimeout(supplyHistoryFitTimer);
+      const runFit = () => {
+        if (supplyHistoryFitFrame) cancelAnimationFrame(supplyHistoryFitFrame);
+        if (supplyHistoryFitTimer) clearTimeout(supplyHistoryFitTimer);
+        supplyHistoryFitFrame = 0;
+        supplyHistoryFitTimer = 0;
+        fitSupplyHistoryTable();
+      };
+      if ("requestAnimationFrame" in window) {
+        supplyHistoryFitFrame = requestAnimationFrame(runFit);
+        supplyHistoryFitTimer = setTimeout(runFit, 80);
+      } else {
+        supplyHistoryFitTimer = setTimeout(runFit, 0);
+      }
+    }
+    const supplyHistoryResizeObserver = "ResizeObserver" in window
+      ? new ResizeObserver(scheduleSupplyHistoryFit)
+      : null;
     function renderSupplyHistoryRows(items) {
       const rows = Array.isArray(items) ? items : [];
       if (!rows.length) {
         $("supplyHistoryCards").innerHTML = "";
+        scheduleSupplyHistoryFit();
         return;
       }
       const head = supplyHistoryLabels.map(label => `<th>${escapeHtml(label)}</th>`).join("");
@@ -2979,6 +3095,7 @@ HTML = r"""<!doctype html>
           <thead><tr><th>날짜</th>${head}</tr></thead>
           <tbody>${body}</tbody>
         </table>`;
+      scheduleSupplyHistoryFit();
     }
     function setSupplyHistoryStatus(text, tone = "") {
       const status = $("supplyHistoryStatus");
@@ -3048,7 +3165,7 @@ HTML = r"""<!doctype html>
     let activeChartPeriod = "";
     let chartDrawState = null;
     const chartViews = {};
-    const chartSettings = {volume: true, crosshair: true, visibleCount: "300"};
+    const chartSettings = {volume: true, crosshair: true, logScale: false, visibleCount: "300"};
     maWindows.forEach(windowSize => {
       chartSettings[`ma${windowSize}`] = defaultMaWindows.has(windowSize);
     });
@@ -3232,6 +3349,7 @@ HTML = r"""<!doctype html>
       });
       chartSettings.volume = $("chartVolume").checked;
       chartSettings.crosshair = $("chartCrosshair").checked;
+      chartSettings.logScale = $("chartLogScale").checked;
       chartSettings.visibleCount = $("chartVisible").value || "120";
       updateMaMenuText();
       updateChartVisibleMenuText();
@@ -3561,7 +3679,7 @@ HTML = r"""<!doctype html>
       chartSyncTimer = null;
     }
     function startChartRealtime(force = false) {
-      if (!$("chartRealtime").checked || !currentChartSymbol) {
+      if (!currentChartSymbol) {
         stopChartRealtime();
         return;
       }
@@ -3618,9 +3736,9 @@ HTML = r"""<!doctype html>
         llmModel: selectedLlmModel(),
         llmEffort: $("llmEffort").value || "low",
         chart: {
-          realtime: $("chartRealtime").checked,
           crosshair: $("chartCrosshair").checked,
           volume: $("chartVolume").checked,
+          logScale: $("chartLogScale").checked,
           visibleCount: $("chartVisible").value || chartSettings.visibleCount,
           ma,
           activePeriod: activeChartPeriod || "",
@@ -3662,9 +3780,9 @@ HTML = r"""<!doctype html>
       restoreLlmModel(restoredUiState.llmModel || localStorage.getItem("krStockAgent.llmModel"));
       if (restoredUiState.llmEffort && ["minimal", "low", "medium", "high"].includes(restoredUiState.llmEffort)) $("llmEffort").value = restoredUiState.llmEffort;
       const chart = restoredUiState.chart || {};
-      if (typeof chart.realtime === "boolean") $("chartRealtime").checked = chart.realtime;
       if (typeof chart.crosshair === "boolean") $("chartCrosshair").checked = chart.crosshair;
       if (typeof chart.volume === "boolean") $("chartVolume").checked = chart.volume;
+      if (typeof chart.logScale === "boolean") $("chartLogScale").checked = chart.logScale;
       if (chart.visibleCount && Array.from($("chartVisible").options).some(option => option.value === chart.visibleCount)) $("chartVisible").value = chart.visibleCount;
       maWindows.forEach(windowSize => {
         if (chart.ma && typeof chart.ma[windowSize] === "boolean") $(`chartMA${windowSize}`).checked = chart.ma[windowSize];
@@ -3856,18 +3974,37 @@ HTML = r"""<!doctype html>
       });
       let minP = Math.min(...prices);
       let maxP = Math.max(...prices);
-      const pPad = Math.max((maxP - minP) * 0.08, maxP * 0.005, 1);
-      minP -= pPad; maxP += pPad;
+      const useLogScale = Boolean(chartSettings.logScale && Number.isFinite(minP) && Number.isFinite(maxP) && minP > 0 && maxP > 0);
+      let axisMin = minP;
+      let axisMax = maxP;
+      if (useLogScale) {
+        const logMin = Math.log(minP);
+        const logMax = Math.log(maxP);
+        const logRange = Math.max(logMax - logMin, 0.01);
+        const logPad = Math.max(logRange * 0.08, 0.005);
+        axisMin = logMin - logPad;
+        axisMax = logMax + logPad;
+      } else {
+        const pPad = Math.max((maxP - minP) * 0.08, maxP * 0.005, 1);
+        axisMin = minP - pPad;
+        axisMax = maxP + pPad;
+      }
       const maxVol = Math.max(...candles.map(c => Number(c.volume) || 0), 1);
       const step = plotW / Math.max(candles.length, 1);
       const bodyW = Math.max(2, Math.min(14, step * 0.62));
       const mapX = idx => pad.left + idx * step + step / 2;
-      const mapY = price => priceTop + (maxP - price) / (maxP - minP) * priceH;
+      const axisRange = Math.max(axisMax - axisMin, 0.000001);
+      const mapY = price => {
+        const value = Number(price);
+        if (!Number.isFinite(value) || (useLogScale && value <= 0)) return priceBottom;
+        const mapped = useLogScale ? Math.log(value) : value;
+        return priceTop + (axisMax - mapped) / axisRange * priceH;
+      };
       const volTop = chartSettings.volume ? priceBottom + 18 : priceBottom;
       const volBottom = H - pad.bottom;
       const volumeSeparatorY = chartSettings.volume ? priceBottom + 9 : null;
 
-      ctx.fillStyle = "#050b18";
+      ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, W, H);
       ctx.strokeStyle = "rgba(148,163,184,.16)";
       ctx.lineWidth = 1;
@@ -3875,7 +4012,8 @@ HTML = r"""<!doctype html>
       ctx.fillStyle = "#94a3b8";
       for (let i = 0; i <= 5; i++) {
         const y = priceTop + priceH * i / 5;
-        const price = maxP - (maxP - minP) * i / 5;
+        const axisValue = axisMax - axisRange * i / 5;
+        const price = useLogScale ? Math.exp(axisValue) : axisValue;
         ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(W - pad.right, y); ctx.stroke();
         ctx.fillText(formatNumber(price), W - pad.right + 8, y + 4);
       }
@@ -3940,7 +4078,7 @@ HTML = r"""<!doctype html>
       });
       $("chartLegend").innerHTML = `
         ${legendParts.join("")}`;
-      chartDrawState = {candles, allCandles, view, mapX, mapY, minP, maxP, pad, W, H, priceTop, priceBottom, volTop, volBottom, volH, volumeBounds, volumeSeparatorY, step, plotW, period};
+      chartDrawState = {candles, allCandles, view, mapX, mapY, minP, maxP, axisMin, axisMax, useLogScale, pad, W, H, priceTop, priceBottom, volTop, volBottom, volH, volumeBounds, volumeSeparatorY, step, plotW, period};
       updateChartVolumeResizeHandle(chartDrawState);
     }
     function updateChartCrosshair(event) {
@@ -4284,7 +4422,7 @@ HTML = r"""<!doctype html>
         adjustChartVolumeHeight(event.key === "ArrowUp" ? 16 : -16);
       }
     });
-    [...maWindows.map(windowSize => `chartMA${windowSize}`), "chartVolume", "chartCrosshair"].forEach(id => {
+    [...maWindows.map(windowSize => `chartMA${windowSize}`), "chartVolume", "chartCrosshair", "chartLogScale"].forEach(id => {
       $(id).addEventListener("change", () => {
         readChartSettings();
         $("chartTooltip").classList.add("hidden");
@@ -4323,10 +4461,6 @@ HTML = r"""<!doctype html>
     });
     $("chartPeriodSelect").addEventListener("change", event => selectChartPeriod(event.target.value));
     $("chartScopeSelect").addEventListener("change", event => selectChartScope(event.target.value));
-    $("chartRealtime").addEventListener("change", () => {
-      if ($("chartRealtime").checked) startChartRealtime(true);
-      else stopChartRealtime();
-    });
     $("chartVisible").addEventListener("change", () => {
       readChartSettings();
       resetChartView(activeChartPeriod);
@@ -4336,6 +4470,7 @@ HTML = r"""<!doctype html>
       const current = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--dashboard-side-width"));
       if (Number.isFinite(current)) applyDashboardSideWidth(current, true);
       fitAllBoxBounds(document);
+      scheduleSupplyHistoryFit();
       if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
     });
     $("layoutResizeHandle").addEventListener("pointerdown", beginDashboardResize);
@@ -4366,10 +4501,15 @@ HTML = r"""<!doctype html>
     });
     $("supplyHistoryPanel").addEventListener("toggle", () => {
       if (!$("supplyHistoryPanel").open) return;
+      scheduleSupplyHistoryFit();
       if (!currentSupplySymbol) {
         setSupplyHistoryStatus("종목 분석 후 최근 2주 수급을 확인할 수 있습니다.");
       }
     });
+    if (supplyHistoryResizeObserver) {
+      supplyHistoryResizeObserver.observe($("supplyHistoryPanel"));
+      supplyHistoryResizeObserver.observe($("supplyHistoryCards"));
+    }
     runBtn.addEventListener("click", analyze);
     $("query").addEventListener("keydown", event => {
       if (event.key === "Enter") analyze();

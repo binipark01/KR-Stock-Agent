@@ -56,6 +56,24 @@ def fake_responses() -> dict:
         },
     ]
     responses = {
+        "market_analyst": analyst("market_analyst", "수급, 가격, 거래대금은 관찰권이나 실시간 확인이 필요", "bullish"),
+        "news_sentiment_analyst": analyst("news_sentiment_analyst", "뉴스와 공시는 모멘텀 보조이나 원문 확인이 필요", "neutral"),
+        "theme_peer_analyst": {
+            "report": analyst("theme_peer_analyst", "관련주는 반도체/HBM 테마 공유 후보 중심", "neutral"),
+            "related_stocks": [
+                {
+                    "symbol": "000660",
+                    "name": "SK하이닉스",
+                    "relationship": "same_theme",
+                    "relation_strength": "high",
+                    "summary": "반도체/HBM 테마를 공유하는 관련 후보입니다.",
+                    "why_related": [claim("반도체/HBM 테마를 공유", "raw_sections.related_stock_context.items")],
+                    "risks": [risk("개별 수급, 공시, 차트는 별도 확인 필요", "raw_sections.related_stock_context.items")],
+                    "info_gaps": ["관련주의 실시간 수급과 공시는 아직 독립 분석하지 않음"],
+                }
+            ],
+            "caveats": ["관련주는 정보 지도이며 매수 우선순위가 아닙니다."],
+        },
         "flow_analyst": analyst("flow_analyst", "수급은 우호적이나 시각 확인이 필요", "bullish"),
         "macro_market_analyst": analyst("macro_market_analyst", "시장 전체 환경은 부분 확인이라 watch 기준이 필요", "neutral"),
         "news_analyst": analyst("news_analyst", "뉴스는 모멘텀 보조 수준", "neutral"),
@@ -173,14 +191,16 @@ def test_llm_pipeline_uses_llm_outputs_not_legacy_scores() -> None:
     assert result["portfolio_decision"]["core_evidence"][0]["source_refs"]
     assert "score" not in result["research_decision"]
     assert "legacy_check_score" in result["feature_hints"]["short_term_checklists"][0]
-    assert set(client.calls) >= {"flow_analyst", "related_stock_analyst", "strategy_analyst", "portfolio_manager"}
+    assert set(client.calls) >= {"market_analyst", "theme_peer_analyst", "strategy_analyst", "portfolio_manager"}
+    assert "flow_analyst" not in client.calls
+    assert "related_stock_analyst" not in client.calls
     assert client.calls.count("portfolio_manager") == 1
     assert result["related_stocks"][0]["symbol"] == "000660"
     assert result["related_stock_caveats"][0]
-    assert result["agent_sections"][0]["id"] == "market_flow"
-    assert result["agent_sections"][0]["coverage"]["present"] == 4
-    theme_section = next(section for section in result["agent_sections"] if section["id"] == "theme")
-    assert theme_section["coverage"] == {"expected": 2, "present": 2, "missing": []}
+    assert result["agent_sections"][0]["id"] == "market"
+    assert result["agent_sections"][0]["coverage"]["present"] == 1
+    theme_section = next(section for section in result["agent_sections"] if section["id"] == "theme_peer")
+    assert theme_section["coverage"] == {"expected": 1, "present": 1, "missing": []}
     assert result["debate"]["bull"]["thesis"]
     assert result["trader_scenario"]["action"] == "watch"
     assert result["risk_reviews"][0]["role"] == "aggressive"
@@ -265,14 +285,14 @@ def test_llm_result_markdown_contains_llm_sections() -> None:
 def test_llm_failure_is_explicit_not_legacy_disguised() -> None:
     evidence = evidence_from_json(FIXTURE)
     responses = fake_responses()
-    responses["flow_analyst"] = LLMCallError("timeout")
+    responses["market_analyst"] = LLMCallError("timeout")
     client = FakeLLMClient(responses)
 
     result = run_llm_analysis(evidence, llm_client=client)
 
     assert result["status"] == "partial"
     assert result["portfolio_decision"]["final_action"] == "watch"
-    assert result["llm_failures"] == [{"agent": "flow_analyst", "error": "LLM 호출 시간이 초과되었습니다."}]
+    assert result["llm_failures"] == [{"agent": "market_analyst", "error": "LLM 호출 시간이 초과되었습니다."}]
     assert result["analyst_reports"][0]["stance"] == "unknown"
     assert "legacy" not in result
     dumped = json.dumps(result, ensure_ascii=False)
