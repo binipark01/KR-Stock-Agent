@@ -657,7 +657,7 @@ def build_supply_history_payload(symbol: Any, as_of_date: Any) -> dict[str, Any]
     }
 
 
-def _recent_weekday_dates(days: Any = 14) -> list[str]:
+def _recent_krx_business_dates(days: Any = 14) -> list[str]:
     try:
         span = max(1, min(31, int(days)))
     except (TypeError, ValueError):
@@ -670,13 +670,13 @@ def _recent_weekday_dates(days: Any = 14) -> list[str]:
     while len(dates) < target_count and offset < max_offset:
         day = today - timedelta(days=offset)
         ymd = day.strftime("%Y%m%d")
-        if _is_krx_trading_session_date(ymd):
+        if _is_krx_business_date(ymd):
             dates.append(ymd)
         offset += 1
     return dates
 
 
-def _is_krx_trading_session_date(value: str) -> bool:
+def _is_krx_business_date(value: str) -> bool:
     try:
         day = datetime.strptime(value, "%Y%m%d")
     except ValueError:
@@ -701,7 +701,7 @@ def build_supply_recent_payload(symbol: Any, *, days: Any = 14) -> dict[str, Any
 
     client = build_kiwoom_data_client()
     items: list[dict[str, Any]] = []
-    recent_dates = _recent_weekday_dates(days)
+    recent_dates = _recent_krx_business_dates(days)
     for as_of_date in recent_dates:
         try:
             snapshot = build_krx_symbol_flow_snapshot_v2(client, clean_symbol, as_of_date=as_of_date)

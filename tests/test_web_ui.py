@@ -368,7 +368,7 @@ class WebUITests(unittest.TestCase):
         self.assertEqual(payload["supply_summary"][1]["verdict"], "순매도")
         self.assertEqual(payload["data_dates"]["ka10059"], "20260529")
 
-    def test_supply_recent_payload_fetches_recent_weekdays(self):
+    def test_supply_recent_payload_fetches_recent_krx_business_days(self):
         client = object()
         snapshot = {
             "symbol": "005930",
@@ -388,7 +388,7 @@ class WebUITests(unittest.TestCase):
             "warnings": [],
         }
         with (
-            patch("src.web_ui._recent_weekday_dates", return_value=["20260529", "20260528"]),
+            patch("src.web_ui._recent_krx_business_dates", return_value=["20260529", "20260528"]),
             patch("src.kr.kiwoom.client.build_kiwoom_data_client", return_value=client),
             patch("src.kr.flow.symbol_flow.build_krx_symbol_flow_snapshot_v2", return_value=snapshot) as flow_mock,
         ):
@@ -403,20 +403,20 @@ class WebUITests(unittest.TestCase):
         self.assertEqual(flow_mock.call_args_list[0].kwargs["as_of_date"], "20260529")
         self.assertEqual(flow_mock.call_args_list[1].kwargs["as_of_date"], "20260528")
 
-    def test_recent_weekday_dates_skip_known_krx_holiday_and_backfill(self):
+    def test_recent_krx_business_dates_skip_known_holiday_and_backfill(self):
         class FixedDateTime(datetime):
             @classmethod
             def now(cls, tz=None):
                 return cls(2026, 6, 1, tzinfo=tz)
 
         with patch("src.web_ui.datetime", FixedDateTime):
-            dates = web_ui._recent_weekday_dates(14)
+            dates = web_ui._recent_krx_business_dates(14)
 
         self.assertNotIn("20260525", dates)
         self.assertIn("20260518", dates)
         self.assertEqual(len(dates), 10)
-        self.assertFalse(web_ui._is_krx_trading_session_date("20260525"))
-        self.assertTrue(web_ui._is_krx_trading_session_date("20260522"))
+        self.assertFalse(web_ui._is_krx_business_date("20260525"))
+        self.assertTrue(web_ui._is_krx_business_date("20260522"))
 
     def test_auto_mode_routes_symbol_language_to_agent_analysis(self):
         with patch("src.web_ui.build_response") as mocked:
