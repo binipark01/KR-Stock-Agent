@@ -93,6 +93,39 @@ class PreOpenPreviousSessionClient(CurrentSessionClient):
         return super().post_tr(api_id, endpoint, body, cont_yn, next_key)
 
 
+class WeekendPreviousSessionClient(CurrentSessionClient):
+    def post_tr(self, api_id, endpoint, body, cont_yn="N", next_key=""):
+        if api_id == "ka10009":
+            self.calls.append((api_id, endpoint, dict(body)))
+            return KiwoomTRResult(
+                data={"date": "20260529", "orgn_daly_nettrde": "-58000", "frgnr_daly_nettrde": "-419000", "return_code": 0, "return_msg": "정상"},
+                status_code=200,
+            )
+        if api_id == "ka10045":
+            self.calls.append((api_id, endpoint, dict(body)))
+            return KiwoomTRResult(
+                data={"stk_orgn_trde_trnsn": [{"dt": "20260529", "orgn_daly_nettrde_qty": "-58000", "for_daly_nettrde_qty": "-419000"}], "return_code": 0, "return_msg": "정상"},
+                status_code=200,
+            )
+        if api_id == "ka10008":
+            self.calls.append((api_id, endpoint, dict(body)))
+            return KiwoomTRResult(data={"stk_frgnr": [{"dt": "20260529", "chg_qty": "-419000"}], "return_code": 0, "return_msg": "정상"}, status_code=200)
+        if api_id == "ka10059":
+            self.calls.append((api_id, endpoint, dict(body)))
+            if body.get("amt_qty_tp") == "2":
+                row = {"dt": "20260529", "ind_invsr": "0", "frgnr_invsr": "-419000", "orgn": "-58000", "cur_prc": "-300000"}
+            else:
+                row = {"dt": "20260529", "ind_invsr": "0", "frgnr_invsr": "-126119", "orgn": "-17124", "cur_prc": "-300000"}
+            return KiwoomTRResult(data={"stk_invsr_orgn": [row], "return_code": 0, "return_msg": "정상"}, status_code=200)
+        if api_id == "ka90013":
+            self.calls.append((api_id, endpoint, dict(body)))
+            return KiwoomTRResult(
+                data={"stk_daly_prm_trde_trnsn": [{"dt": "20260529", "prm_netprps_qty": "--3800000", "prm_netprps_amt": "--1140000", "stex_tp": "통합"}], "return_code": 0, "return_msg": "정상"},
+                status_code=200,
+            )
+        return super().post_tr(api_id, endpoint, body, cont_yn, next_key)
+
+
 class NoKa10059Client(CurrentSessionClient):
     def post_tr(self, api_id, endpoint, body, cont_yn="N", next_key=""):
         if api_id == "ka10059":
@@ -225,6 +258,23 @@ class KrxSymbolFlowKiwoomTest(unittest.TestCase):
         self.assertEqual("ka10059", snapshot["flow_freshness"]["foreign"]["source"])
         self.assertIn("최신 완료 거래일", snapshot["flow_freshness"]["foreign"]["basis"])
         self.assertIn("장 시작 전", "\n".join(snapshot["warnings"]))
+
+    def test_weekend_uses_latest_completed_session_without_after_close_table(self):
+        client = WeekendPreviousSessionClient()
+        with (
+            patch("src.kr.flow.symbol_flow.today_kst", return_value="20260530"),
+            patch("src.kr.flow.symbol_flow._is_before_regular_open_time", return_value=False),
+            patch("src.kr.flow.symbol_flow._is_after_close_investor_table_time", return_value=True),
+            patch("src.kr.flow.symbol_flow.fetch_program_realtime_event", return_value={}),
+        ):
+            snapshot = build_krx_symbol_flow_snapshot_v2(client, "005930", as_of_date="20260530")
+
+        self.assertTrue(snapshot["previous_session_fallback"])
+        self.assertTrue(snapshot["is_today_confirmed"])
+        self.assertEqual("20260529", snapshot["flow_freshness"]["program"]["data_date"])
+        self.assertEqual("20260529", snapshot["flow_freshness"]["foreign"]["data_date"])
+        self.assertIn("휴장일", "\n".join(snapshot["warnings"]))
+        self.assertNotIn("current_investor_quantity", snapshot["calls"])
 
 
 if __name__ == "__main__":

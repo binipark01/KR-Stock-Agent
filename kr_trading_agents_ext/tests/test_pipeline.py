@@ -17,7 +17,7 @@ def test_sample_pipeline_runs_to_portfolio_decision() -> None:
 
     assert result.evidence.symbol == "005930"
     assert len(result.analyst_reports) == 7
-    assert len(result.strategy_signals) == 15
+    assert len(result.strategy_signals) == 18
     assert len(result.manjoo_strategy_signals) == 12
     assert result.research_decision.rating in {"매수", "비중확대", "관망", "비중축소", "회피"}
     assert result.portfolio_decision.final_action in {"buy_watch", "watch_to_buy", "watch", "avoid"}
@@ -78,7 +78,49 @@ def test_all_kr_trading_strategies_are_evaluated() -> None:
         "ETF/섹터 로테이션",
         "호가/스캘핑",
         "신규상장/공모주",
+        "가치/배당",
+        "장기 품질",
+        "업황/사이클 회복",
     }
+
+
+def test_value_and_long_term_strategies_use_fundamental_context() -> None:
+    payload = json.loads(FIXTURE.read_text(encoding="utf-8-sig"))
+    payload["fundamental_context"] = {
+        "per": 8.4,
+        "pbr": 0.86,
+        "dividend_yield": 3.8,
+        "roe": 12.5,
+        "debt_ratio_pct": 72.0,
+        "operating_profit": 10_000_000_000,
+        "net_income": 7_500_000_000,
+        "operating_margin": 11.4,
+        "research_report_count": 3,
+    }
+
+    result = run_from_mapping(payload)
+    value = next(signal for signal in result.strategy_signals if signal.name == "가치/배당")
+    quality = next(signal for signal in result.strategy_signals if signal.name == "장기 품질")
+
+    assert value.score > 30
+    assert any("배당수익률" in trigger for trigger in value.triggers)
+    assert quality.score > 30
+    assert any("영업이익 흑자" in trigger for trigger in quality.triggers)
+
+
+def test_cyclical_recovery_strategy_uses_sector_and_relative_strength() -> None:
+    payload = json.loads(FIXTURE.read_text(encoding="utf-8-sig"))
+    payload["news"] = [{"title": "조선 업황 회복과 수주 증가 기대"}]
+    payload["fundamental_context"] = {"operating_profit": 12_000_000_000, "operating_profit_growth": 28.5}
+    payload["theme_context"] = {"theme_name": "조선", "breadth": 4}
+    payload["relative_strength_context"] = {"market_gap_pctp": 2.4}
+
+    result = run_from_mapping(payload)
+    cycle = next(signal for signal in result.strategy_signals if signal.name == "업황/사이클 회복")
+
+    assert cycle.score >= 40
+    assert any("업황/사이클 키워드" in trigger for trigger in cycle.triggers)
+    assert any("시장 대비 강함" in trigger for trigger in cycle.triggers)
 
 
 def test_all_manjoo_strategies_are_evaluated() -> None:

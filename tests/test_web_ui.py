@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -330,7 +331,7 @@ class WebUITests(unittest.TestCase):
 
         self.assertEqual(summary[0]["label"], "프로그램(09:58:51)")
         self.assertEqual(summary[1]["label"], "외국인(09:58:52)")
-        self.assertIn("REST", " ".join(summary[1]["notes"]))
+        self.assertEqual(summary[1]["notes"], [])
         self.assertEqual(summary[2]["label"], "기관(09:58:52)")
         self.assertEqual(summary[3]["label"], "개인(09:58:52)")
 
@@ -401,6 +402,21 @@ class WebUITests(unittest.TestCase):
         self.assertEqual(flow_mock.call_count, 2)
         self.assertEqual(flow_mock.call_args_list[0].kwargs["as_of_date"], "20260529")
         self.assertEqual(flow_mock.call_args_list[1].kwargs["as_of_date"], "20260528")
+
+    def test_recent_weekday_dates_skip_known_krx_holiday_and_backfill(self):
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 6, 1, tzinfo=tz)
+
+        with patch("src.web_ui.datetime", FixedDateTime):
+            dates = web_ui._recent_weekday_dates(14)
+
+        self.assertNotIn("20260525", dates)
+        self.assertIn("20260518", dates)
+        self.assertEqual(len(dates), 10)
+        self.assertFalse(web_ui._is_krx_trading_session_date("20260525"))
+        self.assertTrue(web_ui._is_krx_trading_session_date("20260522"))
 
     def test_auto_mode_routes_symbol_language_to_agent_analysis(self):
         with patch("src.web_ui.build_response") as mocked:
@@ -726,6 +742,10 @@ class WebUITests(unittest.TestCase):
         self.assertIn("supplyHistoryLabels = [", HTML)
         self.assertIn("supply-history-table", HTML)
         self.assertIn("supplyHistoryCell(day, label)", HTML)
+        self.assertIn("function supplyHistoryBaseLabel", HTML)
+        self.assertIn("supplyHistoryBaseLabel(item.label) === label", HTML)
+        self.assertIn("const head = supplyHistoryLabels.map(label", HTML)
+        self.assertIn("const body = rows.map(day", HTML)
         self.assertNotIn("supply-history-grid", HTML)
         self.assertNotIn("supply-day", HTML)
         self.assertNotIn('id="supplyHistoryDate"', HTML)
@@ -843,8 +863,8 @@ class WebUITests(unittest.TestCase):
         self.assertNotIn('id="horizon"', HTML)
         self.assertNotIn("3대 수급", HTML)
         self.assertNotIn("자연어 요청", HTML)
-        self.assertIn("supply-note", HTML)
-        self.assertIn("row.notes[0]", HTML)
+        self.assertNotIn("supply-note", HTML)
+        self.assertNotIn("row.notes[0]", HTML)
 
     def test_build_chart_live_payload_can_fetch_tick_without_llm_analysis(self):
         chart_bundle = {

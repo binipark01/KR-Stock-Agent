@@ -176,7 +176,7 @@ def build_krx_symbol_brief_mode_response(
             news_items=payload.get("naver_stock_news") or runtime_context.get("naver_stock_news"),
         )
     return {
-        "agent": "stock-research-agent",
+        "agent": "kr-stock-agent",
         "mode": "krx_symbol_brief",
         "summary": f"{report.get('name')}({report.get('symbol')}) 수급+뉴스: {report.get('supply_signal')}",
         "symbols": [report.get("symbol")],
@@ -203,7 +203,7 @@ def build_krx_symbol_flow_v2_mode_response(
         )
     signal = snapshot.get("supply_signal") or "수급확인"
     return {
-        "agent": "stock-research-agent",
+        "agent": "kr-stock-agent",
         "mode": "krx_symbol_flow_v2",
         "summary": f"{snapshot.get('symbol')} Kiwoom 개별종목 수급 v2: {signal}",
         "symbols": [snapshot.get("symbol")],
@@ -310,7 +310,7 @@ def build_krx_mode_response(
     if mode in {"krx_agent_brief", "krx_agent_analyze", "krx_agent_scan"}:
         if build_krx_agent_response is None:
             return {
-                "agent": "stock-research-agent",
+                "agent": "kr-stock-agent",
                 "mode": mode,
                 "summary": "KR TradingAgents 확장 모듈을 찾지 못했습니다.",
                 "symbols": symbols,

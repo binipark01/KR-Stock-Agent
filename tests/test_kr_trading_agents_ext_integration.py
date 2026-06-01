@@ -9,6 +9,7 @@ from src.main import build_response
 from src.request_modes import infer_mode
 from kr_trading_agents_ext.adapters import build_evidence_from_sources, evidence_from_json
 from kr_trading_agents_ext.evidence_normalizer import normalize_evidence
+from kr_trading_agents_ext.mode_adapter import _llm_client_from_payload
 from kr_trading_agents_ext.pipeline import run_analysis
 from kr_trading_agents_ext.llm_client import FakeLLMClient
 from kr_trading_agents_ext.tests.test_llm_pipeline import fake_responses
@@ -46,7 +47,7 @@ class KrTradingAgentsExtIntegrationTests(unittest.TestCase):
         self.assertEqual(payload["mode"], "krx_agent_analyze")
         self.assertEqual(payload["symbols"], ["005930"])
         self.assertIn(payload["kr_trading_agents_result"]["portfolio_decision"]["final_action"], {"buy_watch", "watch_to_buy", "watch", "avoid"})
-        self.assertEqual(len(payload["kr_trading_agents_result"]["strategy_signals"]), 15)
+        self.assertEqual(len(payload["kr_trading_agents_result"]["strategy_signals"]), 18)
         self.assertEqual(len(payload["kr_trading_agents_result"]["manjoo_strategy_signals"]), 12)
         self.assertIn("## 매매 기법", payload["markdown"])
         self.assertIn("| 유형 | 기법 | 판정 | 점수 | 현재 맞는 근거 | 부족/리스크 | 확인할 진입 기준 | 무효/청산 기준 |", payload["markdown"])
@@ -70,8 +71,33 @@ class KrTradingAgentsExtIntegrationTests(unittest.TestCase):
         self.assertIn("llm_trading_agents_result", payload)
         self.assertNotIn("kr_trading_agents_result", payload)
         self.assertEqual(payload["llm_trading_agents_result"]["status"], "ok")
+        self.assertEqual(payload["llm_trading_agents_result"]["related_stocks"][0]["symbol"], "000660")
+        self.assertIn("llm_related_stock_analyst", payload["features"])
         self.assertEqual(payload["short_term_rule_summary"][0]["score"], "0.64")
         self.assertIn("KR LLM TradingAgents", payload["markdown"])
+
+    def test_payload_llm_model_builds_codex_client_override(self):
+        client = _llm_client_from_payload({"llm_model": "gpt-5.3-codex-spark", "llm_reasoning_effort": "medium"}, {})
+
+        self.assertEqual(client.model, "gpt-5.3-codex-spark")
+        self.assertEqual(client.reasoning_effort, "medium")
+
+    def test_payload_llm_reasoning_effort_is_reported(self):
+        evidence = json.loads(FIXTURE.read_text(encoding="utf-8-sig"))
+        payload = build_response(
+            json.dumps(
+                {
+                    "mode": "krx_agent_analyze",
+                    "analysis_engine": "llm",
+                    "evidence": evidence,
+                    "llm_reasoning_effort": "high",
+                },
+                ensure_ascii=False,
+            ),
+            runtime_context={"llm_client": FakeLLMClient(fake_responses())},
+        )
+
+        self.assertEqual(payload["llm_reasoning_effort"], "high")
 
     def test_adapter_derives_non_empty_context_for_live_like_sources(self):
         evidence = build_evidence_from_sources(
@@ -118,6 +144,8 @@ class KrTradingAgentsExtIntegrationTests(unittest.TestCase):
         self.assertEqual(evidence.technical["current_price"], 1251000)
         self.assertEqual(evidence.technical["change_pct"], 0.0)
         self.assertIn("방산", json.dumps(evidence.theme_context, ensure_ascii=False))
+        self.assertTrue(evidence.related_stock_context.get("items"))
+        self.assertIn("related_stock_context", normalize_evidence(evidence)["raw_sections"])
         self.assertEqual(evidence.condition_result["scope"], "single_symbol_derived")
         self.assertEqual(evidence.rankings["scope"], "single_symbol_context")
 
@@ -170,6 +198,7 @@ class KrTradingAgentsExtIntegrationTests(unittest.TestCase):
         self.assertTrue(normalized["raw_sections"]["theme_context"])
         self.assertTrue(normalized["raw_sections"]["rankings"])
         self.assertTrue(normalized["raw_sections"]["condition_result"])
+        self.assertTrue(normalized["raw_sections"]["related_stock_context"])
         self.assertEqual(normalized["facts"][0]["id"], "identity.symbol")
 
         with tempfile.TemporaryDirectory() as tmpdir:

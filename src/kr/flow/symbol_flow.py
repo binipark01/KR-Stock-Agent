@@ -42,6 +42,13 @@ def _is_before_regular_open_time() -> bool:
     return datetime.now(KST).time() < datetime.strptime("09:00:00", "%H:%M:%S").time()
 
 
+def _is_weekend_yyyymmdd(value: str) -> bool:
+    try:
+        return datetime.strptime(value, "%Y%m%d").weekday() >= 5
+    except ValueError:
+        return False
+
+
 def _is_prior_date(row_date: str, requested_date: str) -> bool:
     return bool(row_date and requested_date and len(row_date) == 8 and len(requested_date) == 8 and row_date < requested_date)
 
@@ -283,7 +290,10 @@ def _classify(snapshot: dict[str, Any]) -> str:
 def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: str | None = None, lookback_days: int = 21) -> dict[str, Any]:
     requested_date = as_of_date or today_kst()
     current_kst_date = today_kst()
-    allow_previous_session_fallback = requested_date == current_kst_date and _is_before_regular_open_time()
+    is_non_trading_requested_date = _is_weekend_yyyymmdd(requested_date)
+    is_before_open = _is_before_regular_open_time()
+    allow_previous_session_fallback = requested_date == current_kst_date and (is_before_open or is_non_trading_requested_date)
+    previous_session_fallback_reason = "휴장일" if is_non_trading_requested_date else "장 시작 전"
     previous_session_fallback = False
     code = _clean_code(symbol)
     warnings: list[str] = []
@@ -361,7 +371,7 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         if program_row and not program_is_requested:
             if allow_previous_session_fallback and _is_prior_date(program_row_date, requested_date):
                 previous_session_fallback = True
-                warnings.append(f"장 시작 전이라 requested_date={requested_date} 대신 ka90013 최신 완료 거래일 row={program_row_date}를 사용")
+                warnings.append(f"{previous_session_fallback_reason}이라 requested_date={requested_date} 대신 ka90013 최신 완료 거래일 row={program_row_date}를 사용")
             else:
                 warnings.append(f"ka90013 프로그램 row가 requested_date={requested_date}와 다름: {program_row_date}")
     program_time_value = program_row.get("tm") or program_row.get("base_pric_tm")
@@ -405,7 +415,7 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         if allow_previous_session_fallback and _is_prior_date(ka10059_qty_date, requested_date):
             previous_session_fallback = True
             ka10059_qty_latest_session = True
-            warnings.append(f"장 시작 전이라 requested_date={requested_date} 대신 ka10059 수량 최신 완료 거래일 row={ka10059_qty_date}를 사용")
+            warnings.append(f"{previous_session_fallback_reason}이라 requested_date={requested_date} 대신 ka10059 수량 최신 완료 거래일 row={ka10059_qty_date}를 사용")
         else:
             warnings.append(f"ka10059 수량 row가 requested_date={requested_date}와 다름: {ka10059_qty_date}")
             ka10059_qty_row = {}
@@ -413,14 +423,14 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         if allow_previous_session_fallback and _is_prior_date(ka10059_amt_date, requested_date):
             previous_session_fallback = True
             ka10059_amt_latest_session = True
-            warnings.append(f"장 시작 전이라 requested_date={requested_date} 대신 ka10059 금액 최신 완료 거래일 row={ka10059_amt_date}를 사용")
+            warnings.append(f"{previous_session_fallback_reason}이라 requested_date={requested_date} 대신 ka10059 금액 최신 완료 거래일 row={ka10059_amt_date}를 사용")
         else:
             warnings.append(f"ka10059 금액 row가 requested_date={requested_date}와 다름: {ka10059_amt_date}")
             ka10059_amt_row = {}
 
     current_investor_qty_row: Mapping[str, Any] = {}
     current_investor_amt_row: Mapping[str, Any] = {}
-    after_close_investor_table = requested_date == current_kst_date and _is_after_close_investor_table_time()
+    after_close_investor_table = requested_date == current_kst_date and not is_non_trading_requested_date and _is_after_close_investor_table_time()
     if not ka10059_qty_row and after_close_investor_table:
         try:
             current_investor_qty_row, qty_call = _current_session_investor_row(client, code, amt_qty_tp="2")
@@ -452,7 +462,7 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
             )
         foreign_qty = current_foreign_qty
 
-    intraday_investor_unavailable = requested_date == current_kst_date and not ka10059_qty_row and not current_investor_qty_row
+    intraday_investor_unavailable = requested_date == current_kst_date and not is_non_trading_requested_date and not ka10059_qty_row and not current_investor_qty_row
     if institution_qty is None and not intraday_investor_unavailable:
         institution_qty = _to_int(institution_scalar.data.get("orgn_daly_nettrde"))
     if foreign_qty is None and not intraday_investor_unavailable:
@@ -499,7 +509,7 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         investor_source = "ka10059"
         if ka10059_qty_latest_session or ka10059_amt_latest_session:
             investor_basis = f"종목별투자자기관별 최신 완료 거래일 row({investor_data_date})"
-            investor_note = f"장 시작 전 최신 완료 거래일 {investor_data_date} ka10059 기준 개별 외국인/기관/개인 수급"
+            investor_note = f"{previous_session_fallback_reason} 최신 완료 거래일 {investor_data_date} ka10059 기준 개별 외국인/기관/개인 수급"
         else:
             investor_basis = "종목별투자자기관별 당일 row"
             investor_note = "ka10059 date 기준 개별 외국인/기관/개인 수급"
@@ -528,7 +538,7 @@ def build_krx_symbol_flow_snapshot_v2(client: Any, symbol: str, *, as_of_date: s
         program_basis = f"종목일별프로그램매매추이 REST {program_venue} row({program_data_date})"
         program_realtime = False
         if program_data_date != requested_date and allow_previous_session_fallback:
-            program_note = f"장 시작 전 최신 완료 거래일 {program_data_date} {program_symbol_cd} ka90013 일별 REST row 기준"
+            program_note = f"{previous_session_fallback_reason} 최신 완료 거래일 {program_data_date} {program_symbol_cd} ka90013 일별 REST row 기준"
         else:
             program_note = f"프로그램은 {program_symbol_cd} ka90013 일별 REST row 기준"
     flow_freshness = {

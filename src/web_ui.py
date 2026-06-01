@@ -25,6 +25,24 @@ DEFAULT_PORT = 18765
 JOB_TTL_SECONDS = 60 * 30
 JOB_POLL_INTERVAL_SECONDS = 1.0
 KST = timezone(timedelta(hours=9))
+KNOWN_KRX_CLOSED_DATES = {
+    "20260101",
+    "20260216",
+    "20260217",
+    "20260218",
+    "20260302",
+    "20260501",
+    "20260505",
+    "20260525",
+    "20260603",
+    "20260817",
+    "20260924",
+    "20260925",
+    "20261005",
+    "20261009",
+    "20261225",
+    "20261231",
+}
 
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
@@ -430,12 +448,6 @@ def _supply_item(
     if zero_is_missing and qty == 0:
         qty = None
         notes.append("원자료 0 → 재확인 필요")
-    if freshness:
-        note = str(freshness.get("note") or "").strip()
-        if note:
-            notes.append(note)
-        if freshness.get("realtime") is False:
-            notes.append("실시간 스트리밍 아님 · REST 재조회 기준")
     amount_won = _amount_to_won(amount, unit=amount_unit)
     estimated = False
     if amount_won is None and qty not in (None, 0) and estimate_price:
@@ -651,12 +663,27 @@ def _recent_weekday_dates(days: Any = 14) -> list[str]:
     except (TypeError, ValueError):
         span = 14
     today = datetime.now(KST).date()
+    target_count = sum(1 for offset in range(span) if (today - timedelta(days=offset)).weekday() < 5)
     dates: list[str] = []
-    for offset in range(span):
+    offset = 0
+    max_offset = max(span + 14, 45)
+    while len(dates) < target_count and offset < max_offset:
         day = today - timedelta(days=offset)
-        if day.weekday() < 5:
-            dates.append(day.strftime("%Y%m%d"))
+        ymd = day.strftime("%Y%m%d")
+        if _is_krx_trading_session_date(ymd):
+            dates.append(ymd)
+        offset += 1
     return dates
+
+
+def _is_krx_trading_session_date(value: str) -> bool:
+    try:
+        day = datetime.strptime(value, "%Y%m%d")
+    except ValueError:
+        return False
+    if day.weekday() >= 5:
+        return False
+    return value not in KNOWN_KRX_CLOSED_DATES
 
 
 def build_supply_recent_payload(symbol: Any, *, days: Any = 14) -> dict[str, Any]:
@@ -1613,7 +1640,6 @@ HTML = r"""<!doctype html>
     .supply-label { color:#cbd5e1; font-weight:800; }
     .supply-verdict { border-radius:999px; padding:3px 8px; font-size:12px; font-weight:800; background:rgba(255,255,255,.08); }
     .supply-display { font-size:18px; font-weight:900; word-break:keep-all; }
-    .supply-note { margin-top:7px; color:var(--muted); font-size:11px; line-height:1.35; }
     .supply-history { margin-top: 10px; background: rgba(15,23,42,.45); border: 1px solid rgba(148,163,184,.18); border-radius: 14px; overflow: hidden; }
     .supply-history > summary { cursor:pointer; color:#bfdbfe; font-size:12px; font-weight:900; padding:10px 12px; list-style-position: inside; }
     .supply-history[open] > summary { border-bottom:1px solid rgba(148,163,184,.18); }
@@ -2897,7 +2923,6 @@ HTML = r"""<!doctype html>
             <span class="supply-verdict">${escapeHtml(row.verdict)}</span>
           </div>
           <div class="supply-display">${escapeHtml(row.display || "확인 필요")}</div>
-          ${(row.notes && row.notes.length) ? `<div class="supply-note">${escapeHtml(row.notes[0])}</div>` : ""}
         </div>`).join("");
     }
     function yyyymmddToInput(value) {
@@ -2918,12 +2943,15 @@ HTML = r"""<!doctype html>
       const ymd = yyyymmddToInput(day.as_of_date || day.requested_date || "");
       return ymd ? ymd.slice(5).replace("-", "/") : String(day.as_of_date || day.requested_date || "-");
     }
+    function supplyHistoryBaseLabel(value) {
+      return String(value || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
+    }
     function supplyHistoryCell(day, label) {
       if (day.ok === false) {
         return {display: "실패", tone: "bad", title: day.error || "수급 조회 실패"};
       }
       const summary = Array.isArray(day.supply_summary) ? day.supply_summary : [];
-      const row = summary.find(item => item.label === label) || {};
+      const row = summary.find(item => supplyHistoryBaseLabel(item.label) === label) || {};
       const notes = Array.isArray(row.notes) ? row.notes.filter(Boolean) : [];
       return {
         display: row.display || "-",
@@ -2937,18 +2965,18 @@ HTML = r"""<!doctype html>
         $("supplyHistoryCards").innerHTML = "";
         return;
       }
-      const head = rows.map(day => `<th title="${escapeHtml(yyyymmddToInput(day.as_of_date || day.requested_date || "") || day.as_of_date || day.requested_date || "-")}">${escapeHtml(supplyHistoryDateLabel(day))}</th>`).join("");
-      const body = supplyHistoryLabels.map(label => `
+      const head = supplyHistoryLabels.map(label => `<th>${escapeHtml(label)}</th>`).join("");
+      const body = rows.map(day => `
         <tr>
-          <th scope="row">${escapeHtml(label)}</th>
-          ${rows.map(day => {
+          <th scope="row" title="${escapeHtml(yyyymmddToInput(day.as_of_date || day.requested_date || "") || day.as_of_date || day.requested_date || "-")}">${escapeHtml(supplyHistoryDateLabel(day))}</th>
+          ${supplyHistoryLabels.map(label => {
             const cell = supplyHistoryCell(day, label);
             return `<td class="supply-history-value ${escapeHtml(cell.tone)}" title="${escapeHtml(cell.title || "")}">${escapeHtml(cell.display)}</td>`;
           }).join("")}
         </tr>`).join("");
       $("supplyHistoryCards").innerHTML = `
         <table class="supply-history-table" aria-label="최근 2주 수급 표">
-          <thead><tr><th>구분</th>${head}</tr></thead>
+          <thead><tr><th>날짜</th>${head}</tr></thead>
           <tbody>${body}</tbody>
         </table>`;
     }

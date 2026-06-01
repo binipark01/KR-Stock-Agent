@@ -125,7 +125,7 @@ def _post_telegram_via_fallback_ip(ip_address: str, path: str, body: bytes, time
                 "Content-Type": "application/json",
                 "Content-Length": str(len(body)),
                 "Connection": "close",
-                "User-Agent": "stock-research-agent-telegram-notify",
+                "User-Agent": "kr-stock-agent-telegram-notify",
             },
         )
         resp = conn.getresponse()

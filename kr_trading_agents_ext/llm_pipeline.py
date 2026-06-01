@@ -12,6 +12,16 @@ from .llm_agents import (
     run_bull_researcher,
     run_data_quality_analyst,
     run_flow_analyst,
+    run_after_hours_analyst,
+    run_catalyst_analyst,
+    run_disclosure_analyst,
+    run_fundamental_analyst,
+    run_liquidity_analyst,
+    run_memory_analyst,
+    run_overhang_analyst,
+    run_related_stock_analyst,
+    run_relative_strength_analyst,
+    run_macro_market_analyst,
     run_news_analyst,
     run_portfolio_manager,
     run_research_manager,
@@ -22,10 +32,39 @@ from .llm_agents import (
     run_trader,
 )
 from .llm_client import LLMCallError, LLMClient, build_default_llm_client
+from .llm_agents.common import build_prompt
 from .llm_schemas import LLMOutputError, SCAN_SCHEMA, claim_text, verdict_to_korean
 from .schemas import AnalysisConfig, EvidenceBundle
 
 KST = timezone(timedelta(hours=9))
+
+AGENT_SECTIONS = [
+    {
+        "id": "market_flow",
+        "label": "시장/수급",
+        "agents": ["flow_analyst", "macro_market_analyst", "liquidity_analyst", "relative_strength_analyst"],
+    },
+    {
+        "id": "news_disclosure",
+        "label": "재료/공시",
+        "agents": ["news_analyst", "disclosure_analyst", "catalyst_analyst", "overhang_analyst"],
+    },
+    {
+        "id": "theme",
+        "label": "테마/관련주",
+        "agents": ["theme_analyst", "related_stock_analyst"],
+    },
+    {
+        "id": "chart_strategy",
+        "label": "차트/전략",
+        "agents": ["technical_analyst", "strategy_analyst", "after_hours_analyst"],
+    },
+    {
+        "id": "company_quality",
+        "label": "기업/품질",
+        "agents": ["fundamental_analyst", "data_quality_analyst", "memory_analyst"],
+    },
+]
 
 
 def _now_kst() -> str:
@@ -81,6 +120,36 @@ def _plain_claims(items: list[Any]) -> list[str]:
     return [claim_text(item) for item in items if claim_text(item)]
 
 
+def _report_by_agent(reports: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for report in reports:
+        if isinstance(report, dict):
+            agent = str(report.get("agent") or "").strip()
+            if agent:
+                result[agent] = report
+    return result
+
+
+def _build_agent_sections(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_agent = _report_by_agent(reports)
+    sections: list[dict[str, Any]] = []
+    for section in AGENT_SECTIONS:
+        agents = [by_agent[name] for name in section["agents"] if name in by_agent]
+        sections.append(
+            {
+                "id": section["id"],
+                "label": section["label"],
+                "agents": agents,
+                "coverage": {
+                    "expected": len(section["agents"]),
+                    "present": len(agents),
+                    "missing": [name for name in section["agents"] if name not in by_agent],
+                },
+            }
+        )
+    return sections
+
+
 def _public_llm_error(error: str) -> str:
     text = str(error or "").strip()
     if not text:
@@ -123,6 +192,14 @@ def _strategy_unavailable(error: str) -> dict[str, Any]:
     }
 
 
+def _related_stock_unavailable(error: str) -> dict[str, Any]:
+    return {
+        "report": _analyst_unavailable("related_stock_analyst", error),
+        "related_stocks": [],
+        "caveats": [_public_llm_error(error)],
+    }
+
+
 def _debate_unavailable(role: str, error: str) -> dict[str, Any]:
     return {
         "role": role,
@@ -161,7 +238,7 @@ def _risk_unavailable(role: str, error: str) -> dict[str, Any]:
     return {
         "role": role,
         "risk_level": "unknown",
-        "blockers": ["LLM 리스크 검토 실패"],
+        "blockers": [_llm_failure_claim(f"risk_{role}", error)],
         "cautions": [_llm_failure_claim(f"risk_{role}", error)],
         "required_checks": ["리스크 검토 재시도"],
         "confidence": 0.0,
@@ -173,7 +250,7 @@ def _fallback_summary(evidence: dict[str, Any]) -> str:
     name = evidence.get("name") or symbol
     return (
         f"{name}은 원자료 수집은 되었지만 LLM 분석 일부가 중단되어 최종 판단을 확정하지 않는다. "
-        "가격 기준과 수급 방향은 화면의 수급/주가 영역에서 분리해 확인하고, 기술지표·뉴스·공시 확인 전 주문 지시는 배제한다."
+        "가격 기준과 수급 방향은 화면의 수급/주가 영역에서 분리해 확인하고, 기술지표·뉴스·공시 확인 전에는 의사결정 시나리오를 보류한다."
     )
 
 
@@ -263,6 +340,16 @@ def strategy_group_label(name: str) -> str:
         return "반등"
     if "신규상장" in text or "공모주" in text:
         return "신규상장"
+    if "가치" in text or "배당" in text:
+        return "가치/배당"
+    if "장기" in text or "품질" in text:
+        return "장기 품질"
+    if "업황" in text or "사이클" in text:
+        return "업황/사이클"
+    if "실적" in text or "컨센서스" in text:
+        return "실적"
+    if "섹터" in text or "로테이션" in text:
+        return "섹터"
     return "기타"
 
 
@@ -316,6 +403,21 @@ def llm_result_to_markdown(result: dict[str, Any]) -> str:
         lines.append(f"| {report.get('agent')} | {report.get('stance')} | {confidence_text} | {str(report.get('summary') or '').replace('|', '/')} |")
 
     lines.append("")
+    lines.append("## 관련주 맵")
+    related_stocks = result.get("related_stocks") or []
+    if related_stocks:
+        for item in related_stocks:
+            code = item.get("symbol") or item.get("code") or ""
+            name = item.get("name") or code or "관련주"
+            strength = item.get("relation_strength") or "unknown"
+            summary = str(item.get("summary") or item.get("relationship") or "관련 후보").replace("|", "/")
+            lines.append(f"- {name}({code}) / 관계={strength}: {summary}")
+    else:
+        lines.append("- 관련주 후보 없음")
+    for caveat in result.get("related_stock_caveats") or []:
+        lines.append(f"  - 주의: {caveat}")
+
+    lines.append("")
     lines.append("## 매매 기법")
     lines.append("| 유형 | 기법 | 판정 | 신뢰도 | 현재 맞는 근거 | 부족/리스크 | 확인할 진입 기준 | 무효/청산 기준 |")
     lines.append("| --- | --- | --- | ---: | --- | --- | --- | --- |")
@@ -351,13 +453,31 @@ def llm_result_to_markdown(result: dict[str, Any]) -> str:
 
     lines.append("")
     lines.append("## 주의")
-    lines.append("이 리포트는 정보 정리/조건부 판단용이며 주문 실행 지시가 아니다.")
+    lines.append("이 리포트는 정보 정리와 조건부 의사결정 계획이며, 실제 브로커 실행은 별도 레이어다.")
     return "\n".join(lines).strip() + "\n"
 
 
 def unavailable_result(evidence: EvidenceBundle, error: str, *, stage: str = "llm") -> dict[str, Any]:
     plain_evidence = evidence_to_plain(evidence)
     public_error = _public_llm_error(error)
+    portfolio = {
+        "final_action": "not_enough_data",
+        "final_rating": "판단불가",
+        "headline": "LLM 판단 보류",
+        "summary": _fallback_summary(plain_evidence),
+        "core_evidence": [],
+        "core_risks": [_llm_failure_claim(stage, error)],
+        "strategy_table": [],
+        "data_quality": {
+            "missing": ["LLM 최종 판단"],
+            "warnings": [public_error],
+            "notes": ["내부 오류 전문은 UI에 노출하지 않음"],
+            "llm_error": public_error,
+            "risk_level": "unknown",
+        },
+        "next_checks": ["LLM 재시도", "원자료 수집 상태 확인"],
+        "confidence": 0.0,
+    }
     return {
         "status": "llm_unavailable",
         "engine": "llm",
@@ -367,29 +487,21 @@ def unavailable_result(evidence: EvidenceBundle, error: str, *, stage: str = "ll
         "evidence": plain_evidence,
         "analyst_reports": [],
         "strategy_table": [],
+        "related_stocks": [],
+        "related_stock_caveats": [],
         "bull_case": {},
         "bear_case": {},
+        "debate": {"bull": {}, "bear": {}, "research_manager": {}},
         "research_decision": {},
         "trader_decision": {},
+        "trader_scenario": {},
         "risk_reports": [],
+        "risk_reviews": [],
         "portfolio_decision": {
-            "final_action": "not_enough_data",
-            "final_rating": "판단불가",
-            "headline": "LLM 판단 보류",
-            "summary": _fallback_summary(plain_evidence),
-            "core_evidence": [],
-            "core_risks": [_llm_failure_claim(stage, error)],
-            "strategy_table": [],
-            "data_quality": {
-                "missing": ["LLM 최종 판단"],
-                "warnings": [public_error],
-                "notes": ["내부 오류 전문은 UI에 노출하지 않음"],
-                "llm_error": public_error,
-                "risk_level": "unknown",
-            },
-            "next_checks": ["LLM 재시도", "원자료 수집 상태 확인"],
-            "confidence": 0.0,
+            **portfolio,
         },
+        "agent_sections": [],
+        "data_quality": portfolio["data_quality"],
     }
 
 
@@ -408,22 +520,43 @@ def run_llm_analysis(evidence: EvidenceBundle, config: AnalysisConfig | None = N
     try:
         analyst_tasks = {
             "flow_analyst": _safe_task("flow_analyst", lambda: run_flow_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("flow_analyst", error), llm_failures),
+            "macro_market_analyst": _safe_task("macro_market_analyst", lambda: run_macro_market_analyst(client, normalized), lambda error: _analyst_unavailable("macro_market_analyst", error), llm_failures),
             "news_analyst": _safe_task("news_analyst", lambda: run_news_analyst(client, normalized), lambda error: _analyst_unavailable("news_analyst", error), llm_failures),
+            "disclosure_analyst": _safe_task("disclosure_analyst", lambda: run_disclosure_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("disclosure_analyst", error), llm_failures),
+            "catalyst_analyst": _safe_task("catalyst_analyst", lambda: run_catalyst_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("catalyst_analyst", error), llm_failures),
+            "relative_strength_analyst": _safe_task("relative_strength_analyst", lambda: run_relative_strength_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("relative_strength_analyst", error), llm_failures),
+            "liquidity_analyst": _safe_task("liquidity_analyst", lambda: run_liquidity_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("liquidity_analyst", error), llm_failures),
+            "after_hours_analyst": _safe_task("after_hours_analyst", lambda: run_after_hours_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("after_hours_analyst", error), llm_failures),
+            "fundamental_analyst": _safe_task("fundamental_analyst", lambda: run_fundamental_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("fundamental_analyst", error), llm_failures),
+            "overhang_analyst": _safe_task("overhang_analyst", lambda: run_overhang_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("overhang_analyst", error), llm_failures),
+            "memory_analyst": _safe_task("memory_analyst", lambda: run_memory_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("memory_analyst", error), llm_failures),
             "theme_analyst": _safe_task("theme_analyst", lambda: run_theme_analyst(client, normalized), lambda error: _analyst_unavailable("theme_analyst", error), llm_failures),
+            "related_stock_analyst": _safe_task("related_stock_analyst", lambda: run_related_stock_analyst(client, normalized, feature_hints), _related_stock_unavailable, llm_failures),
             "technical_analyst": _safe_task("technical_analyst", lambda: run_technical_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("technical_analyst", error), llm_failures),
             "data_quality_analyst": _safe_task("data_quality_analyst", lambda: run_data_quality_analyst(client, normalized), lambda error: _analyst_unavailable("data_quality_analyst", error), llm_failures),
             "strategy_analyst": _safe_task("strategy_analyst", lambda: run_strategy_analyst(client, normalized, feature_hints), _strategy_unavailable, llm_failures),
         }
         analyst_outputs = _run_named_tasks(analyst_tasks)
-        trace.extend(["flow_analyst", "news_analyst", "theme_analyst", "technical_analyst", "data_quality_analyst", "strategy_analyst"])
+        trace.extend(["flow_analyst", "macro_market_analyst", "news_analyst", "disclosure_analyst", "catalyst_analyst", "theme_analyst", "related_stock_analyst", "relative_strength_analyst", "technical_analyst", "liquidity_analyst", "after_hours_analyst", "fundamental_analyst", "overhang_analyst", "data_quality_analyst", "strategy_analyst", "memory_analyst"])
         strategy_bundle = analyst_outputs["strategy_analyst"]
+        related_stock_bundle = analyst_outputs["related_stock_analyst"]
         analyst_reports = [
             analyst_outputs["flow_analyst"],
+            analyst_outputs["macro_market_analyst"],
             analyst_outputs["news_analyst"],
+            analyst_outputs["disclosure_analyst"],
+            analyst_outputs["catalyst_analyst"],
             analyst_outputs["theme_analyst"],
+            related_stock_bundle["report"],
+            analyst_outputs["relative_strength_analyst"],
             analyst_outputs["technical_analyst"],
+            analyst_outputs["liquidity_analyst"],
+            analyst_outputs["after_hours_analyst"],
+            analyst_outputs["fundamental_analyst"],
+            analyst_outputs["overhang_analyst"],
             analyst_outputs["data_quality_analyst"],
             strategy_bundle["report"],
+            analyst_outputs["memory_analyst"],
         ]
         strategy_table = list(strategy_bundle.get("strategy_assessments") or [])
 
@@ -471,6 +604,8 @@ def run_llm_analysis(evidence: EvidenceBundle, config: AnalysisConfig | None = N
         # Portfolio가 전략표를 축약하면 strategy analyst의 표를 유지한다.
         if not portfolio.get("strategy_table"):
             portfolio["strategy_table"] = strategy_table
+        agent_sections = _build_agent_sections(analyst_reports)
+        debate = {"bull": bull, "bear": bear, "research_manager": research}
         return {
             "status": "partial" if llm_failures else "ok",
             "engine": "llm",
@@ -480,13 +615,20 @@ def run_llm_analysis(evidence: EvidenceBundle, config: AnalysisConfig | None = N
             "feature_hints": feature_hints,
             "analyst_reports": analyst_reports,
             "strategy_table": strategy_table,
+            "related_stocks": related_stock_bundle.get("related_stocks") or [],
+            "related_stock_caveats": related_stock_bundle.get("caveats") or [],
             "bull_case": bull,
             "bear_case": bear,
+            "debate": debate,
             "research_decision": research,
             "trader_decision": trader,
+            "trader_scenario": trader,
             "risk_reports": risks,
+            "risk_reviews": risks,
             "risk_level": _risk_level_from_reports(risks),
             "portfolio_decision": portfolio,
+            "agent_sections": agent_sections,
+            "data_quality": portfolio.get("data_quality") or {},
             "llm_trace": trace,
             "llm_failures": llm_failures,
         }
@@ -504,7 +646,7 @@ def run_llm_candidate_scan(candidates: list[Mapping[str, Any]], *, config: Analy
         "user_request": user_request or "",
         "candidates": [dict(item) for item in candidates[:limit]],
     }
-    prompt = json.dumps({"agent": "candidate_scan_manager", "payload": payload, "output": "JSON only"}, ensure_ascii=False, indent=2)
+    prompt = build_prompt(agent="candidate_scan_manager", task=payload["task"], payload=payload)
     try:
         result = client.invoke_json(agent="candidate_scan_manager", prompt=prompt, schema=SCAN_SCHEMA, timeout=240)
         return {"mode": "krx_agent_scan", "engine": "llm", "candidate_count": len(result.get("rows") or []), **result}

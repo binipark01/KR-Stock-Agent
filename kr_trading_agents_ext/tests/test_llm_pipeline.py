@@ -57,8 +57,33 @@ def fake_responses() -> dict:
     ]
     responses = {
         "flow_analyst": analyst("flow_analyst", "수급은 우호적이나 시각 확인이 필요", "bullish"),
+        "macro_market_analyst": analyst("macro_market_analyst", "시장 전체 환경은 부분 확인이라 watch 기준이 필요", "neutral"),
         "news_analyst": analyst("news_analyst", "뉴스는 모멘텀 보조 수준", "neutral"),
+        "disclosure_analyst": analyst("disclosure_analyst", "공시 위험은 추가 확인 필요", "neutral"),
+        "catalyst_analyst": analyst("catalyst_analyst", "재료는 보조 모멘텀이나 원문 확인 필요", "neutral"),
+        "relative_strength_analyst": analyst("relative_strength_analyst", "시장 대비 상대강도는 중립", "neutral"),
+        "liquidity_analyst": analyst("liquidity_analyst", "거래대금과 호가를 확인해야 한다", "neutral"),
+        "after_hours_analyst": analyst("after_hours_analyst", "시간외 데이터는 확인 필요", "unknown"),
+        "fundamental_analyst": analyst("fundamental_analyst", "실적/재무는 보조 확인 단계", "neutral"),
+        "overhang_analyst": analyst("overhang_analyst", "오버행 위험은 공시 확인 전 확정 불가", "neutral"),
+        "memory_analyst": analyst("memory_analyst", "이전 판단 기록은 참고 수준", "neutral"),
         "theme_analyst": analyst("theme_analyst", "테마 확산은 일부 확인", "neutral"),
+        "related_stock_analyst": {
+            "report": analyst("related_stock_analyst", "관련주는 반도체/HBM 테마 공유 후보 중심", "neutral"),
+            "related_stocks": [
+                {
+                    "symbol": "000660",
+                    "name": "SK하이닉스",
+                    "relationship": "same_theme",
+                    "relation_strength": "high",
+                    "summary": "반도체/HBM 테마를 공유하는 관련 후보입니다.",
+                    "why_related": [claim("반도체/HBM 테마를 공유", "raw_sections.related_stock_context.items")],
+                    "risks": [risk("개별 수급·공시·차트는 별도 확인 필요", "raw_sections.related_stock_context.items")],
+                    "info_gaps": ["관련주의 실시간 수급과 공시는 아직 독립 분석하지 않음"],
+                }
+            ],
+            "caveats": ["관련주는 후보 맵이며 매수 우선순위가 아닙니다."],
+        },
         "technical_analyst": analyst("technical_analyst", "가격은 돌파 관찰권", "bullish"),
         "data_quality_analyst": analyst("data_quality_analyst", "데이터 품질은 사용 가능하나 공시 확인 필요", "neutral"),
         "strategy_analyst": {
@@ -148,8 +173,18 @@ def test_llm_pipeline_uses_llm_outputs_not_legacy_scores() -> None:
     assert result["portfolio_decision"]["core_evidence"][0]["source_refs"]
     assert "score" not in result["research_decision"]
     assert "legacy_check_score" in result["feature_hints"]["short_term_checklists"][0]
-    assert set(client.calls) >= {"flow_analyst", "strategy_analyst", "portfolio_manager"}
+    assert set(client.calls) >= {"flow_analyst", "related_stock_analyst", "strategy_analyst", "portfolio_manager"}
     assert client.calls.count("portfolio_manager") == 1
+    assert result["related_stocks"][0]["symbol"] == "000660"
+    assert result["related_stock_caveats"][0]
+    assert result["agent_sections"][0]["id"] == "market_flow"
+    assert result["agent_sections"][0]["coverage"]["present"] == 4
+    theme_section = next(section for section in result["agent_sections"] if section["id"] == "theme")
+    assert theme_section["coverage"] == {"expected": 2, "present": 2, "missing": []}
+    assert result["debate"]["bull"]["thesis"]
+    assert result["trader_scenario"]["action"] == "watch"
+    assert result["risk_reviews"][0]["role"] == "aggressive"
+    assert result["data_quality"]["risk_level"] == "medium"
 
 
 def test_portfolio_summary_prompt_is_ui_comment_style() -> None:
@@ -166,6 +201,7 @@ def test_portfolio_summary_prompt_is_ui_comment_style() -> None:
     assert "summary는 UI의 '정리' 문단" in portfolio_prompt
     assert "source_refs, JSON path, 목록형 나열을 넣지 말고" in portfolio_prompt
     assert "SOR 기준 가격, 수급 방향, 기술 확인 가능/부족 지점" in portfolio_prompt
+    assert "실행은 별도 레이어" in portfolio_prompt
     assert "빈 섹션이라고 쓰지 않는다" in portfolio_prompt
 
 
@@ -220,6 +256,8 @@ def test_llm_result_markdown_contains_llm_sections() -> None:
 
     assert "KR LLM TradingAgents 분석 리포트" in markdown
     assert "## LLM 에이전트별 판단" in markdown
+    assert "## 관련주 맵" in markdown
+    assert "SK하이닉스" in markdown
     assert "## 매매 기법" in markdown
     assert "전고점 돌파" in markdown
 

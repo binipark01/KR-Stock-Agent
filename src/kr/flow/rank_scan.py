@@ -400,7 +400,7 @@ def build_krx_flow_rank_watch_report(previous_scan: dict[str, Any], current_scan
 def build_krx_flow_rank_response(scan: dict[str, Any]) -> dict[str, Any]:
     candidates = build_krx_flow_trade_candidates(scan)
     return {
-        "agent": "stock-research-agent",
+        "agent": "kr-stock-agent",
         "mode": "krx_flow_rank_scan",
         "summary": "Kiwoom KRX 수급/매매 랭킹 스캔",
         "symbols": [candidate.get("code") for candidate in candidates if candidate.get("code")],
@@ -437,7 +437,7 @@ def format_krx_flow_rank_watch_focus(report: dict[str, Any], limit: int = 5) -> 
 def build_krx_flow_rank_watch_response(report: dict[str, Any]) -> dict[str, Any]:
     symbols = [change.get("code") for change in report.get("changes") or [] if change.get("code")]
     return {
-        "agent": "stock-research-agent",
+        "agent": "kr-stock-agent",
         "mode": "krx_flow_rank_watch",
         "summary": f"Kiwoom KRX 수급/매매 랭킹 변화 감시: {', '.join(symbols[:5]) if symbols else '변화 없음'}",
         "symbols": symbols,
