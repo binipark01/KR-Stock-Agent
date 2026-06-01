@@ -1,5 +1,6 @@
 from .data_quality import run_data_quality_analyst
 from .debate import run_bear_researcher, run_bull_researcher
+from .consolidated import run_fundamentals_analyst, run_market_analyst, run_news_sentiment_analyst, run_theme_peer_analyst
 from .flow import run_flow_analyst
 from .macro import run_macro_market_analyst
 from .managers import run_portfolio_manager, run_research_manager, run_risk_manager, run_trader
@@ -21,6 +22,10 @@ __all__ = [
     "run_bear_researcher",
     "run_bull_researcher",
     "run_data_quality_analyst",
+    "run_fundamentals_analyst",
+    "run_market_analyst",
+    "run_news_sentiment_analyst",
+    "run_theme_peer_analyst",
     "run_flow_analyst",
     "run_macro_market_analyst",
     "run_news_analyst",

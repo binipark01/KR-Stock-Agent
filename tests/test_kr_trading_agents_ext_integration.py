@@ -72,7 +72,7 @@ class KrTradingAgentsExtIntegrationTests(unittest.TestCase):
         self.assertNotIn("kr_trading_agents_result", payload)
         self.assertEqual(payload["llm_trading_agents_result"]["status"], "ok")
         self.assertEqual(payload["llm_trading_agents_result"]["related_stocks"][0]["symbol"], "000660")
-        self.assertIn("llm_related_stock_analyst", payload["features"])
+        self.assertIn("llm_theme_peer_analyst", payload["features"])
         self.assertEqual(payload["short_term_rule_summary"][0]["score"], "0.64")
         self.assertIn("KR LLM TradingAgents", payload["markdown"])
 

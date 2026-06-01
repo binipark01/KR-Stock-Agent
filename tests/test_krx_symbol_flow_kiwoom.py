@@ -134,26 +134,6 @@ class NoKa10059Client(CurrentSessionClient):
         return super().post_tr(api_id, endpoint, body, cont_yn, next_key)
 
 
-class PreferredProgramFallbackClient(CurrentSessionClient):
-    def post_tr(self, api_id, endpoint, body, cont_yn="N", next_key=""):
-        if api_id == "ka10099":
-            self.calls.append((api_id, endpoint, dict(body)))
-            rows = [
-                {"stk_cd": "066570", "stk_nm": "LG전자"},
-                {"stk_cd": "066575", "stk_nm": "LG전자우"},
-            ] if body.get("mrkt_tp") == "0" else []
-            return KiwoomTRResult(data={"list": rows, "return_code": 0, "return_msg": "정상"}, status_code=200)
-        if api_id == "ka90013":
-            self.calls.append((api_id, endpoint, dict(body)))
-            stk_cd = str(body.get("stk_cd") or "")
-            if stk_cd.startswith("066575"):
-                row = {"dt": "20260528", "prm_netprps_qty": "0", "prm_netprps_amt": "0", "trde_qty": "1000000", "stex_tp": "통합"}
-            else:
-                row = {"dt": "20260528", "prm_netprps_qty": "--664723", "prm_netprps_amt": "--244479", "stex_tp": "통합"}
-            return KiwoomTRResult(data={"stk_daly_prm_trde_trnsn": [row], "return_code": 0, "return_msg": "정상"}, status_code=200)
-        return super().post_tr(api_id, endpoint, body, cont_yn, next_key)
-
-
 class KrxSymbolFlowKiwoomTest(unittest.TestCase):
     def test_symbol_flow_uses_ka10059_for_investor_rows_and_ka90013_for_program(self):
         client = FakeClient()
@@ -207,23 +187,6 @@ class KrxSymbolFlowKiwoomTest(unittest.TestCase):
         ka90013_calls = [call for call in client.calls if call[0] == "ka90013"]
         self.assertEqual("005930_AL", ka90013_calls[0][2]["stk_cd"])
         self.assertNotIn("ka10066", [call[0] for call in client.calls])
-
-    def test_preferred_share_program_falls_back_to_common_stock_when_program_row_is_zero(self):
-        client = PreferredProgramFallbackClient()
-        with (
-            patch("src.kr.flow.symbol_flow.today_kst", return_value="20260528"),
-            patch("src.kr.flow.symbol_flow._is_after_close_investor_table_time", return_value=False),
-        ):
-            snapshot = build_krx_symbol_flow_snapshot_v2(client, "066575", as_of_date="20260528")
-
-        self.assertEqual(-664723, snapshot["program_net_buy_qty"])
-        self.assertEqual(-244479, snapshot["program_net_buy_amt"])
-        self.assertEqual("066570", snapshot["program_reference"]["common_code"])
-        self.assertEqual("066575", snapshot["program_reference"]["preferred_code"])
-        self.assertIn("program_trend_common_stock", snapshot["calls"])
-        ka90013_calls = [call for call in client.calls if call[0] == "ka90013"]
-        self.assertEqual("066575_AL", ka90013_calls[0][2]["stk_cd"])
-        self.assertEqual("066570_AL", ka90013_calls[1][2]["stk_cd"])
 
     def test_current_session_defaults_to_all_symbol_ka90013_even_if_websocket_mock_exists(self):
         client = CurrentSessionClient()

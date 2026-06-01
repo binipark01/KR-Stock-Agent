@@ -4,6 +4,7 @@ import json
 
 from kr_trading_agents_ext.llm_agents.after_hours import run_after_hours_analyst
 from kr_trading_agents_ext.llm_agents.catalyst import run_catalyst_analyst
+from kr_trading_agents_ext.llm_agents.consolidated import run_market_analyst, run_news_sentiment_analyst, run_theme_peer_analyst
 from kr_trading_agents_ext.llm_agents.flow import run_flow_analyst
 from kr_trading_agents_ext.llm_agents.common import AGENT_SYSTEM_PROMPTS, build_prompt
 from kr_trading_agents_ext.llm_agents.disclosure import run_disclosure_analyst
@@ -20,6 +21,9 @@ from kr_trading_agents_ext.llm_client import FakeLLMClient
 
 def test_kr_role_prompts_cover_risk_and_candidate_agents() -> None:
     required = {
+        "market_analyst",
+        "news_sentiment_analyst",
+        "theme_peer_analyst",
         "flow_analyst",
         "technical_analyst",
         "strategy_analyst",
@@ -59,6 +63,58 @@ def test_related_stock_prompt_treats_theme_universe_as_advisory() -> None:
     assert "advisory candidate map" in prompt
     assert "decide independently" in prompt
     assert "avoid copying the full universe list" in prompt
+
+
+def test_consolidated_agents_receive_grouped_inputs_without_rule_reports() -> None:
+    prompts: dict[str, str] = {}
+
+    def analyst_report(agent: str) -> dict:
+        return {
+            "agent": agent,
+            "stance": "neutral",
+            "confidence": 0.5,
+            "summary": "통합 관점에서 원자료를 확인했습니다.",
+            "key_evidence": [{"claim": "원자료가 제공됨", "source_refs": ["raw_sections"], "strength": "medium"}],
+            "risks": [{"claim": "추가 확인 필요", "source_refs": ["raw_sections"], "severity": "medium", "unknown": False}],
+            "unknowns": [],
+        }
+
+    def responder(agent: str, prompt: str, schema: dict) -> dict:
+        prompts[agent] = prompt
+        if agent == "theme_peer_analyst":
+            return {"report": analyst_report(agent), "related_stocks": [], "caveats": []}
+        return analyst_report(agent)
+
+    normalized = {"facts": [], "raw_sections": {"technical": {"current_price": 1000}, "market_context": {"kospi": 1.2}}}
+    feature_hints = {
+        "flow_inputs": {"actors": [{"actor": "program"}]},
+        "domain_contexts": {
+            "liquidity": {"trading_value": 1_000_000_000},
+            "relative_strength": {"symbol_change_pct": 2.3},
+            "after_hours": {"status": "not_collected"},
+            "disclosure": {"latest_titles": ["공시 후보"]},
+            "catalyst": {"latest_titles": ["뉴스 후보"]},
+            "overhang": {"events": ["CB"]},
+            "theme": {"tags": ["반도체"]},
+            "related_stock": {"items": [{"symbol": "000660", "name": "SK하이닉스"}]},
+        },
+        "rule_reports": [{"label": "legacy_rule_report"}],
+        "domain_checklists": {"flow": [{"name": "수급 룰"}]},
+    }
+
+    client = FakeLLMClient(responder)
+    run_market_analyst(client, normalized, feature_hints)
+    run_news_sentiment_analyst(client, normalized, feature_hints)
+    run_theme_peer_analyst(client, normalized, feature_hints)
+
+    for agent, prompt in prompts.items():
+        decoded = json.loads(prompt)
+        hints = decoded["payload"].get("feature_hints") or {}
+        assert "rule_reports" not in hints, agent
+        assert "domain_checklists" not in hints, agent
+    assert "flow_inputs" in json.loads(prompts["market_analyst"])["payload"]["feature_hints"]
+    assert "disclosure_inputs" in json.loads(prompts["news_sentiment_analyst"])["payload"]["feature_hints"]
+    assert "related_stock_inputs" in json.loads(prompts["theme_peer_analyst"])["payload"]["feature_hints"]
 
 
 def test_flow_analyst_receives_flow_inputs_without_rule_conclusion() -> None:
