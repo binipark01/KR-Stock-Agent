@@ -5,15 +5,18 @@ from typing import Any, Iterable, Mapping
 
 try:
     from .client import KiwoomRestClient, build_kiwoom_data_client
-    from .collectors import call_market_tr
+    from .collectors import TRCallResult, call_market_tr
     from .realtime import build_venue_item
 except ImportError:  # direct script execution
     from kr.kiwoom.client import KiwoomRestClient, build_kiwoom_data_client
-    from kr.kiwoom.collectors import call_market_tr
+    from kr.kiwoom.collectors import TRCallResult, call_market_tr
     from kr.kiwoom.realtime import build_venue_item
 
 
 KST = timezone(timedelta(hours=9))
+MAX_CHART_CANDLES = 1200
+MAX_CHART_RAW_ROWS = 6000
+MAX_CHART_PAGES = 20
 
 
 CHART_PERIODS: dict[str, dict[str, Any]] = {
@@ -28,6 +31,21 @@ ALLOWED_MINUTE_SCOPES = {"1", "3", "5", "10", "15", "30", "45", "60"}
 ALLOWED_DAILY_SCOPES = {"1", "3", "5", "10"}
 ALLOWED_CHART_VENUES = {"SOR", "NXT", "KRX"}
 MA_WINDOWS = (3, 5, 10, 20, 50, 60, 120, 200, 244)
+
+
+def normalize_chart_candle_limit(value: Any, *, default: int | None = None) -> int | None:
+    if value in (None, ""):
+        return default
+    text = str(value).strip().lower()
+    if text == "all":
+        return MAX_CHART_CANDLES
+    try:
+        number = int(float(text))
+    except (TypeError, ValueError):
+        return default
+    if number <= 0:
+        return default
+    return min(number, MAX_CHART_CANDLES)
 
 
 def _now_kst_iso() -> str:
@@ -281,6 +299,36 @@ def _summary(candles: list[dict[str, Any]], *, period: str) -> dict[str, Any]:
     return summary
 
 
+def _fetch_chart_rows(
+    client: KiwoomRestClient,
+    api_id: str,
+    body: dict[str, Any],
+    *,
+    raw_limit: int,
+) -> tuple[list[Any], TRCallResult]:
+    rows: list[Any] = []
+    cont_yn = "N"
+    next_key = ""
+    last_result: TRCallResult | None = None
+    page_limit = max(1, min(MAX_CHART_PAGES, (raw_limit // 240) + 3))
+    for _ in range(page_limit):
+        result = call_market_tr(client, api_id, body, cont_yn=cont_yn, next_key=next_key)
+        last_result = result
+        rows.extend(result.rows)
+        if len(rows) >= raw_limit:
+            break
+        if result.cont_yn != "Y" or not result.next_key:
+            break
+        cont_yn = "Y"
+        next_key = result.next_key
+    if last_result is None:
+        raise RuntimeError("차트 조회 결과가 없습니다.")
+    trimmed_rows = rows[:raw_limit]
+    last_result.rows = trimmed_rows
+    last_result.row_count = len(trimmed_rows)
+    return trimmed_rows, last_result
+
+
 def fetch_kiwoom_chart_bundle(
     symbol: str,
     *,
@@ -290,6 +338,7 @@ def fetch_kiwoom_chart_bundle(
     daily_scope: str = "1",
     chart_venue: str = "SOR",
     base_dt: str | None = None,
+    max_candles: Any = None,
 ) -> dict[str, Any]:
     """Kiwoom chart TR 원자료를 UI용 캔들 묶음으로 변환한다."""
 
@@ -300,6 +349,7 @@ def fetch_kiwoom_chart_bundle(
     query_symbol = build_venue_item(symbol, chart_venue)
     base_dt = base_dt or _today_kst()
     collected_at = _now_kst_iso()
+    requested_candles = normalize_chart_candle_limit(max_candles)
     warnings: list[str] = []
     result_periods: dict[str, Any] = {}
 
@@ -313,15 +363,18 @@ def fetch_kiwoom_chart_bundle(
         else:
             body = {"stk_cd": query_symbol, "base_dt": base_dt, "upd_stkpc_tp": "1"}
         try:
-            tr_result = call_market_tr(client, api_id, body)
+            default_raw_limit = int(spec.get("limit") or 120)
+            group_size = int(daily_scope) if period == "daily" else 1
+            requested_raw_limit = (requested_candles or 0) * max(1, group_size)
+            raw_limit = min(MAX_CHART_RAW_ROWS, max(default_raw_limit, requested_raw_limit))
+            raw_rows, tr_result = _fetch_chart_rows(client, api_id, body, raw_limit=raw_limit)
         except Exception as exc:  # pragma: no cover - live API/rate-limit dependent
             warnings.append(f"{api_id} 차트 조회 실패: {type(exc).__name__}: {exc}")
             continue
 
-        limit = int(spec.get("limit") or 120)
         candles = [
             candle
-            for row in tr_result.rows[:limit]
+            for row in raw_rows
             if isinstance(row, Mapping)
             for candle in [_normalize_candle(row, period=period)]
             if candle is not None
@@ -364,6 +417,7 @@ __all__ = [
     "CHART_PERIODS",
     "MA_WINDOWS",
     "fetch_kiwoom_chart_bundle",
+    "normalize_chart_candle_limit",
     "normalize_chart_venue",
     "normalize_daily_scope",
     "normalize_minute_scope",

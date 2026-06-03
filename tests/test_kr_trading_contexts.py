@@ -151,3 +151,46 @@ def test_weekend_flow_date_gap_is_latest_completed_trading_day_context() -> None
     assert "최신 완료 거래일" not in joined_notes
     assert "data.market_session_status" in fact_ids
     assert "data.flow_data_date_status" in fact_ids
+
+
+def test_preopen_market_context_uses_latest_completed_reference_when_empty() -> None:
+    evidence = build_evidence_from_sources(
+        {
+            "symbol": "090710",
+            "name": "휴림로봇",
+            "collected_at": "2026-06-02T02:16:56+09:00",
+            "symbol_flow": {
+                "requested_date": "20260602",
+                "program_net_buy_qty": 704_986,
+                "foreign_net_buy_qty": 934_506,
+                "institution_net_buy_qty": -153_733,
+                "individual_net_buy_qty": -776_529,
+                "flow_freshness": {
+                    "program": {"source": "ka90013", "data_date": "20260601", "basis": "latest completed row"},
+                    "foreign": {"source": "ka10059", "data_date": "20260601", "basis": "latest completed row"},
+                    "institution": {"source": "ka10059", "data_date": "20260601", "basis": "latest completed row"},
+                    "individual": {"source": "ka10059", "data_date": "20260601", "basis": "latest completed row"},
+                },
+                "data_dates": {"ka90013": "20260601", "ka10059": "20260601"},
+            },
+            "technical": {"current_price": 11_170, "change_pct": 6.99, "minute_latest_label": "06/01 15:35"},
+            "market_context": {},
+            "after_hours_context": {},
+        }
+    )
+
+    assert evidence is not None
+    assert evidence.market_context["status"] == "latest_completed_fallback"
+    assert evidence.market_context["session_status"] == "pre_open"
+    assert evidence.market_context["data_date"] == "20260601"
+    assert evidence.market_context["latest_completed_reference"]["price"] == 11_170
+    assert evidence.after_hours_context["status"] == "latest_completed_regular_session_reference"
+    assert evidence.after_hours_context["data_date"] == "20260601"
+    assert "derived:latest_completed_market_context" in evidence.source_trace
+    assert "derived:latest_completed_after_hours_context" in evidence.source_trace
+
+    normalized = normalize_evidence(evidence)
+    assert "market_context" not in normalized["missing"]
+    assert "after_hours_context" not in normalized["missing"]
+    assert normalized["raw_sections"]["market_context"]["status"] == "latest_completed_fallback"
+    assert normalized["raw_sections"]["after_hours_context"]["status"] == "latest_completed_regular_session_reference"

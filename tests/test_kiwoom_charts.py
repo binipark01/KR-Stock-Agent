@@ -1,7 +1,7 @@
 import unittest
 
 from src.kiwoom_client import KiwoomTRResult
-from src.kr.kiwoom.charts import MA_WINDOWS, fetch_kiwoom_chart_bundle, normalize_chart_venue, normalize_daily_scope, normalize_minute_scope
+from src.kr.kiwoom.charts import MA_WINDOWS, fetch_kiwoom_chart_bundle, normalize_chart_candle_limit, normalize_chart_venue, normalize_daily_scope, normalize_minute_scope
 
 
 class FakeConfig:
@@ -71,6 +71,97 @@ class KiwoomChartsTest(unittest.TestCase):
         self.assertEqual("1", client.calls[0][2]["tic_scope"])
         self.assertEqual("1", bundle["minute_scope"])
         self.assertEqual("1분봉", bundle["periods"]["minute"]["label"])
+
+    def test_fetch_chart_bundle_uses_visible_limit_and_continuation_for_monthly(self):
+        def month_row(offset: int) -> dict[str, str]:
+            month_index = 2026 * 12 + 5 - offset
+            year = month_index // 12
+            month = month_index % 12
+            if month == 0:
+                year -= 1
+                month = 12
+            price = 1000 + offset
+            return {
+                "dt": f"{year:04d}{month:02d}01",
+                "open_pric": str(price),
+                "high_pric": str(price + 10),
+                "low_pric": str(price - 10),
+                "cur_prc": str(price + 5),
+                "trde_qty": "100",
+            }
+
+        class PagingChartClient(FakeChartClient):
+            def post_tr(self, api_id, endpoint, body, cont_yn="N", next_key=""):
+                self.calls.append((api_id, endpoint, dict(body), cont_yn, next_key))
+                start = 0 if cont_yn != "Y" else 240
+                count = 240 if cont_yn != "Y" else 120
+                return KiwoomTRResult(
+                    data={
+                        "stk_mth_pole_chart_qry": [month_row(offset) for offset in range(start, start + count)],
+                        "return_code": 0,
+                        "return_msg": "정상",
+                    },
+                    cont_yn="Y" if cont_yn != "Y" else "N",
+                    next_key="page-2" if cont_yn != "Y" else "",
+                    status_code=200,
+                )
+
+        client = PagingChartClient()
+        bundle = fetch_kiwoom_chart_bundle("005930", client=client, periods=("monthly",), max_candles=300)
+        monthly = bundle["periods"]["monthly"]
+
+        self.assertEqual(300, len(monthly["candles"]))
+        self.assertEqual(300, monthly["row_count"])
+        self.assertEqual(2, len(client.calls))
+        self.assertEqual(("Y", "page-2"), client.calls[1][3:5])
+
+    def test_fetch_chart_bundle_uses_visible_limit_and_continuation_for_daily(self):
+        def day_row(offset: int) -> dict[str, str]:
+            day = 28 - (offset % 20)
+            month = 5 - (offset // 20)
+            year = 2026
+            while month <= 0:
+                year -= 1
+                month += 12
+            price = 2000 + offset
+            return {
+                "dt": f"{year:04d}{month:02d}{day:02d}",
+                "open_pric": str(price),
+                "high_pric": str(price + 10),
+                "low_pric": str(price - 10),
+                "cur_prc": str(price + 5),
+                "trde_qty": "100",
+            }
+
+        class PagingChartClient(FakeChartClient):
+            def post_tr(self, api_id, endpoint, body, cont_yn="N", next_key=""):
+                self.calls.append((api_id, endpoint, dict(body), cont_yn, next_key))
+                start = 0 if cont_yn != "Y" else 240
+                count = 240 if cont_yn != "Y" else 120
+                return KiwoomTRResult(
+                    data={
+                        "stk_dt_pole_chart_qry": [day_row(offset) for offset in range(start, start + count)],
+                        "return_code": 0,
+                        "return_msg": "정상",
+                    },
+                    cont_yn="Y" if cont_yn != "Y" else "N",
+                    next_key="page-2" if cont_yn != "Y" else "",
+                    status_code=200,
+                )
+
+        client = PagingChartClient()
+        bundle = fetch_kiwoom_chart_bundle("005930", client=client, periods=("daily",), max_candles=300)
+        daily = bundle["periods"]["daily"]
+
+        self.assertGreaterEqual(len(daily["candles"]), 300)
+        self.assertGreaterEqual(daily["row_count"], 300)
+        self.assertEqual(2, len(client.calls))
+        self.assertEqual(("Y", "page-2"), client.calls[1][3:5])
+
+    def test_normalize_chart_candle_limit_caps_all_fetch(self):
+        self.assertEqual(600, normalize_chart_candle_limit("600"))
+        self.assertEqual(1200, normalize_chart_candle_limit("all"))
+        self.assertIsNone(normalize_chart_candle_limit("bad"))
 
     def test_fetch_chart_bundle_can_use_nxt_or_krx_symbol_suffix(self):
         nxt_client = FakeChartClient()

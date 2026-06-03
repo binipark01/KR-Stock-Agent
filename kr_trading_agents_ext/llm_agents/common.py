@@ -18,6 +18,7 @@ COMMON_SYSTEM_RULES = [
     "When Kiwoom SOR quote is available, use it as the primary current-price basis; treat other price fields as secondary, delayed, derived, or fallback references according to source_trace and timestamps.",
     "Do not describe REST snapshots, DART responses, cached news, or derived contexts as real-time streaming data. Use collected_at, data_date, timestamp, and source_trace to describe freshness.",
     "Before calling flow data stale, inspect raw_sections.market_session_context and raw_sections.flow_inputs.session_context. If flow_data_date_status is latest_completed_trading_day_ok, use that only as an internal freshness guard: do not surface requested_date/data_date explanations in the main summary, key evidence, or risks unless the user explicitly asks about data freshness.",
+    "During pre-open, weekend, or holiday-like closed sessions, raw_sections.market_context.status=latest_completed_fallback and raw_sections.after_hours_context.status=latest_completed_regular_session_reference mean use the latest completed trading-day flow/chart reference instead of calling market, sector, or after-hours context empty.",
     "Korean-market mechanics matter: DART disclosures, KRX/KOSDAQ market conditions, VI, upper/lower price limits, after-hours single-price trading, short-selling constraints, program flow, foreign/institution/retail flow, CB/BW, paid-in capital increases, lock-up releases, and management/designation risks must be considered when relevant data exists.",
     "Do not limit the conclusion to day trading or swing trading. Evaluate suitability across intraday, short-term, swing, medium-term, and long-term horizons when the evidence supports it.",
     "Prefer neutral, watch, avoid, or not_enough_data when evidence is thin, stale, contradictory, or missing. Strong bullish/bearish stances require multiple source-backed signals.",
@@ -33,6 +34,7 @@ AGENT_SYSTEM_PROMPTS: dict[str, list[str]] = {
         "Combine the former flow, macro, relative-strength, liquidity, technical, and after-hours perspectives into one coherent market read.",
         "Focus on price action, volume, trading value, foreign/institution/program/retail flow, liquidity, relative strength, broad tape, macro context, and next-session gap hints when supplied.",
         "Use source_refs from flow.*, technical.*, quote.*, market.*, liquidity.*, relative_strength.*, after_hours.*, raw_sections.flow_inputs, raw_sections.technical, raw_sections.market_context, raw_sections.global_macro_context, and raw_sections.kiwoom_quote when present.",
+        "If the session is pre-open and the market/after-hours context is a latest-completed fallback, explicitly interpret the setup using the latest completed trading-day flow and chart; do not list market/sector/after-hours context as empty just because same-day data is not available before the open.",
         "Do not split your answer into separate sub-analyst reports. Produce one concise market stance with the strongest evidence, risks, and unknowns.",
     ],
     "news_sentiment_analyst": [

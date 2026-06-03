@@ -22,6 +22,197 @@ def _today_kst() -> str:
     return datetime.now(KST).strftime("%Y%m%d")
 
 
+def _parse_kst_datetime(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=KST)
+    return parsed.astimezone(KST)
+
+
+def _parse_yyyymmdd(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if len(text) != 8 or not text.isdigit():
+        return None
+    try:
+        return datetime.strptime(text, "%Y%m%d").replace(tzinfo=KST)
+    except ValueError:
+        return None
+
+
+def _previous_business_day(value: datetime) -> datetime:
+    current = value - timedelta(days=1)
+    while current.weekday() >= 5:
+        current -= timedelta(days=1)
+    return current
+
+
+def _session_status_and_expected_date(evidence: EvidenceBundle) -> tuple[str, str]:
+    collected_dt = _parse_kst_datetime(evidence.collected_at)
+    requested_dt = _parse_yyyymmdd(evidence.as_of_date)
+    if collected_dt is not None:
+        base_dt = collected_dt
+    elif requested_dt is not None and requested_dt.strftime("%Y%m%d") == _today_kst():
+        base_dt = datetime.now(KST)
+    elif requested_dt is not None:
+        if requested_dt.weekday() >= 5:
+            return "non_trading_day", _previous_business_day(requested_dt).strftime("%Y%m%d")
+        return "regular_or_after_session", requested_dt.strftime("%Y%m%d")
+    else:
+        base_dt = datetime.now(KST)
+    clock = base_dt.time()
+    if base_dt.weekday() >= 5:
+        return "non_trading_day", _previous_business_day(base_dt).strftime("%Y%m%d")
+    if clock.hour < 9:
+        return "pre_open", _previous_business_day(base_dt).strftime("%Y%m%d")
+    return "regular_or_after_session", base_dt.strftime("%Y%m%d")
+
+
+def _flow_data_dates(symbol_flow: Mapping[str, Any]) -> list[str]:
+    dates: list[str] = []
+    flow_freshness = symbol_flow.get("flow_freshness") if isinstance(symbol_flow.get("flow_freshness"), Mapping) else {}
+    for meta in flow_freshness.values():
+        if isinstance(meta, Mapping):
+            date = str(meta.get("data_date") or "")
+            if len(date) == 8 and date.isdigit():
+                dates.append(date)
+    data_dates = symbol_flow.get("data_dates") if isinstance(symbol_flow.get("data_dates"), Mapping) else {}
+    for value in data_dates.values():
+        date = str(value or "")
+        if len(date) == 8 and date.isdigit():
+            dates.append(date)
+    return sorted(set(dates))
+
+
+def _latest_completed_reference_date(evidence: EvidenceBundle, expected_date: str) -> str:
+    symbol_flow = evidence.symbol_flow if isinstance(evidence.symbol_flow, Mapping) else {}
+    dates = _flow_data_dates(symbol_flow)
+    technical = evidence.technical if isinstance(evidence.technical, Mapping) else {}
+    chart = technical.get("chart") if isinstance(technical.get("chart"), Mapping) else {}
+    for period_key in ("daily", "minute"):
+        summary = ((chart.get("periods") or {}).get(period_key) or {}).get("summary") if isinstance(chart.get("periods"), Mapping) else {}
+        latest_time = str((summary or {}).get("latest_time") or "")
+        if len(latest_time) >= 8 and latest_time[:8].isdigit():
+            dates.append(latest_time[:8])
+    usable = sorted(set(date for date in dates if len(date) == 8 and date.isdigit()))
+    return usable[-1] if usable else expected_date
+
+
+def _market_context_has_data(context: Mapping[str, Any]) -> bool:
+    if not context:
+        return False
+    if context.get("fallback"):
+        return True
+    indices = context.get("indices") if isinstance(context.get("indices"), Mapping) else {}
+    for row in indices.values():
+        if isinstance(row, Mapping) and any(row.get(key) not in (None, "", [], {}) for key in ("current", "change_pct", "change")):
+            return True
+    sections = context.get("sections") if isinstance(context.get("sections"), Mapping) else {}
+    for section in sections.values():
+        if isinstance(section, Mapping) and section.get("rows"):
+            return True
+    return False
+
+
+def _after_hours_context_has_data(context: Mapping[str, Any]) -> bool:
+    if not context:
+        return False
+    status = str(context.get("status") or "").strip()
+    if status in {"latest_completed_regular_session_reference", "latest_completed_after_hours_reference"}:
+        return True
+    return any(
+        context.get(key) not in (None, "", [], {})
+        for key in ("after_hours_price", "after_hours_change_pct", "after_hours_volume", "change_pct", "volume")
+    )
+
+
+def _latest_completed_market_context(evidence: EvidenceBundle, *, session_status: str, expected_date: str, data_date: str) -> dict[str, Any]:
+    technical = evidence.technical if isinstance(evidence.technical, Mapping) else {}
+    symbol_flow = evidence.symbol_flow if isinstance(evidence.symbol_flow, Mapping) else {}
+    return {
+        "mode": "krx_market_context",
+        "status": "latest_completed_fallback",
+        "fallback": True,
+        "fallback_reason": "pre_open_or_closed_market_context_unavailable",
+        "session_status": session_status,
+        "requested_date": symbol_flow.get("requested_date") or evidence.as_of_date,
+        "expected_data_date": expected_date,
+        "data_date": data_date,
+        "source": "derived:latest_completed_market_context",
+        "market_regime": "unknown",
+        "indices": {},
+        "sections": {},
+        "latest_completed_reference": {
+            "date": data_date,
+            "price": technical.get("current_price") or technical.get("minute_close"),
+            "change_pct": technical.get("change_pct"),
+            "minute_latest_label": technical.get("minute_latest_label"),
+            "daily_breakout": technical.get("daily_breakout"),
+            "daily_previous_high": technical.get("daily_previous_high"),
+        },
+        "notes": [
+            "장 시작 전 또는 휴장 상태라 당일 시장/업종 TR이 비어 있으면 최신 완료 거래일 수급·차트 기준으로 해석한다.",
+            "이 fallback은 전일 지수 값을 임의 생성하지 않고, 비어 있는 시장 맥락을 장전 정상 상황으로 표시한다.",
+        ],
+        "collected_at": evidence.collected_at,
+    }
+
+
+def _latest_completed_after_hours_context(evidence: EvidenceBundle, *, session_status: str, expected_date: str, data_date: str) -> dict[str, Any]:
+    technical = evidence.technical if isinstance(evidence.technical, Mapping) else {}
+    symbol_flow = evidence.symbol_flow if isinstance(evidence.symbol_flow, Mapping) else {}
+    return {
+        "status": "latest_completed_regular_session_reference",
+        "source": "derived:latest_completed_after_hours_context",
+        "fallback": True,
+        "fallback_reason": "pre_open_after_hours_unavailable",
+        "session_status": session_status,
+        "requested_date": symbol_flow.get("requested_date") or evidence.as_of_date,
+        "expected_data_date": expected_date,
+        "data_date": data_date,
+        "latest_completed_close": technical.get("current_price") or technical.get("minute_close"),
+        "regular_session_change_pct": technical.get("change_pct"),
+        "notes": [
+            "장 시작 전 시간외/당일 힌트가 없으면 빈 리스크로 보지 않고 최신 완료 거래일 종가·수급·차트 기준으로 관찰한다.",
+            "실제 시간외 단일가 등락률은 수집되지 않았으므로 별도 after_hours_change_pct로 간주하지 않는다.",
+        ],
+        "collected_at": evidence.collected_at,
+    }
+
+
+def _apply_latest_completed_fallbacks(evidence: EvidenceBundle) -> list[str]:
+    session_status, expected_date = _session_status_and_expected_date(evidence)
+    if session_status not in {"pre_open", "non_trading_day"}:
+        return []
+    data_date = _latest_completed_reference_date(evidence, expected_date)
+    added: list[str] = []
+    market_context = evidence.market_context if isinstance(evidence.market_context, Mapping) else {}
+    if not _market_context_has_data(market_context):
+        evidence.market_context = _latest_completed_market_context(
+            evidence,
+            session_status=session_status,
+            expected_date=expected_date,
+            data_date=data_date,
+        )
+        evidence.warnings.append(f"장 시작 전/휴장 시장 맥락 fallback: 최신 완료 거래일 {data_date} 기준으로 시장/수급/차트 agent 입력을 보강")
+        added.append("derived:latest_completed_market_context")
+    after_hours_context = evidence.after_hours_context if isinstance(evidence.after_hours_context, Mapping) else {}
+    if not _after_hours_context_has_data(after_hours_context):
+        evidence.after_hours_context = _latest_completed_after_hours_context(
+            evidence,
+            session_status=session_status,
+            expected_date=expected_date,
+            data_date=data_date,
+        )
+        added.append("derived:latest_completed_after_hours_context")
+    return added
+
+
 def evidence_from_json(path: str | Path) -> EvidenceBundle:
     payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     return _augment_evidence(EvidenceBundle.from_mapping(payload))
@@ -474,6 +665,7 @@ def _augment_evidence(evidence: EvidenceBundle) -> EvidenceBundle:
         )
         if evidence.rankings:
             derived_trace.append("derived:rankings_context")
+    derived_trace.extend(_apply_latest_completed_fallbacks(evidence))
     evidence, context_trace = ensure_derived_contexts(evidence)
     evidence.source_trace = _sanitize_source_trace([*evidence.source_trace, *derived_trace, *context_trace])
     evidence.warnings = list(dict.fromkeys(str(item) for item in evidence.warnings))
@@ -692,6 +884,7 @@ def build_live_evidence(
     max_news: int = 5,
     chart_minute_scope: str = "5",
     chart_venue: str = "SOR",
+    chart_visible_count: Any = None,
 ) -> EvidenceBundle:
     """기존 kr-stock-agent 함수를 선택적으로 호출해 원자료 묶음을 만든다.
 
@@ -764,7 +957,7 @@ def build_live_evidence(
         try:
             from src.kr.kiwoom.charts import fetch_kiwoom_chart_bundle
 
-            chart_bundle = fetch_kiwoom_chart_bundle(symbol, client=client, minute_scope=chart_minute_scope, chart_venue=chart_venue)
+            chart_bundle = fetch_kiwoom_chart_bundle(symbol, client=client, minute_scope=chart_minute_scope, chart_venue=chart_venue, max_candles=chart_visible_count)
             if chart_bundle.get("periods"):
                 source_trace.append("kiwoom:chart")
             for warning in chart_bundle.get("warnings") or []:

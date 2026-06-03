@@ -8,13 +8,197 @@ from pathlib import Path
 from unittest.mock import patch
 
 import src.web_ui as web_ui
-from src.web_ui import HTML, build_chart_live_payload, build_stock_header, build_supply_history_payload, build_supply_recent_payload, build_supply_summary, build_ui_analysis, cancel_ui_analysis_job, get_ui_analysis_job, project_ui_response, start_ui_analysis_job
+from src.web_ui import (
+    HTML,
+    build_chart_live_payload,
+    build_chart_condition_payload,
+    build_discovery_payload,
+    build_huke_terminal_payload,
+    build_market_index_chart_payload,
+    build_market_index_tick_payload,
+    build_preferred_share_payload,
+    build_stock_header,
+    build_supply_history_payload,
+    build_supply_recent_payload,
+    build_supply_summary,
+    build_ui_analysis,
+    cancel_ui_analysis_job,
+    get_ui_analysis_job,
+    project_ui_response,
+    start_ui_analysis_job,
+)
 
 
 FIXTURE = Path(__file__).resolve().parents[1] / "kr_trading_agents_ext" / "fixtures" / "sample_evidence.json"
 
 
 class WebUITests(unittest.TestCase):
+    def test_build_huke_terminal_payload_groups_terminal_views(self):
+        payload = build_huke_terminal_payload(query="삼성")
+
+        self.assertEqual(payload["brand"], "KR Stock Agent")
+        self.assertEqual(payload["theme_map"]["summary"]["sectors"], len(web_ui.HUKE_THEME_SECTORS))
+        self.assertEqual(payload["theme_map"]["summary"]["stocks"], 464)
+        self.assertTrue(payload["theme_map"]["sectors"])
+        self.assertTrue(payload["theme_map"]["treemap"])
+        sector_names = {row["name"] for row in payload["theme_map"]["sectors"]}
+        self.assertIn("반도체", sector_names)
+        self.assertNotIn("반도체/HBM", sector_names)
+        for sector in payload["theme_map"]["sectors"]:
+            shown_count = sector.get("shown_count", sector["count"])
+            self.assertLessEqual(sector["up"] + sector["down"], shown_count)
+            self.assertLessEqual(shown_count, sector["count"])
+        self.assertEqual(payload["theme_map"]["selected_theme"], "반도체")
+        self.assertIn("반도체", payload["theme_map"]["theme_stocks"])
+        self.assertTrue(any(row["code"] == "005930" for row in payload["theme_map"]["theme_stocks"]["반도체"]))
+        self.assertEqual(len(payload["theme_map"]["theme_stocks"]["반도체"]), 48)
+        self.assertTrue(any(row.get("subtheme") == "반도체/장비" for row in payload["theme_map"]["theme_stocks"]["반도체"]))
+        self.assertTrue(any(row["name"] == "HPSP" for row in payload["theme_map"]["theme_stocks"]["반도체"]))
+        self.assertIn("반도체/HBM", payload["theme_map"]["theme_stocks"])
+        self.assertEqual(len(payload["theme_map"]["theme_stocks"]["반도체/HBM"]), 12)
+        self.assertTrue(any(row["name"] == "이수페타시스" for row in payload["theme_map"]["theme_stocks"]["반도체/HBM"]))
+        self.assertIn("로봇/자동화", payload["theme_map"]["theme_stocks"])
+        self.assertEqual(len(payload["theme_map"]["theme_stocks"]["로봇/자동화"]), 32)
+        self.assertGreaterEqual(len(payload["theme_map"]["theme_stocks"]["전력기기"]), 24)
+        self.assertTrue(any(row["name"] == "효성중공업" for row in payload["theme_map"]["theme_stocks"]["전력기기"]))
+        self.assertIn("전력기기/전선", payload["theme_map"]["theme_stocks"])
+        self.assertEqual(len(payload["theme_map"]["theme_stocks"]["전력기기/전선"]), 21)
+        self.assertGreaterEqual(len(payload["theme_map"]["theme_stocks"]["AI"]), 10)
+        self.assertIn("AI/소프트웨어/보안", payload["theme_map"]["theme_stocks"])
+        self.assertEqual(len(payload["theme_map"]["theme_stocks"]["AI/소프트웨어/보안"]), 28)
+        self.assertFalse(any(row.get("subtheme") == "바이오플랫폼/신약" for row in payload["theme_map"]["theme_stocks"]["AI"]))
+        self.assertGreaterEqual(len(payload["theme_map"]["theme_stocks"]["교육"]), 6)
+        self.assertEqual(payload["flow"]["summary"]["coverage"], "464 / 464")
+        self.assertEqual(len(payload["flow"]["rows"]), 464)
+        self.assertGreaterEqual(len(payload["flow"]["buy"]), 200)
+        self.assertGreaterEqual(len(payload["flow"]["sell"]), 100)
+        self.assertIn("periods", payload["flow"]["rows"][0])
+        self.assertIn("20d", payload["flow"]["rows"][0]["periods"])
+        self.assertTrue(payload["flow"]["buy"])
+        self.assertTrue(payload["flow"]["sell"])
+        self.assertEqual(payload["preferred"]["summary"]["total"], 28)
+        self.assertTrue(payload["preferred"]["rows"])
+        self.assertTrue(any(row["preferred_code"] == "003555" for row in payload["preferred"]["rows"]))
+        self.assertTrue(any(row["code"] == "005930" for row in payload["discovery"]["candidates"]))
+        self.assertTrue(payload["discovery"]["candidates"][0]["conditions"])
+        self.assertTrue(payload["discovery"]["candidates"][0]["chart"]["candles"])
+        self.assertEqual(payload["chart_conditions"]["selected"], ["중기 추세", "추세강도 PASS"])
+        self.assertTrue(payload["forecast"]["cards"])
+        self.assertEqual(payload["settings"]["order"], "읽기 전용")
+        self.assertEqual(payload["source"], "fallback_seed")
+        self.assertEqual(payload["live_status"], "fallback")
+
+    def test_build_preferred_share_payload_calculates_gap_and_quality(self):
+        payload = build_preferred_share_payload(
+            [
+                {
+                    "common_code": "111111",
+                    "common_name": "보통",
+                    "preferred_code": "111115",
+                    "preferred_name": "보통우",
+                    "market": "KOSPI",
+                    "common_price": 100000,
+                    "preferred_price": 60000,
+                    "average_gap_pct": 25,
+                    "trading_value": 12.3,
+                    "same_days": 100,
+                    "quality": "good",
+                    "grade": "A",
+                },
+                {
+                    "common_code": "222222",
+                    "common_name": "부족",
+                    "preferred_code": "222225",
+                    "preferred_name": "부족우",
+                    "market": "KOSDAQ",
+                    "common_price": 10000,
+                    "preferred_price": 9000,
+                    "average_gap_pct": 20,
+                    "trading_value": 0.1,
+                    "same_days": 3,
+                    "quality": "missing",
+                    "grade": "D",
+                    "notes": ["데이터 부족"],
+                },
+            ],
+            collected_at="t",
+        )
+
+        self.assertEqual(payload["summary"]["total"], 2)
+        self.assertEqual(payload["summary"]["calculable"], 2)
+        self.assertEqual(payload["summary"]["expanded"], 1)
+        self.assertEqual(payload["summary"]["missing"], 1)
+        self.assertEqual(payload["rows"][0]["preferred_code"], "111115")
+        self.assertEqual(payload["rows"][0]["current_gap_pct"], 40.0)
+        self.assertEqual(payload["rows"][0]["gap_delta_pct"], 15.0)
+        self.assertEqual(payload["rows"][0]["status"], "평균보다 할인 확대")
+        self.assertEqual(payload["rows"][1]["status_tone"], "missing")
+
+    def test_build_discovery_payload_builds_candidates_conditions_and_chart(self):
+        payload = build_discovery_payload(
+            [
+                {
+                    "code": "005930",
+                    "name": "Samsung",
+                    "theme": "semiconductor",
+                    "price": 73000,
+                    "pct": 2.4,
+                    "foreign": 420000,
+                    "trend": 120000,
+                    "streak": 2,
+                    "score": 88,
+                },
+                {
+                    "code": "000660",
+                    "name": "Hynix",
+                    "theme": "semiconductor",
+                    "price": 190000,
+                    "pct": -1.2,
+                    "foreign": -300000,
+                    "trend": -95000,
+                    "streak": -4,
+                    "score": 64,
+                },
+            ],
+            collected_at="2026-06-03T09:00:00+09:00",
+        )
+
+        self.assertEqual(payload["summary"]["analyzed"], 2)
+        self.assertGreaterEqual(payload["summary"]["pass"], 1)
+        self.assertEqual(payload["candidates"][0]["code"], "005930")
+        self.assertEqual(payload["candidates"][0]["signal"], "two_up")
+        self.assertTrue(payload["candidates"][0]["conditions"])
+        self.assertEqual(len(payload["candidates"][0]["chart"]["candles"]), 126)
+        self.assertIn("filters", payload)
+
+    def test_build_chart_condition_payload_reuses_discovery_candidates(self):
+        discovery = build_discovery_payload(
+            [
+                {
+                    "code": "005930",
+                    "name": "Samsung",
+                    "theme": "semiconductor",
+                    "price": 73000,
+                    "pct": 2.4,
+                    "foreign": 420000,
+                    "trend": 120000,
+                    "streak": 2,
+                    "score": 88,
+                }
+            ],
+            collected_at="2026-06-03T09:00:00+09:00",
+        )
+
+        payload = build_chart_condition_payload(discovery, collected_at="2026-06-03T09:00:00+09:00")
+
+        self.assertEqual(payload["summary"]["pass"], 1)
+        self.assertEqual(payload["candidates"][0]["code"], "005930")
+        self.assertEqual(payload["candidates"][0]["bars"], 80)
+        self.assertTrue(payload["candidates"][0]["conditions"])
+        self.assertTrue(payload["candidates"][0]["chart"]["candles"])
+        self.assertIn("scan", payload)
+        self.assertEqual(payload["selected"], ["중기 추세", "추세강도 PASS"])
+
     def test_build_ui_analysis_projects_short_term_rule_table(self):
         evidence = json.loads(FIXTURE.read_text(encoding="utf-8-sig"))
 
@@ -216,6 +400,7 @@ class WebUITests(unittest.TestCase):
         self.assertEqual(request_payload["llm_reasoning_effort"], "high")
         self.assertEqual(request_payload["chart_minute_scope"], "5")
         self.assertEqual(request_payload["chart_daily_scope"], "1")
+        self.assertEqual(request_payload["chart_visible_count"], "300")
         self.assertEqual(request_payload["chart_venue"], "SOR")
         self.assertEqual(request_payload["mode"], "krx_agent_analyze")
         self.assertEqual(request_payload["symbols"], ["009150"])
@@ -347,9 +532,17 @@ class WebUITests(unittest.TestCase):
             "foreign_net_buy_qty": -160000,
             "foreign_net_buy_amt": -8000,
             "foreign_net_buy_amt_unit": "million_krw",
+            "institution_net_buy_qty": 125000,
+            "institution_net_buy_amt": 9200,
+            "institution_net_buy_amt_unit": "million_krw",
+            "individual_net_buy_qty": -64000,
+            "individual_net_buy_amt": -1200,
+            "individual_net_buy_amt_unit": "million_krw",
             "flow_freshness": {
                 "program": {"source": "ka90013", "data_date": "20260529"},
                 "foreign": {"source": "ka10059", "data_date": "20260529"},
+                "institution": {"source": "ka10059", "data_date": "20260529"},
+                "individual": {"source": "ka10059", "data_date": "20260529"},
             },
             "data_dates": {"ka90013": "20260529", "ka10059": "20260529"},
             "warnings": [],
@@ -380,9 +573,17 @@ class WebUITests(unittest.TestCase):
             "foreign_net_buy_qty": -160000,
             "foreign_net_buy_amt": -8000,
             "foreign_net_buy_amt_unit": "million_krw",
+            "institution_net_buy_qty": 125000,
+            "institution_net_buy_amt": 9200,
+            "institution_net_buy_amt_unit": "million_krw",
+            "individual_net_buy_qty": -64000,
+            "individual_net_buy_amt": -1200,
+            "individual_net_buy_amt_unit": "million_krw",
             "flow_freshness": {
                 "program": {"source": "ka90013", "data_date": "20260529"},
                 "foreign": {"source": "ka10059", "data_date": "20260529"},
+                "institution": {"source": "ka10059", "data_date": "20260529"},
+                "individual": {"source": "ka10059", "data_date": "20260529"},
             },
             "data_dates": {"ka90013": "20260529", "ka10059": "20260529"},
             "warnings": [],
@@ -402,6 +603,98 @@ class WebUITests(unittest.TestCase):
         self.assertEqual(flow_mock.call_count, 2)
         self.assertEqual(flow_mock.call_args_list[0].kwargs["as_of_date"], "20260529")
         self.assertEqual(flow_mock.call_args_list[1].kwargs["as_of_date"], "20260528")
+
+    def test_supply_recent_payload_keeps_previous_session_values_before_open(self):
+        client = object()
+        base_snapshot = {
+            "symbol": "005930",
+            "program_net_buy_qty": 210000,
+            "program_net_buy_amt": 12000,
+            "program_net_buy_amt_unit": "million_krw",
+            "foreign_net_buy_qty": -160000,
+            "foreign_net_buy_amt": -8000,
+            "foreign_net_buy_amt_unit": "million_krw",
+            "institution_net_buy_qty": 125000,
+            "institution_net_buy_amt": 9200,
+            "institution_net_buy_amt_unit": "million_krw",
+            "individual_net_buy_qty": -64000,
+            "individual_net_buy_amt": -1200,
+            "individual_net_buy_amt_unit": "million_krw",
+            "flow_freshness": {
+                "program": {"source": "ka90013", "data_date": "20260601"},
+                "foreign": {"source": "ka10059", "data_date": "20260601"},
+                "institution": {"source": "ka10059", "data_date": "20260601"},
+                "individual": {"source": "ka10059", "data_date": "20260601"},
+            },
+            "data_dates": {"ka90013_all_date": "20260601", "ka10059": "20260601", "ka10059_amount": "20260601"},
+            "warnings": [],
+        }
+        preopen_snapshot = {
+            **base_snapshot,
+            "requested_date": "20260602",
+            "previous_session_fallback": True,
+            "warnings": ["장 시작 전이라 requested_date=20260602 대신 ka10059 수량 최신 완료 거래일 row=20260601를 사용"],
+        }
+        completed_snapshot = {
+            **base_snapshot,
+            "requested_date": "20260601",
+            "previous_session_fallback": False,
+        }
+        with (
+            patch("src.web_ui._recent_krx_business_dates", return_value=["20260602", "20260601"]),
+            patch("src.kr.kiwoom.client.build_kiwoom_data_client", return_value=client),
+            patch("src.kr.flow.symbol_flow.build_krx_symbol_flow_snapshot_v2", side_effect=[preopen_snapshot, completed_snapshot]) as flow_mock,
+        ):
+            payload = build_supply_recent_payload("005930")
+
+        self.assertEqual(flow_mock.call_count, 2)
+        self.assertNotIn("pending", payload["items"][0])
+        self.assertTrue(payload["items"][0]["supply_summary"])
+        self.assertEqual("+210,000주(+120억)", payload["items"][0]["supply_summary"][0]["display"])
+        self.assertTrue(payload["items"][1]["supply_summary"])
+
+    def test_supply_recent_payload_retries_dates_with_missing_cells(self):
+        client = object()
+        missing_snapshot = {
+            "symbol": "005930",
+            "requested_date": "20260529",
+            "program_net_buy_qty": 210000,
+            "program_net_buy_amt": 12000,
+            "program_net_buy_amt_unit": "million_krw",
+            "foreign_net_buy_qty": -160000,
+            "foreign_net_buy_amt": -8000,
+            "foreign_net_buy_amt_unit": "million_krw",
+            "institution_net_buy_qty": 125000,
+            "institution_net_buy_amt": 9200,
+            "institution_net_buy_amt_unit": "million_krw",
+            "individual_net_buy_amt": -1200,
+            "individual_net_buy_amt_unit": "million_krw",
+            "flow_freshness": {
+                "program": {"source": "ka90013", "data_date": "20260529"},
+                "foreign": {"source": "ka10059", "data_date": "20260529"},
+                "institution": {"source": "ka10059", "data_date": "20260529"},
+                "individual": {"source": "ka10059", "data_date": "20260529"},
+            },
+            "data_dates": {"ka90013": "20260529", "ka10059": "20260529"},
+            "warnings": [],
+        }
+        complete_snapshot = {
+            **missing_snapshot,
+            "individual_net_buy_qty": -64000,
+        }
+        with (
+            patch("src.web_ui._recent_krx_business_dates", return_value=["20260529"]),
+            patch("src.web_ui.time.sleep") as sleep_mock,
+            patch("src.kr.kiwoom.client.build_kiwoom_data_client", return_value=client),
+            patch("src.kr.flow.symbol_flow.build_krx_symbol_flow_snapshot_v2", side_effect=[missing_snapshot, complete_snapshot]) as flow_mock,
+        ):
+            payload = build_supply_recent_payload("005930")
+
+        self.assertEqual(flow_mock.call_count, 2)
+        sleep_mock.assert_called_once()
+        individual = payload["items"][0]["supply_summary"][3]
+        self.assertEqual(individual["display"], "-64,000주(-12억)")
+        self.assertNotIn("확인 필요", individual["display"])
 
     def test_recent_krx_business_dates_skip_known_holiday_and_backfill(self):
         class FixedDateTime(datetime):
@@ -607,19 +900,50 @@ class WebUITests(unittest.TestCase):
         self.assertNotIn('id="minuteScope"', HTML)
         self.assertIn("chart_minute_scope", HTML)
         self.assertIn("chart_daily_scope", HTML)
+        self.assertIn("chart_visible_count", HTML)
         self.assertIn("chart_venue", HTML)
         self.assertIn('let selectedChartVenue = "SOR"', HTML)
         self.assertIn("chartVenueValue", HTML)
+        self.assertIn("function chartVisibleCountForFetch", HTML)
+        self.assertIn("function chartNeedsMoreCandles", HTML)
+        self.assertIn("visible_count=${encodeURIComponent(visibleCount)}", HTML)
+        self.assertIn("pendingChartSyncPeriod", HTML)
+        self.assertIn('chartNeedsMoreCandles("daily")', HTML)
+        self.assertIn("pendingChartSyncPeriod = requestedPeriod", HTML)
         self.assertIn('id="chartVisible"', HTML)
         self.assertIn("--chart-toolbar-height:32px", HTML)
         self.assertIn("height:var(--chart-toolbar-height, 32px)", HTML)
+        self.assertIn("flex-direction:row; flex-wrap:nowrap", HTML)
+        self.assertIn("overflow:hidden; container-type:inline-size; --chart-toolbar-height:32px", HTML)
+        self.assertNotIn("overflow-x:auto; overflow-y:visible; scrollbar-width:thin; --chart-toolbar-height:32px", HTML)
+        self.assertIn("width:clamp(52px, 8cqw, 96px)", HTML)
+        self.assertIn("width:clamp(70px, 8cqw, 88px)", HTML)
+        self.assertIn("width:clamp(84px, 9cqw, 96px)", HTML)
+        self.assertNotIn('id="marketIndexRefresh"', HTML)
         self.assertIn('id="chartVisibleMenuButton"', HTML)
         self.assertIn('id="chartVisibleOptions"', HTML)
+        self.assertIn('data-visible-count="30"', HTML)
+        self.assertIn('data-visible-count="60"', HTML)
         self.assertIn("차트 표시", HTML)
         self.assertIn('<option value="300" selected>300개</option>', HTML)
         self.assertIn('visibleCount: "300"', HTML)
         self.assertIn("zoomChartWheel", HTML)
         self.assertIn("beginChartPan", HTML)
+        self.assertIn("function chartMaxVisibleForWidth", HTML)
+        self.assertIn("function chartMaxVisibleForWidth(plotW, total)", HTML)
+        self.assertIn("return defaultVisibleCount(total);", HTML)
+        self.assertIn("ensureChartView(period, allCandles, plotW)", HTML)
+        self.assertIn("function candleDateKey", HTML)
+        self.assertIn("function drawChartDaySeparators", HTML)
+        self.assertIn('state.period !== "minute"', HTML)
+        self.assertIn("drawChartDaySeparators(ctx, candles", HTML)
+        self.assertIn("function aggregateDisplayCandles", HTML)
+        self.assertIn("function kiwoomCandleBodyWidth", HTML)
+        self.assertIn("function kiwoomCandleMinBodyHeight", HTML)
+        self.assertIn("function drawKiwoomCandleBody", HTML)
+        self.assertIn("aggregateDisplayCandles(viewCandles, plotW, scaleX)", HTML)
+        self.assertIn("displayGroupSize: display.groupSize", HTML)
+        self.assertIn("panStep: step / Math.max(1, display.groupSize)", HTML)
         self.assertIn("pointer-events:none", HTML)
         self.assertNotIn("chart-watermark", HTML)
         self.assertIn('id="chartVolumeResize"', HTML)
@@ -628,8 +952,11 @@ class WebUITests(unittest.TestCase):
         self.assertIn("function updateChartVolumeResize", HTML)
         self.assertIn("updateChartVolumeResizeHandle(chartDrawState)", HTML)
         self.assertIn("left:14px; right:auto; top:48px", HTML)
-        self.assertIn("const minBodyH = 3", HTML)
-        self.assertIn("ctx.fillStyle = color;", HTML)
+        self.assertIn("const minBodyH = kiwoomCandleMinBodyHeight(step, scaleY)", HTML)
+        self.assertIn("const bodyW = kiwoomCandleBodyWidth(step, 14, scaleX)", HTML)
+        self.assertIn("const bodyW = kiwoomCandleBodyWidth(step, 10, scaleX)", HTML)
+        self.assertIn("drawKiwoomCandleBody(ctx", HTML)
+        self.assertNotIn("const minBodyH = 3", HTML)
         self.assertNotIn("rgba(239,68,68,.18)", HTML)
         self.assertIn("nextMinuteBucket", HTML)
         self.assertIn("minuteBucketGap", HTML)
@@ -641,13 +968,21 @@ class WebUITests(unittest.TestCase):
         self.assertIn('visiblePreset === "custom"', HTML)
         for window in [3, 5, 10, 20, 50, 60, 120, 200, 244]:
             self.assertIn(f"chartMA{window}", HTML)
+            self.assertIn(f"chartMAColor{window}", HTML)
+            self.assertIn(f"marketIndexMAColor{window}", HTML)
         self.assertIn('id="chartMaMenuButton"', HTML)
         self.assertIn('id="chartMaOptions"', HTML)
         self.assertIn("function updateMaMenuText", HTML)
         self.assertIn("function setMaMenuOpen", HTML)
         self.assertIn("maWindows = [3, 5, 10, 20, 50, 60, 120, 200, 244]", HTML)
         self.assertIn("defaultMaWindows = new Set([5, 20, 60])", HTML)
+        self.assertIn("defaultMaColors", HTML)
         self.assertIn("maColors", HTML)
+        self.assertIn("function applyMaColor", HTML)
+        self.assertIn("function collectMaColorState", HTML)
+        self.assertIn("function restoreMaColorState", HTML)
+        self.assertIn("maColor(windowSize)", HTML)
+        self.assertIn('input.addEventListener("input", event => applyMaColor(windowSize, event.target.value))', HTML)
         self.assertIn("chartVolume", HTML)
         self.assertIn("chartCrosshair", HTML)
         self.assertIn("chartLogScale", HTML)
@@ -707,9 +1042,18 @@ class WebUITests(unittest.TestCase):
         self.assertIn('llm_reasoning_effort: llmEffort', HTML)
         self.assertIn('localStorage.setItem("krStockAgent.llmModel"', HTML)
         self.assertIn('localStorage.setItem("krStockAgent.llmEffort"', HTML)
-        self.assertIn('uiStateKey = "krStockAgent.uiState.v1"', HTML)
+        self.assertIn("state.krStockAgentTabSessionId", HTML)
+        self.assertIn("history.replaceState", HTML)
+        self.assertIn('window.krStockAgentTabSessionId = tabSessionId', HTML)
+        self.assertIn('document.documentElement.dataset.tabSessionId = tabSessionId', HTML)
+        self.assertIn('function tabStorageKey', HTML)
+        self.assertIn('uiStateKey = tabStorageKey("krStockAgent.uiState.v1")', HTML)
         self.assertIn('snapshotDbName = "krStockAgent.uiSnapshot"', HTML)
+        self.assertIn('analysisSnapshotKey = tabStorageKey("lastAnalysis")', HTML)
         self.assertIn("function collectUiState", HTML)
+        self.assertNotIn('query: $("query").value', HTML)
+        self.assertIn('$("query").value = "";', HTML)
+        self.assertIn('delete restoredUiState.query', HTML)
         self.assertIn("function restoreUiState", HTML)
         self.assertIn("function saveAnalysisSnapshotNow", HTML)
         self.assertIn("function restoreAnalysisSnapshot", HTML)
@@ -783,7 +1127,7 @@ class WebUITests(unittest.TestCase):
         self.assertIn("renderRelatedStocks(data.related_stocks || [], data.related_stock_caveats || [], pending)", HTML)
         self.assertIn("<th>유형</th>", HTML)
         self.assertIn("<th>현재 맞는 근거</th>", HTML)
-        self.assertLess(HTML.index("<h2>정리</h2>"), HTML.index('<h2>수급</h2>'))
+        self.assertLess(HTML.index("<h2>정리</h2>"), HTML.rindex('<h2>수급</h2>'))
         self.assertIn('data-move-zone="summary-stack"', HTML)
         self.assertIn('data-move-id="brief-summary"', HTML)
         self.assertIn("cleanDisplayText", HTML)
@@ -809,8 +1153,10 @@ class WebUITests(unittest.TestCase):
         self.assertIn('data-resize-id="supply-${resizeAttr(row.label)}"', HTML)
         self.assertIn('krStockAgent.boxHeights', HTML)
         self.assertIn('krStockAgent.boxSizes', HTML)
-        self.assertIn('.resizable-box.box-size-fixed:not(.chart-panel):not(.report-disclosure)', HTML)
+        self.assertIn('.resizable-box.box-size-fixed:not(.chart-panel):not(.market-index-panel):not(.report-disclosure)', HTML)
+        self.assertIn('.market-index-panel.box-size-fixed { height: auto !important; }', HTML)
         self.assertIn('function updateBoxFixedState', HTML)
+        self.assertIn('function isAutoHeightBox', HTML)
         self.assertIn('function fitBoxSizeToContainer', HTML)
         self.assertIn('function fitAllBoxBounds', HTML)
         self.assertIn('max-width: 100%', HTML)
@@ -837,6 +1183,7 @@ class WebUITests(unittest.TestCase):
         self.assertIn('legacyBoxPositionsKey', HTML)
         self.assertIn('function gridSpanForWidth', HTML)
         self.assertIn('function applyBoxColumnSpan', HTML)
+        self.assertIn('function isColumnFillBox', HTML)
         self.assertIn('function shouldInsertBefore', HTML)
         self.assertIn('writeBoxOrder(zone)', HTML)
         self.assertIn('boxDragIgnoreSelector', HTML)
@@ -851,14 +1198,20 @@ class WebUITests(unittest.TestCase):
         self.assertIn('class="quick-read-grid movable-zone"', HTML)
         self.assertIn('class="panel report-disclosure resizable-box"', HTML)
         self.assertIn('--page-gutter: clamp(12px, 1.6vw, 28px)', HTML)
+        self.assertIn('--workspace-max-width: 1760px', HTML)
         self.assertIn('--dashboard-side-width: clamp(340px, 28vw, 540px)', HTML)
-        self.assertIn('width: 100%; max-width: none', HTML)
+        self.assertIn('width: 100%; max-width: var(--workspace-max-width)', HTML)
+        self.assertNotIn('width: 100%; max-width: none', HTML)
+        self.assertIn('.dashboard-main > .resizable-box', HTML)
+        self.assertIn('.dashboard-side > .resizable-box { width: 100%; }', HTML)
         self.assertIn('grid-template-columns: minmax(300px, 520px) 220px 120px 108px 112px', HTML)
         self.assertIn('max-width: 1180px', HTML)
         self.assertIn('grid-template-columns: minmax(0, 1fr) 10px var(--dashboard-side-width)', HTML)
         self.assertIn('krStockAgent.dashboardSideWidth', HTML)
         self.assertIn('function beginDashboardResize', HTML)
         self.assertIn('function applyDashboardSideWidth', HTML)
+        self.assertIn('fitAllBoxBounds(document.querySelector(".dashboard-layout") || document)', HTML)
+        self.assertIn('renderMarketIndexCharts(marketIndexPayload)', HTML)
         self.assertIn('setPointerCapture', HTML)
         self.assertIn('addEventListener("pointermove", updateDashboardResize)', HTML)
         self.assertIn('addEventListener("dblclick", resetDashboardSideWidth)', HTML)
@@ -886,7 +1239,8 @@ class WebUITests(unittest.TestCase):
         self.assertNotIn("추정금액", HTML)
         self.assertNotIn("routeText", HTML)
         self.assertNotIn("route.reason", HTML)
-        self.assertNotIn("placeholder=", HTML)
+        self.assertIn('id="terminalSearch" placeholder="종목명/코드 검색"', HTML)
+        self.assertNotIn('id="query" value="" placeholder=', HTML)
         self.assertNotIn("종목명·종목코드·조건 입력", HTML)
         self.assertNotIn("자연어로 입력", HTML)
         self.assertNotIn('id="horizon"', HTML)
@@ -894,6 +1248,347 @@ class WebUITests(unittest.TestCase):
         self.assertNotIn("자연어 요청", HTML)
         self.assertNotIn("supply-note", HTML)
         self.assertNotIn("row.notes[0]", HTML)
+        self.assertIn('id="marketIndexPanel"', HTML)
+        self.assertIn('.market-index-panel { padding:0; overflow:hidden; background:#000; min-height:438px; }', HTML)
+        self.assertIn('grid-template-columns:repeat(auto-fit, minmax(min(100%, 320px), 1fr))', HTML)
+        self.assertIn('background:#000; min-height:372px', HTML)
+        self.assertIn('.market-index-canvas-wrap { position:relative; height:320px; margin-top:8px; }', HTML)
+        self.assertIn('id="kospiIndexChart"', HTML)
+        self.assertIn('id="kosdaqIndexChart"', HTML)
+        self.assertIn('id="nasdaqIndexChart"', HTML)
+        self.assertIn('id="kospiIndexTooltip"', HTML)
+        self.assertIn('id="kosdaqIndexTooltip"', HTML)
+        self.assertIn('id="nasdaqIndexTooltip"', HTML)
+        self.assertIn("NASDAQ:IXIC", HTML)
+        self.assertIn('role="button" tabindex="0" aria-pressed="true" aria-label="코스피200 증시차트 설정"', HTML)
+        self.assertIn("KR Stock Agent", HTML)
+        self.assertNotIn("HukeStock", HTML)
+        self.assertIn('id="brandHomeShortcut" class="huke-brand" type="button"', HTML)
+        self.assertIn('id="hukeTerminal" class="huke-terminal hidden"', HTML)
+        self.assertNotIn('id="terminalReturnBar"', HTML)
+        self.assertNotIn('id="terminalActiveLabel"', HTML)
+        self.assertNotIn('id="terminalHomeShortcut"', HTML)
+        self.assertIn('id="legacyHome" class="terminal-home is-active" data-terminal-view="home"', HTML)
+        self.assertIn('data-terminal-tab="home"', HTML)
+        self.assertIn('data-terminal-tab="theme"', HTML)
+        self.assertLess(HTML.index('data-terminal-tab="home"'), HTML.index('data-terminal-tab="theme"'))
+        self.assertIn('justify-content:flex-start', HTML)
+        self.assertIn('overflow:visible; flex-wrap:wrap', HTML)
+        self.assertIn('data-terminal-tab="flow"', HTML)
+        self.assertIn('data-terminal-tab="discovery"', HTML)
+        self.assertIn('data-terminal-tab="chart"', HTML)
+        self.assertIn('data-terminal-view="home"', HTML)
+        self.assertIn('data-terminal-view="theme"', HTML)
+        self.assertIn('data-terminal-view="flow"', HTML)
+        self.assertIn('id="themeSectorGrid"', HTML)
+        self.assertIn('id="themeList"', HTML)
+        self.assertIn('id="themeTreemap"', HTML)
+        self.assertIn('id="themeSnapshotBlock"', HTML)
+        self.assertIn('id="themeRefreshButton"', HTML)
+        self.assertIn('data-theme-view="map"', HTML)
+        self.assertIn('data-theme-view="list"', HTML)
+        self.assertIn('data-theme-view="both"', HTML)
+        self.assertIn('data-theme-group="sector"', HTML)
+        self.assertIn('data-theme-group="large"', HTML)
+        self.assertIn('data-theme-group="business"', HTML)
+        self.assertIn('data-theme-size="amount20"', HTML)
+        self.assertIn('data-theme-size="amountChange"', HTML)
+        self.assertIn('data-theme-size="volumeChange"', HTML)
+        self.assertIn('data-theme-color="relative"', HTML)
+        self.assertIn('data-theme-color="newHigh"', HTML)
+        self.assertIn('id="themeDetailTitle"', HTML)
+        self.assertIn('id="themeDetailMeta"', HTML)
+        self.assertIn('id="themeStockMap"', HTML)
+        self.assertIn("function renderHukeThemeStocks", HTML)
+        self.assertIn("function themeDisplaySectors", HTML)
+        self.assertIn("function renderThemeList", HTML)
+        self.assertIn("function setThemeDisplay", HTML)
+        self.assertIn("function selectHukeTheme", HTML)
+        self.assertIn('data-theme-name="${escapeHtml(row.name)}"', HTML)
+        self.assertIn('data-theme-draggable="true" data-theme-name="${escapeHtml(row.name)}"', HTML)
+        self.assertIn('const themeOrderKey = "krStockAgent.themeOrder"', HTML)
+        self.assertIn('const themeSortKey = "krStockAgent.themeSort"', HTML)
+        self.assertIn("function orderedThemeSectors", HTML)
+        self.assertIn("function saveThemeOrderFromGrid", HTML)
+        self.assertIn("function findThemePointerTarget", HTML)
+        self.assertIn("function finishThemePointerDrag", HTML)
+        self.assertIn('addEventListener("pointerdown"', HTML)
+        self.assertIn('addEventListener("pointermove"', HTML)
+        self.assertIn('addEventListener("dragstart"', HTML)
+        self.assertIn('addEventListener("dragover"', HTML)
+        self.assertIn('class="theme-stock-cell ${tone}"', HTML)
+        self.assertIn('id="flowRankRows"', HTML)
+        self.assertIn('id="flowBadge"', HTML)
+        self.assertIn('id="flowCacheLabel"', HTML)
+        self.assertIn('id="flowSearch"', HTML)
+        self.assertIn('data-flow-period="1d"', HTML)
+        self.assertIn('data-flow-period="250d"', HTML)
+        self.assertIn('data-flow-side="all"', HTML)
+        self.assertIn('data-flow-sort="ratio"', HTML)
+        self.assertIn("function filteredFlowRows", HTML)
+        self.assertIn("function flowPeriodMetric", HTML)
+        self.assertIn('id="preferredTotal"', HTML)
+        self.assertIn('id="preferredCalculable"', HTML)
+        self.assertIn('id="preferredExpanded"', HTML)
+        self.assertIn('id="preferredMissing"', HTML)
+        self.assertIn('id="preferredRows"', HTML)
+        self.assertIn('id="preferredSearch"', HTML)
+        self.assertIn('id="preferredSearch" placeholder="종목명/코드 검색"', HTML)
+        self.assertNotIn('placeholder="삼성전자 / 005935"', HTML)
+        self.assertIn('id="preferredShowMissing"', HTML)
+        self.assertIn('id="preferredRefresh"', HTML)
+        self.assertIn('data-preferred-filter="market"', HTML)
+        self.assertIn('data-preferred-filter="sort"', HTML)
+        self.assertIn('data-preferred-filter="quality"', HTML)
+        self.assertIn('data-preferred-filter="spread"', HTML)
+        self.assertIn('data-preferred-filter="value"', HTML)
+        self.assertIn("function renderPreferredShares", HTML)
+        self.assertIn("function preferredMatchesFilter", HTML)
+        self.assertIn("data-preferred-analyze", HTML)
+        self.assertIn('id="discoveryList"', HTML)
+        self.assertIn('id="conditionBuilder"', HTML)
+        self.assertIn('id="chartConditionResults"', HTML)
+        self.assertIn('id="conditionPreviewChart"', HTML)
+        self.assertIn('id="chartAnalyzed"', HTML)
+        self.assertIn('id="chartAnalyzeHome"', HTML)
+        self.assertIn('data-chart-filter="style"', HTML)
+        self.assertIn('data-chart-operator="and"', HTML)
+        self.assertIn("function chartConditionRows", HTML)
+        self.assertIn("function chartConditionPeriod", HTML)
+        self.assertIn("function chartRangeBars", HTML)
+        self.assertIn("function chartConditionCandleAdjustment", HTML)
+        self.assertIn("function aggregatePreviewCandlesToWeekly", HTML)
+        self.assertIn("period=${encodeURIComponent(chartPeriod)}", HTML)
+        self.assertIn("drawHukePreviewChart(active, \"conditionPreviewChart\", state.range, previewPeriod)", HTML)
+        self.assertIn("const discoveryPreviewChartCache = new Map()", HTML)
+        self.assertIn("function loadDiscoveryPreviewChart", HTML)
+        self.assertIn("function rowWithLivePreviewChart", HTML)
+        self.assertIn("/api/chart?symbol=${encodeURIComponent(code)}", HTML)
+        self.assertIn('loadDiscoveryPreviewChart(active, "hukePreviewChart"', HTML)
+        self.assertIn('loadDiscoveryPreviewChart(active, "conditionPreviewChart"', HTML)
+        self.assertIn("function activeChartConditionRow", HTML)
+        self.assertIn("/api/huke-terminal", HTML)
+        self.assertIn("function loadHukeTerminal", HTML)
+        self.assertIn("renderHukeTerminal(data)", HTML)
+        self.assertIn('const hukeState = {', HTML)
+        self.assertIn('tab: "home"', HTML)
+        self.assertIn('preferred: {market: "all"', HTML)
+        self.assertIn('$("hukeTerminal").classList.toggle("hidden", hukeState.tab === "home")', HTML)
+        self.assertNotIn("terminalReturnBar", HTML)
+        self.assertNotIn("terminalActiveLabel", HTML)
+        self.assertNotIn("현재 화면 ·", HTML)
+        self.assertIn('$("brandHomeShortcut").addEventListener("click", () => hukeSetTab("home"))', HTML)
+        self.assertIn(".market-index-card.is-active", HTML)
+        self.assertIn('id="marketIndexLogScale"', HTML)
+        self.assertIn('id="marketIndexCrosshair"', HTML)
+        self.assertIn('id="marketIndexVolume"', HTML)
+        self.assertIn('id="marketIndexMaMenuButton"', HTML)
+        self.assertIn('id="marketIndexVisibleMenuButton"', HTML)
+        self.assertIn('id="marketIndexVisible"', HTML)
+        self.assertIn('data-market-visible-count="30"', HTML)
+        self.assertIn('data-market-visible-count="60"', HTML)
+        self.assertNotIn('id="marketIndexReset"', HTML)
+        self.assertNotIn('id="marketIndexTargetSelect"', HTML)
+        self.assertIn('id="marketIndexPeriodSelect"', HTML)
+        self.assertIn('id="marketIndexScopeSelect"', HTML)
+        self.assertIn('id="marketIndexIntervalSelect"', HTML)
+        self.assertIn('value="1m">1분봉</option>', HTML)
+        self.assertIn('value="5m">5분봉</option>', HTML)
+        self.assertIn('value="15m">15분봉</option>', HTML)
+        self.assertIn('value="60m">60분봉</option>', HTML)
+        self.assertIn('value="1wk">주봉</option>', HTML)
+        self.assertIn('value="1mo">월봉</option>', HTML)
+        self.assertIn("/api/market-chart", HTML)
+        self.assertIn("marketIndexIntervalOptions", HTML)
+        self.assertIn("marketIndexPeriodOptions", HTML)
+        self.assertIn("marketIndexSettingsById", HTML)
+        self.assertIn("activeMarketIndexId", HTML)
+        self.assertIn("function syncMarketIndexControls", HTML)
+        self.assertIn("function updateActiveMarketIndexCard", HTML)
+        self.assertIn('card.addEventListener("click", () => setActiveMarketIndexId(id))', HTML)
+        self.assertIn('canvas.addEventListener("mousedown", event => {', HTML)
+        self.assertIn("function collectMarketIndexSettingsState", HTML)
+        self.assertIn("marketIndexFetchPlans", HTML)
+        self.assertIn("marketIndexCacheKey", HTML)
+        self.assertIn("function readMarketIndexCache", HTML)
+        self.assertIn("function writeMarketIndexCacheEntry", HTML)
+        self.assertIn("function renderCachedMarketIndexCharts", HTML)
+        self.assertIn("function buildMarketIndexPayloadFromResponses", HTML)
+        self.assertIn("이전 증시 차트 표시 중", HTML)
+        self.assertIn("marketIndexAutoRefreshMs = 1000", HTML)
+        self.assertIn("marketIndexSyncRefreshMs = 15000", HTML)
+        self.assertIn("marketIndexTickTimer", HTML)
+        self.assertIn("marketIndexTickInFlight", HTML)
+        self.assertIn("marketIndexTickWarned", HTML)
+        self.assertIn("function marketIndexShouldAutoRefresh", HTML)
+        self.assertIn("function fetchMarketIndexTick", HTML)
+        self.assertIn("function applyMarketIndexTickPayload", HTML)
+        self.assertIn("function applyMarketIndexTickItem", HTML)
+        self.assertIn("/api/market-chart/tick", HTML)
+        self.assertIn("function refreshMarketIndexChartsNow", HTML)
+        self.assertIn("function startMarketIndexAutoRefresh", HTML)
+        self.assertIn('params.set("fresh", "1")', HTML)
+        self.assertIn("setInterval(fetchMarketIndexTick, marketIndexAutoRefreshMs)", HTML)
+        self.assertIn("setInterval(refreshMarketIndexChartsNow, marketIndexSyncRefreshMs)", HTML)
+        self.assertIn('document.addEventListener("visibilitychange"', HTML)
+        self.assertIn("startMarketIndexAutoRefresh()", HTML)
+        self.assertIn("loadMarketIndexCharts({forceFresh: true, quiet: true})", HTML)
+        self.assertIn("marketIndexRangeForInterval", HTML)
+        self.assertIn("marketIndexSettings", HTML)
+        self.assertIn("readMarketIndexSettings", HTML)
+        self.assertIn("selectMarketIndexVisible", HTML)
+        self.assertIn("marketIndexMovingAverage", HTML)
+        self.assertIn("function marketIndexMaxVisibleForWidth", HTML)
+        self.assertIn("function marketIndexMaxVisibleForWidth(plotW, total, id = activeMarketIndexId)", HTML)
+        self.assertIn("return marketIndexDefaultVisibleCount(total, id);", HTML)
+        self.assertIn("clampMarketIndexView(view, total, plotW, id)", HTML)
+        self.assertIn("marketIndexMaxVisibleForWidth(plotW, total, id)", HTML)
+        self.assertIn("ensureMarketIndexView(id, allCandles, plotW)", HTML)
+        self.assertIn("function drawMarketIndexChart", HTML)
+        self.assertIn("function updateMarketIndexCrosshair", HTML)
+        self.assertIn("function zoomMarketIndexWheel", HTML)
+        self.assertIn("addEventListener(\"wheel\", event => zoomMarketIndexWheel(event, id), {passive: false})", HTML)
+        self.assertNotIn("function drawMarketIndexLine", HTML)
+        self.assertIn("function setupCanvasPixels", HTML)
+        self.assertIn("ctx.imageSmoothingEnabled = false", HTML)
+        self.assertIn("const bodyX = crispRect(x - bodyW / 2, scaleX)", HTML)
+        self.assertIn("ctx.fillRect(bodyX, bodyY, bodyWidth, bodyHeight)", HTML)
+        self.assertIn("settings.logScale", HTML)
+        self.assertIn("settings.volume", HTML)
+        self.assertIn("marketIndexSettingsFor(id).crosshair", HTML)
+        self.assertIn("data-market-visible-count", HTML)
+        self.assertIn('["30", "60", "120", "240", "300", "600", "all"]', HTML)
+        self.assertIn("marketIndexMA60", HTML)
+        self.assertIn("거래량 ${formatVolume(candle.volume)}", HTML)
+        self.assertIn("function loadMarketIndexCharts", HTML)
+
+    def test_build_market_index_chart_payload_parses_tradingview_index_charts(self):
+        requested: list[tuple[str, str, int, str]] = []
+
+        def fake_fetcher(*, symbol: str, interval: str, count: int, range_: str) -> dict[str, object]:
+            requested.append((symbol, interval, count, range_))
+            if symbol == "KRX:KOSPI200":
+                close_base = 100.0
+            elif symbol == "KRX:KOSDAQ150":
+                close_base = 700.0
+            else:
+                close_base = 16000.0
+            return {
+                "symbol_meta": {
+                    "exchange": "KRX",
+                    "session": "regular",
+                    "currency_code": "KRW",
+                },
+                "quote_meta": {"v": {"prev_close_price": close_base, "currency_code": "KRW", "exchange": "KRX"}},
+                "series": [
+                    {"i": 0, "v": [1780000000, close_base, close_base + 3, close_base - 2, close_base + 1, 1000]},
+                    {"i": 1, "v": [1780086400, close_base + 1, close_base + 4, close_base - 1, close_base + 2, 2000]},
+                ],
+            }
+
+        payload = build_market_index_chart_payload(range_="bad-range", interval="bad-interval", fetcher=fake_fetcher)
+
+        self.assertEqual(payload["source"], "tradingview_chart")
+        self.assertEqual(payload["range"], "6mo")
+        self.assertEqual(payload["interval"], "1d")
+        self.assertEqual([item["id"] for item in payload["items"]], ["kospi", "kosdaq", "nasdaq"])
+        self.assertEqual([item["label"] for item in payload["items"]], ["코스피200", "코스닥150", "나스닥"])
+        self.assertEqual([item["symbol"] for item in payload["items"]], ["KRX:KOSPI200", "KRX:KOSDAQ150", "NASDAQ:IXIC"])
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(requested[0], ("KRX:KOSPI200", "D", 180, "6mo"))
+        self.assertEqual(requested[1], ("KRX:KOSDAQ150", "D", 180, "6mo"))
+        self.assertEqual(requested[2], ("NASDAQ:IXIC", "D", 180, "6mo"))
+        self.assertEqual(payload["items"][0]["summary"]["close"], 102.0)
+        self.assertEqual(payload["items"][0]["summary"]["change_pct"], 0.99)
+        self.assertEqual(payload["items"][0]["summary"]["candle_count"], 2)
+        self.assertEqual(payload["items"][1]["summary"]["close"], 702.0)
+        self.assertEqual(payload["items"][2]["summary"]["close"], 16002.0)
+
+        requested.clear()
+        monthly_payload = build_market_index_chart_payload(range_="2y", interval="1mo", fetcher=fake_fetcher)
+        self.assertEqual(monthly_payload["range"], "2y")
+        self.assertEqual(monthly_payload["interval"], "1mo")
+        self.assertTrue(all(item[1] == "M" for item in requested))
+
+        monthly = web_ui._aggregate_index_chart_to_monthly(
+            {
+                "symbol": "KRX:KOSPI200",
+                "exchange": "KRX",
+                "candles": [
+                    {"time": "20260504", "open": 100, "high": 110, "low": 90, "close": 105, "volume": 10},
+                    {"time": "20260511", "open": 106, "high": 112, "low": 101, "close": 108, "volume": 20},
+                    {"time": "20260601", "open": 120, "high": 130, "low": 118, "close": 125, "volume": None},
+                ],
+                "summary": {},
+            }
+        )
+        self.assertEqual(monthly["aggregation"], "weekly_to_monthly")
+        self.assertEqual([candle["time"] for candle in monthly["candles"]], ["202605", "202606"])
+        self.assertEqual(monthly["candles"][0]["open"], 100)
+        self.assertEqual(monthly["candles"][0]["high"], 112)
+        self.assertEqual(monthly["candles"][0]["low"], 90)
+        self.assertEqual(monthly["candles"][0]["close"], 108)
+        self.assertEqual(monthly["candles"][0]["volume"], 30)
+        self.assertEqual(monthly["summary"]["latest_label"], "26/06")
+        self.assertEqual(monthly["summary"]["previous_close"], 108)
+
+        requested.clear()
+        minute_payload = build_market_index_chart_payload(range_="1d", interval="1m", fetcher=fake_fetcher)
+        self.assertEqual(minute_payload["range"], "1d")
+        self.assertEqual(minute_payload["interval"], "1m")
+        self.assertTrue(all(item[1] == "1" for item in requested))
+        self.assertEqual(len(minute_payload["items"][0]["candles"][0]["time"]), 12)
+
+    def test_build_market_index_tick_payload_parses_tradingview_quotes(self):
+        def fake_fetcher(*, symbols: list[str]) -> dict[str, object]:
+            rows: dict[str, object] = {}
+            for idx, symbol in enumerate(symbols):
+                base = 100.0 + idx * 1000
+                rows[symbol] = {
+                    "n": symbol,
+                    "s": "ok",
+                    "v": {
+                        "lp": base + 2.25,
+                        "prev_close_price": base,
+                        "ch": 2.25,
+                        "chp": 2.25,
+                        "lp_time": 1780000000 + idx,
+                        "volume": 1234 + idx,
+                        "exchange": "KRX" if symbol.startswith("KRX:") else "NASDAQ",
+                        "currency_code": "KRW" if symbol.startswith("KRX:") else "USD",
+                        "open_price": base + 1,
+                    },
+                }
+            return rows
+
+        payload = build_market_index_tick_payload(fetcher=fake_fetcher)
+
+        self.assertEqual(payload["source"], "tradingview_quote")
+        self.assertEqual([item["id"] for item in payload["items"]], ["kospi", "kosdaq", "nasdaq"])
+        self.assertEqual([item["symbol"] for item in payload["items"]], ["KRX:KOSPI200", "KRX:KOSDAQ150", "NASDAQ:IXIC"])
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(payload["items"][0]["summary"]["close"], 102.25)
+        self.assertEqual(payload["items"][0]["summary"]["previous_close"], 100.0)
+        self.assertEqual(payload["items"][0]["summary"]["volume"], 1234)
+        self.assertEqual(len(payload["items"][0]["summary"]["latest_time"]), 12)
+        self.assertEqual(payload["items"][2]["currency"], "USD")
+
+    def test_market_index_tick_cached_returns_empty_fallback_when_quote_and_cache_fail(self):
+        with web_ui._MARKET_INDEX_TICK_LOCK:
+            web_ui._MARKET_INDEX_TICK_CACHE.clear()
+        with web_ui._MARKET_INDEX_CACHE_LOCK:
+            web_ui._MARKET_INDEX_CACHE.clear()
+
+        with (
+            patch("src.web_ui._read_market_index_disk_cache", return_value={}),
+            patch("src.web_ui.build_market_index_tick_payload", side_effect=EOFError("closed")),
+        ):
+            payload = web_ui.build_market_index_tick_payload_cached()
+
+        self.assertEqual(payload["source"], "tradingview_quote_unavailable")
+        self.assertEqual(payload["cache"]["fallback"], "empty")
+        self.assertEqual(len(payload["items"]), len(web_ui.MARKET_INDEX_SPECS))
+        self.assertTrue(payload["warnings"])
 
     def test_build_chart_live_payload_can_fetch_tick_without_llm_analysis(self):
         chart_bundle = {
@@ -935,12 +1630,13 @@ class WebUITests(unittest.TestCase):
             patch("src.kr.kiwoom.charts.fetch_kiwoom_chart_bundle", return_value=chart_bundle) as chart_mock,
             patch("src.kr.kiwoom.quotes.fetch_kiwoom_venue_quote_bundle", return_value=quote_bundle) as quote_mock,
         ):
-            payload = build_chart_live_payload("005930", minute_scope="1")
+            payload = build_chart_live_payload("005930", minute_scope="1", chart_visible_count="600")
 
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["minute_scope"], "1")
         self.assertEqual(payload["daily_scope"], "1")
         self.assertEqual(payload["chart_venue"], "SOR")
+        self.assertEqual(payload["chart_visible_count"], "600")
         self.assertEqual(payload["chart"]["periods"]["minute"]["label"], "1분봉")
         self.assertEqual(payload["tick"]["current_price"], 295000)
         self.assertEqual(payload["tick"]["venue"], "SOR")
@@ -948,6 +1644,7 @@ class WebUITests(unittest.TestCase):
         chart_mock.assert_called_once()
         self.assertEqual(chart_mock.call_args.kwargs["daily_scope"], "1")
         self.assertEqual(chart_mock.call_args.kwargs["chart_venue"], "SOR")
+        self.assertEqual(chart_mock.call_args.kwargs["max_candles"], "600")
         quote_mock.assert_called_once()
         self.assertEqual(quote_mock.call_args.kwargs["venues"], ("SOR",))
 
