@@ -17,16 +17,26 @@ import struct
 import tempfile
 import threading
 import time
-from typing import Any
-from urllib.parse import parse_qs, urlparse
+from importlib import import_module
+from typing import Any, Iterable, assert_never
+from urllib.parse import parse_qs, unquote_to_bytes, urlparse, urlencode
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 try:
+    from .brief_summary import build_brief_summary
     from .main import build_response
     from .kr.search_router import resolve_search_route
+    from .trading_journal import JournalEntryNotFound, JournalStorageError, JournalStore, default_journal_path
+    from .trading_journal_assets import TRADING_JOURNAL_CSS, TRADING_JOURNAL_JS
+    from .trading_journal_models import JournalValidationError, JournalValue
 except ImportError:  # direct script execution
+    build_brief_summary = import_module("brief_summary").build_brief_summary
     from main import build_response
     from kr.search_router import resolve_search_route
+    from trading_journal import JournalEntryNotFound, JournalStorageError, JournalStore, default_journal_path
+    from trading_journal_assets import TRADING_JOURNAL_CSS, TRADING_JOURNAL_JS
+    from trading_journal_models import JournalValidationError, JournalValue
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -88,6 +98,9 @@ KNOWN_KRX_CLOSED_DATES = {
 
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
+_JOB_CANCEL_HANDLES: dict[str, Any] = {}
+_CLIENT_LATEST_RUNS: dict[str, int] = {}
+_CLIENT_ACTIVE_JOBS: dict[str, str] = {}
 _MARKET_INDEX_CACHE: dict[str, dict[str, Any]] = {}
 _MARKET_INDEX_CACHE_LOCK = threading.RLock()
 _MARKET_INDEX_REFRESHING: set[str] = set()
@@ -96,6 +109,40 @@ _MARKET_INDEX_TICK_LOCK = threading.RLock()
 TERMINAL_LIVE_CACHE_TTL_SECONDS = 45
 _TERMINAL_LIVE_CACHE: dict[str, Any] = {"payload": None, "updated_at": 0.0, "refreshing": False, "error": ""}
 _TERMINAL_LIVE_LOCK = threading.RLock()
+_JOURNAL_STORE = JournalStore(default_journal_path())
+NAVER_STOCK_QUOTE_TTL_SECONDS = 90
+NAVER_STOCK_QUOTE_TIMEOUT_SECONDS = 4
+NAVER_STOCK_QUOTE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) KR-Stock-Agent/0.1"
+_NAVER_STOCK_QUOTE_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_NAVER_STOCK_QUOTE_LOCK = threading.RLock()
+NAVER_STOCK_CODE_PATTERN = re.compile(r"[0-9A-Z]{6}")
+INDUSTRY_FLOW_CACHE_TTL_SECONDS = 45
+INDUSTRY_FLOW_MAX_BUSINESS_DAYS = 24
+INDUSTRY_FLOW_COLUMNS = (
+    ("individual", "개인", ("ind_netprps", "indv_netprps", "indv", "individual")),
+    ("foreign", "외국인", ("frgnr_netprps", "for_netprps", "foreign", "frgnr")),
+    ("institution_total", "기관계", ("orgn_netprps", "institution", "orgn")),
+    ("finance_investment", "금융투자", ("sc_netprps", "fnnc_invt_netprps", "securities")),
+    ("insurance", "보험", ("insrnc_netprps", "insurance")),
+    ("investment_trust", "투신", ("invtrt_netprps", "investment_trust")),
+    ("other_finance", "기타금융", ("jnsinkm_netprps", "etc_fnnc_netprps", "other_finance")),
+    ("bank", "은행", ("bank_netprps", "bank")),
+    ("pension", "연기금등", ("endw_netprps", "pension_netprps", "pension")),
+    ("private_fund", "사모펀드", ("samo_fund_netprps", "private_fund")),
+    ("nation", "국가", ("natn_netprps", "nation")),
+    ("other_corporation", "기타법인", ("etc_corp_netprps", "other_corporation")),
+)
+INDUSTRY_FLOW_MARKETS = {
+    "kospi": {"label": "KOSPI", "body": "0"},
+    "kosdaq": {"label": "KOSDAQ", "body": "1"},
+}
+INDUSTRY_FLOW_EXCHANGES = {
+    "unified": {"label": "통합", "body": "3"},
+    "krx": {"label": "KRX", "body": "1"},
+    "nxt": {"label": "NXT", "body": "2"},
+}
+_INDUSTRY_FLOW_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_INDUSTRY_FLOW_LOCK = threading.RLock()
 
 
 def _json_default(value: Any) -> str:
@@ -112,6 +159,70 @@ def _bool(value: Any, default: bool = False) -> bool:
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _has_hangul(text: str) -> bool:
+    return any("\uac00" <= char <= "\ud7a3" for char in text)
+
+
+def _decode_query_bytes(raw: bytes) -> list[str]:
+    decoded: list[str] = []
+    for encoding in ("utf-8", "cp949", "euc-kr"):
+        try:
+            text = raw.decode(encoding).strip()
+        except UnicodeDecodeError:
+            continue
+        if text and "\ufffd" not in text and text not in decoded:
+            decoded.append(text)
+    return decoded
+
+
+def _decode_query_component(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "%" in text or "+" in text:
+        raw = unquote_to_bytes(text.replace("+", " "))
+        for decoded in _decode_query_bytes(raw):
+            if _has_hangul(decoded):
+                return decoded
+        decoded_values = _decode_query_bytes(raw)
+        if decoded_values:
+            return decoded_values[0]
+    if _has_hangul(text):
+        return text
+    for source_encoding in ("latin-1", "cp1252"):
+        try:
+            raw = text.encode(source_encoding)
+        except UnicodeEncodeError:
+            continue
+        for decoded in _decode_query_bytes(raw):
+            if _has_hangul(decoded):
+                return decoded
+    return text
+
+
+def _query_text_param(raw_query: str, key: str) -> str:
+    values = _query_text_params(raw_query, key)
+    return values[0] if values else ""
+
+
+def _query_text_params(raw_query: str, key: str) -> list[str]:
+    values: list[str] = []
+    for part in str(raw_query or "").split("&"):
+        raw_name, separator, raw_value = part.partition("=")
+        if separator and _decode_query_component(raw_name) == key:
+            value = _decode_query_component(raw_value)
+            if value:
+                values.append(value)
+    if values:
+        return values
+    params = parse_qs(raw_query)
+    for raw in params.get(key) or []:
+        value = _decode_query_component(raw)
+        if value:
+            values.append(value)
+    return values
 
 
 def _normalize_chart_minute_scope(value: Any, default: str = "5") -> str:
@@ -168,8 +279,15 @@ def _to_number(value: Any) -> float | None:
     text = text.replace("%", "").replace("원", "")
     if not text:
         return None
+    # Kiwoom은 음수를 이중 마이너스("--143308"), 양수를 "+2572635"로 부호를 붙여 내려준다.
+    # 선행 부호를 정규화하지 않으면 float("--143308")가 실패해 순매도(음수) 값이 통째로 0으로 유실된다.
+    # (예: ka90013 프로그램 순매도가 전부 0으로 표시되던 버그) — flow/common._to_int와 동일 규칙.
+    sign = -1 if text.startswith("-") else 1
+    text = text.lstrip("+-")
+    if not text:
+        return None
     try:
-        return float(text)
+        return float(text) * sign
     except ValueError:
         return None
 
@@ -1145,6 +1263,134 @@ def build_market_index_chart_payload(*, range_: Any = "6mo", interval: Any = "1d
     }
 
 
+_CUSTOM_MARKET_SYMBOL_RE = re.compile(r"^[A-Z0-9]{1,16}:[A-Z0-9._-]{1,24}$")
+
+
+def _normalize_custom_market_symbol(value: Any) -> str:
+    text = str(value or "").strip().upper()
+    return text if _CUSTOM_MARKET_SYMBOL_RE.match(text) else ""
+
+
+def _custom_market_id(symbol: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", str(symbol or "")).strip("_").lower()
+    return f"tv_{slug}"
+
+
+def build_market_index_custom_payload(symbols: Any, *, range_: Any = "6mo", interval: Any = "1d", fetcher: Any = None) -> dict[str, Any]:
+    """사용자가 추가한 TradingView 심볼들의 증시 차트를 조회한다(고정 지수와 별개)."""
+
+    chart_range = _normalize_market_index_range(range_)
+    chart_interval = _normalize_market_index_interval(interval)
+    raw_list = symbols.split(",") if isinstance(symbols, str) else list(symbols or [])
+    normalized: list[str] = []
+    for raw in raw_list:
+        symbol = _normalize_custom_market_symbol(raw)
+        if symbol and symbol not in normalized:
+            normalized.append(symbol)
+    normalized = normalized[:8]
+
+    def build_item(symbol: str) -> tuple[dict[str, Any], str | None]:
+        item_id = _custom_market_id(symbol)
+        try:
+            chart = _fetch_tradingview_index_chart(symbol, range_=chart_range, interval=chart_interval, fetcher=fetcher)
+            return {"id": item_id, "label": symbol, "symbol": symbol, "color": "#a3e635", "custom": True, **chart}, None
+        except Exception as exc:  # pragma: no cover - 외부 API/환경 의존
+            return (
+                {"id": item_id, "label": symbol, "symbol": symbol, "color": "#a3e635", "custom": True, "candles": [], "summary": {}, "status": "error"},
+                f"{symbol} 차트 조회 실패: {type(exc).__name__}: {exc}",
+            )
+
+    items: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    if normalized:
+        with ThreadPoolExecutor(max_workers=min(6, len(normalized))) as executor:
+            for item, warning in executor.map(build_item, normalized):
+                items.append(item)
+                if warning:
+                    warnings.append(warning)
+    return {
+        "source": "tradingview_chart_custom",
+        "range": chart_range,
+        "interval": chart_interval,
+        "items": items,
+        "warnings": warnings,
+        "collected_at": datetime.now(KST).replace(microsecond=0).isoformat(),
+    }
+
+
+_MARKET_SYMBOL_RESOLVE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["symbol", "display_name", "kind", "confidence", "alternatives"],
+    "properties": {
+        "symbol": {"type": "string"},
+        "display_name": {"type": "string"},
+        "kind": {"type": "string"},
+        "confidence": {"type": "number"},
+        "alternatives": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+_MARKET_SYMBOL_RESOLVE_RULES = (
+    "사용자가 입력한 자유 텍스트(한국어/영어)를 해석해, 해당하는 TradingView 심볼을 'EXCHANGE:SYMBOL' 형식으로 반환한다.\n"
+    "- 한국 종목: KRX:6자리코드 (삼성전자->KRX:005930, SK하이닉스->KRX:000660, 카카오->KRX:035720)\n"
+    "- 한국 지수: 코스피->KRX:KOSPI, 코스닥->KRX:KOSDAQ, 코스피200->KRX:KOSPI200, 코스닥150->KRX:KOSDAQ150\n"
+    "- 미국 종목: 나스닥 상장은 NASDAQ:티커(애플->NASDAQ:AAPL, 테슬라->NASDAQ:TSLA, 엔비디아->NASDAQ:NVDA), 뉴욕 상장은 NYSE:티커\n"
+    "- 미국 지수: 나스닥종합->NASDAQ:IXIC, S&P500->SP:SPX, 다우->DJ:DJI\n"
+    "- 기타 지수: 닛케이225->TSE:NI225, 항셍->HSI:HSI, 상해종합->SSE:000001\n"
+    "- 환율: 달러원->FX_IDC:USDKRW, 유로달러->FX:EURUSD\n"
+    "- 암호화폐: 비트코인->BINANCE:BTCUSDT, 이더리움->BINANCE:ETHUSDT\n"
+    "가장 가능성 높은 하나를 symbol에, 그 외 후보를 alternatives 배열에 넣는다. 반드시 'EXCHANGE:SYMBOL' 형식만 쓴다."
+)
+
+
+def resolve_market_symbol_via_llm(query: Any, *, llm_client: Any = None) -> dict[str, Any]:
+    """자유 텍스트(예: '애플', '삼성전자', '코스피')를 TradingView 심볼로 해석한다."""
+
+    text = str(query or "").strip()
+    if not text:
+        raise ValueError("검색어가 필요합니다.")
+    # 이미 TradingView 티커 형식이면 LLM 없이 즉시 사용
+    direct = _normalize_custom_market_symbol(text)
+    if direct:
+        return {"symbol": direct, "display_name": direct, "candidates": [direct], "source": "direct"}
+    client = llm_client
+    if client is None:
+        try:
+            from kr_trading_agents_ext.llm_client import CodexCLIClient
+        except ImportError as exc:  # pragma: no cover - 패키지 경로 의존
+            raise RuntimeError(f"LLM 클라이언트를 불러오지 못했습니다: {exc}") from exc
+        client = CodexCLIClient(reasoning_effort="low")
+    prompt = f"{_MARKET_SYMBOL_RESOLVE_RULES}\n\n사용자 입력: {text}\n\n위 규칙에 따라 JSON으로만 답하라."
+    data = client.invoke_json(agent="market_symbol_resolver", prompt=prompt, schema=_MARKET_SYMBOL_RESOLVE_SCHEMA, timeout=90)
+    candidates: list[str] = []
+    for raw in [data.get("symbol")] + list(data.get("alternatives") or []):
+        norm = _normalize_custom_market_symbol(raw)
+        if norm and norm not in candidates:
+            candidates.append(norm)
+    if not candidates:
+        raise ValueError(f"'{text}'에 맞는 티커를 찾지 못했습니다.")
+    # 실제 TradingView 조회로 검증: 캔들이 나오는 첫 후보를 채택
+    chosen = ""
+    for candidate in candidates[:4]:
+        try:
+            chart = _fetch_tradingview_index_chart(candidate, range_="6mo", interval="1d")
+            if chart.get("candles"):
+                chosen = candidate
+                break
+        except Exception:
+            continue
+    return {
+        "symbol": chosen or candidates[0],
+        "display_name": str(data.get("display_name") or chosen or candidates[0]),
+        "kind": str(data.get("kind") or ""),
+        "confidence": data.get("confidence"),
+        "candidates": candidates,
+        "validated": bool(chosen),
+        "source": "llm",
+    }
+
+
 def build_market_index_tick_payload(*, fetcher: Any = None) -> dict[str, Any]:
     symbols = [str(spec["symbol"]) for spec in MARKET_INDEX_SPECS.values()]
     quotes = fetcher(symbols=symbols) if fetcher is not None else _fetch_tradingview_quotes(symbols)
@@ -1428,7 +1674,7 @@ def build_supply_history_payload(symbol: Any, as_of_date: Any) -> dict[str, Any]
     """UI 수급 상세에서 특정 거래일의 개별종목 수급만 빠르게 조회한다."""
 
     clean_symbol = _clean_chart_symbol(symbol)
-    if not re.fullmatch(r"\d{6}", clean_symbol or ""):
+    if not re.fullmatch(r"[0-9A-Z]{6}", clean_symbol or ""):
         raise ValueError("6자리 종목코드가 필요합니다.")
     requested_date = _normalize_as_of_date(as_of_date)
     try:
@@ -1487,6 +1733,306 @@ def _is_krx_business_date(value: str) -> bool:
     return value not in KNOWN_KRX_CLOSED_DATES
 
 
+def _normalize_industry_flow_market(value: Any) -> str:
+    text = str(value or "kospi").strip().lower()
+    aliases = {
+        "0": "kospi",
+        "kospi": "kospi",
+        "krx": "kospi",
+        "거래소": "kospi",
+        "코스피": "kospi",
+        "1": "kosdaq",
+        "kosdaq": "kosdaq",
+        "코스닥": "kosdaq",
+        "all": "all",
+        "000": "all",
+        "전체": "all",
+    }
+    return aliases.get(text, "kospi")
+
+
+def _normalize_industry_flow_unit(value: Any) -> str:
+    text = str(value or "amount").strip().lower()
+    if text in {"1", "qty", "quantity", "share", "shares", "수량", "천주"}:
+        return "qty"
+    return "amount"
+
+
+def _normalize_industry_flow_exchange(value: Any) -> str:
+    text = str(value or "unified").strip().lower()
+    aliases = {
+        "3": "unified",
+        "all": "unified",
+        "통합": "unified",
+        "sor": "unified",
+        "unified": "unified",
+        "1": "krx",
+        "krx": "krx",
+        "2": "nxt",
+        "nxt": "nxt",
+    }
+    return aliases.get(text, "unified")
+
+
+def _normalize_industry_flow_period(value: Any) -> str:
+    text = str(value or "1d").strip().lower()
+    return text if text in {"1d", "5d", "20d", "custom"} else "1d"
+
+
+def _normalize_industry_flow_date(value: Any, default: str | None = None) -> str:
+    text = str(value or default or datetime.now(KST).strftime("%Y%m%d")).strip()
+    digits = re.sub(r"\D", "", text)
+    if len(digits) != 8:
+        raise ValueError("업종 수급 기준일은 YYYYMMDD 또는 YYYY-MM-DD 형식이어야 합니다.")
+    try:
+        datetime.strptime(digits, "%Y%m%d")
+    except ValueError as exc:
+        raise ValueError("유효한 업종 수급 날짜를 입력해야 합니다.") from exc
+    return digits
+
+
+def _last_krx_business_date_on_or_before(value: str) -> str:
+    day = datetime.strptime(value, "%Y%m%d").date()
+    for offset in range(45):
+        candidate = (day - timedelta(days=offset)).strftime("%Y%m%d")
+        if _is_krx_business_date(candidate):
+            return candidate
+    return value
+
+
+def _industry_flow_business_dates(start_date: str, end_date: str) -> tuple[list[str], list[str]]:
+    start = datetime.strptime(start_date, "%Y%m%d").date()
+    end = datetime.strptime(end_date, "%Y%m%d").date()
+    if end < start:
+        start, end = end, start
+    dates: list[str] = []
+    warnings: list[str] = []
+    day = start
+    while day <= end:
+        ymd = day.strftime("%Y%m%d")
+        if _is_krx_business_date(ymd):
+            dates.append(ymd)
+        day += timedelta(days=1)
+    if len(dates) > INDUSTRY_FLOW_MAX_BUSINESS_DAYS:
+        dates = dates[-INDUSTRY_FLOW_MAX_BUSINESS_DAYS:]
+        warnings.append(f"업종 누적 수급은 최근 {INDUSTRY_FLOW_MAX_BUSINESS_DAYS}영업일까지만 합산했습니다.")
+    if not dates:
+        fallback = _last_krx_business_date_on_or_before(end_date)
+        dates = [fallback]
+        warnings.append(f"입력 구간에 영업일이 없어 {fallback} 기준으로 조회했습니다.")
+    return dates, warnings
+
+
+def _industry_flow_dates(period: Any, start_date: Any, end_date: Any) -> tuple[list[str], str, str, str, list[str]]:
+    normalized_period = _normalize_industry_flow_period(period)
+    today = datetime.now(KST).strftime("%Y%m%d")
+    end = _normalize_industry_flow_date(end_date, default=today)
+    end = _last_krx_business_date_on_or_before(end)
+    warnings: list[str] = []
+    if normalized_period == "custom" and start_date:
+        start = _normalize_industry_flow_date(start_date, default=end)
+        dates, range_warnings = _industry_flow_business_dates(start, end)
+        return dates, dates[0], dates[-1], normalized_period, warnings + range_warnings
+    count = {"1d": 1, "5d": 5, "20d": 20}.get(normalized_period, 1)
+    dates: list[str] = []
+    day = datetime.strptime(end, "%Y%m%d").date()
+    offset = 0
+    while len(dates) < count and offset < count + 45:
+        ymd = (day - timedelta(days=offset)).strftime("%Y%m%d")
+        if _is_krx_business_date(ymd):
+            dates.append(ymd)
+        offset += 1
+    dates = sorted(dates)
+    if not dates:
+        dates = [end]
+    return dates, dates[0], dates[-1], normalized_period, warnings
+
+
+def _industry_flow_value(row: dict[str, Any], field_names: tuple[str, ...]) -> float | None:
+    return _first_number(*(row.get(name) for name in field_names))
+
+
+def _normalize_industry_flow_row(row: dict[str, Any], *, market: str, unit: str) -> dict[str, Any]:
+    values = {key: _industry_flow_value(row, fields) for key, _label, fields in INDUSTRY_FLOW_COLUMNS}
+    code = _first_text(row.get("inds_cd"), row.get("sector_code"), row.get("code"))
+    name = _first_text(row.get("inds_nm"), row.get("sector_name"), row.get("name"), code)
+    return {
+        "code": code,
+        "name": name,
+        "market": INDUSTRY_FLOW_MARKETS.get(market, {}).get("label", market.upper()),
+        "unit": unit,
+        "current": _first_number(row.get("cur_prc"), row.get("current")),
+        "change": _first_number(row.get("pred_pre"), row.get("change")),
+        "change_pct": _first_number(row.get("flu_rt"), row.get("change_pct")),
+        "trade_quantity": _first_number(row.get("trde_qty"), row.get("volume")),
+        "native_foreign": _first_number(row.get("native_trmt_frgnr_netprps")),
+        "values": values,
+        "raw": dict(row),
+    }
+
+
+def _merge_industry_flow_rows(target: dict[str, Any], row: dict[str, Any]) -> None:
+    target["days"] = int(target.get("days") or 0) + 1
+    target["dates"].append(row.get("date"))
+    for key, _label, _fields in INDUSTRY_FLOW_COLUMNS:
+        current = target["values"].get(key)
+        value = row["values"].get(key)
+        if value is None:
+            continue
+        target["values"][key] = (current or 0) + value
+    for key in ("current", "change", "change_pct", "trade_quantity", "native_foreign"):
+        if row.get(key) is not None:
+            target[key] = row.get(key)
+
+
+def _collect_industry_flow_rows(client: Any, *, market: str, unit: str, exchange: str, dates: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
+    try:
+        from .kr.kiwoom.collectors import call_market_tr
+    except ImportError:  # direct script execution
+        from kr.kiwoom.collectors import call_market_tr
+
+    market_body = INDUSTRY_FLOW_MARKETS[market]["body"]
+    unit_body = "1" if unit == "qty" else "0"
+    exchange_body = INDUSTRY_FLOW_EXCHANGES[exchange]["body"]
+    collected_at = ""
+    env = "unknown"
+    base_url = ""
+    source = "kiwoom"
+    warnings: list[str] = []
+    aggregated: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for index, base_dt in enumerate(dates):
+        if index > 0:
+            time.sleep(0.08)
+        body = {"mrkt_tp": market_body, "amt_qty_tp": unit_body, "base_dt": base_dt, "stex_tp": exchange_body}
+        try:
+            result = call_market_tr(client, "ka10051", body)
+        except Exception as exc:  # pragma: no cover - 실제 API/환경 의존
+            warnings.append(f"{INDUSTRY_FLOW_MARKETS[market]['label']} {base_dt} 조회 실패: {type(exc).__name__}: {exc}")
+            continue
+        collected_at = collected_at or result.collected_at
+        env = result.env or env
+        base_url = result.base_url or base_url
+        source = result.source or source
+        raw_rows = result.rows or result.data.get("inds_netprps") or []
+        if not raw_rows:
+            warnings.append(f"{INDUSTRY_FLOW_MARKETS[market]['label']} {base_dt} 업종 수급 데이터가 비어 있습니다.")
+            continue
+        for raw_row in raw_rows:
+            if not isinstance(raw_row, dict):
+                continue
+            normalized = _normalize_industry_flow_row(raw_row, market=market, unit=unit)
+            normalized["date"] = base_dt
+            key = (normalized["market"], normalized["code"] or normalized["name"])
+            if key not in aggregated:
+                aggregated[key] = {
+                    **{k: v for k, v in normalized.items() if k not in {"values", "raw", "date"}},
+                    "values": {item_key: 0 for item_key, _label, _fields in INDUSTRY_FLOW_COLUMNS},
+                    "days": 0,
+                    "dates": [],
+                }
+            _merge_industry_flow_rows(aggregated[key], normalized)
+
+    rows = list(aggregated.values())
+    rows.sort(key=lambda item: (0 if str(item.get("name") or "").startswith("종합") else 1, str(item.get("market") or ""), str(item.get("name") or "")))
+    meta = {"source": source, "env": env, "base_url": base_url, "collected_at": collected_at}
+    return rows, meta, warnings
+
+
+def build_industry_flow_payload(
+    market: Any = "kospi",
+    unit: Any = "amount",
+    exchange: Any = "unified",
+    period: Any = "1d",
+    start_date: Any = None,
+    end_date: Any = None,
+    *,
+    force_refresh: bool = False,
+    client: Any = None,
+) -> dict[str, Any]:
+    normalized_market = _normalize_industry_flow_market(market)
+    normalized_unit = _normalize_industry_flow_unit(unit)
+    normalized_exchange = _normalize_industry_flow_exchange(exchange)
+    dates, normalized_start, normalized_end, normalized_period, warnings = _industry_flow_dates(period, start_date, end_date)
+    markets = list(INDUSTRY_FLOW_MARKETS) if normalized_market == "all" else [normalized_market]
+    cache_key = json.dumps(
+        {
+            "market": normalized_market,
+            "unit": normalized_unit,
+            "exchange": normalized_exchange,
+            "dates": dates,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    use_cache = client is None
+    if use_cache and not force_refresh:
+        with _INDUSTRY_FLOW_LOCK:
+            cached = _INDUSTRY_FLOW_CACHE.get(cache_key)
+            if cached and time.time() - cached[0] <= INDUSTRY_FLOW_CACHE_TTL_SECONDS:
+                payload = json.loads(json.dumps(cached[1], ensure_ascii=False, default=_json_default))
+                payload["cache"] = {"hit": True, "ttl_seconds": INDUSTRY_FLOW_CACHE_TTL_SECONDS}
+                return payload
+
+    if client is None:
+        try:
+            from .kr.kiwoom.client import build_kiwoom_data_client
+        except ImportError:  # direct script execution
+            from kr.kiwoom.client import build_kiwoom_data_client
+        client = build_kiwoom_data_client()
+
+    rows: list[dict[str, Any]] = []
+    meta: dict[str, Any] = {"source": "kiwoom", "env": "unknown", "base_url": "", "collected_at": ""}
+    for market_key in markets:
+        market_rows, market_meta, market_warnings = _collect_industry_flow_rows(
+            client,
+            market=market_key,
+            unit=normalized_unit,
+            exchange=normalized_exchange,
+            dates=dates,
+        )
+        rows.extend(market_rows)
+        warnings.extend(market_warnings)
+        for key in ("source", "env", "base_url", "collected_at"):
+            if market_meta.get(key) and not meta.get(key):
+                meta[key] = market_meta[key]
+
+    total_rows = [row for row in rows if str(row.get("name") or "").startswith("종합")]
+    totals = {key: sum(float(row.get("values", {}).get(key) or 0) for row in total_rows) for key, _label, _fields in INDUSTRY_FLOW_COLUMNS}
+    payload = {
+        "ok": True,
+        "status": "ok" if rows else "empty",
+        "market": normalized_market,
+        "market_label": "전체" if normalized_market == "all" else INDUSTRY_FLOW_MARKETS[normalized_market]["label"],
+        "unit": normalized_unit,
+        "unit_label": "수량(천주)" if normalized_unit == "qty" else "금액(억원)",
+        "exchange": normalized_exchange,
+        "exchange_label": INDUSTRY_FLOW_EXCHANGES[normalized_exchange]["label"],
+        "period": normalized_period,
+        "start_date": normalized_start,
+        "end_date": normalized_end,
+        "dates": dates,
+        "business_days": len(dates),
+        "columns": [{"key": key, "label": label} for key, label, _fields in INDUSTRY_FLOW_COLUMNS],
+        "rows": rows,
+        "summary": {
+            "row_count": len(rows),
+            "market_count": len(markets),
+            "totals": totals,
+        },
+        "source": meta.get("source") or "kiwoom",
+        "source_environment": meta.get("env") or "unknown",
+        "base_url": meta.get("base_url") or "",
+        "collected_at": meta.get("collected_at") or datetime.now(KST).replace(microsecond=0).isoformat(),
+        "warnings": warnings,
+        "cache": {"hit": False, "ttl_seconds": INDUSTRY_FLOW_CACHE_TTL_SECONDS},
+    }
+    if use_cache:
+        with _INDUSTRY_FLOW_LOCK:
+            _INDUSTRY_FLOW_CACHE[cache_key] = (time.time(), json.loads(json.dumps(payload, ensure_ascii=False, default=_json_default)))
+    return payload
+
+
 def _supply_recent_retry_attempts() -> int:
     try:
         return max(1, min(4, int(os.environ.get("KR_STOCK_SUPPLY_RECENT_RETRIES") or "2")))
@@ -1518,7 +2064,7 @@ def build_supply_recent_payload(symbol: Any, *, days: Any = 14) -> dict[str, Any
     """UI에서 최근 2주 영업일 수급을 한 번에 확인한다."""
 
     clean_symbol = _clean_chart_symbol(symbol)
-    if not re.fullmatch(r"\d{6}", clean_symbol or ""):
+    if not re.fullmatch(r"[0-9A-Z]{6}", clean_symbol or ""):
         raise ValueError("6자리 종목코드가 필요합니다.")
     try:
         from .kr.kiwoom.client import build_kiwoom_data_client
@@ -1720,10 +2266,19 @@ _INTERNAL_LABEL_REPLACEMENTS = (
     (re.compile(r"\bfundamental_analyst\b"), "실적/품질"),
     (re.compile(r"\bbuy_watch\b"), "매수 후보 관찰"),
     (re.compile(r"\bnot_enough_data\b"), "자료 부족"),
-    (re.compile(r"\bpassed\s*=\s*false\b"), "조건 미충족"),
-    (re.compile(r"\bpassed\s*=\s*true\b"), "조건 충족"),
-    (re.compile(r"\bdaily_breakout\s*=\s*false\b"), "일봉 돌파 아님"),
-    (re.compile(r"\bdaily_breakout\s*=\s*true\b"), "일봉 돌파"),
+    (re.compile(r"\bsummary에서\s*"), "요약상 "),
+    (re.compile(r"\bsummary\b"), "요약"),
+    (re.compile(r"(?<![A-Za-z0-9_])breakout\s*=\s*false(?![A-Za-z0-9_])"), "돌파 조건 미충족"),
+    (re.compile(r"(?<![A-Za-z0-9_])breakout\s*=\s*true(?![A-Za-z0-9_])"), "돌파 조건 충족"),
+    (re.compile(r"(?<![A-Za-z0-9_])passed\s*=\s*false(?![A-Za-z0-9_])"), "조건 미충족"),
+    (re.compile(r"(?<![A-Za-z0-9_])passed\s*=\s*true(?![A-Za-z0-9_])"), "조건 충족"),
+    (re.compile(r"(?<![A-Za-z0-9_])daily_breakout\s*=\s*false(?![A-Za-z0-9_])"), "일봉 돌파 아님"),
+    (re.compile(r"(?<![A-Za-z0-9_])daily_breakout\s*=\s*true(?![A-Za-z0-9_])"), "일봉 돌파"),
+    (re.compile(r"\bprevious_high\b"), "이전 고점"),
+    (re.compile(r"\bprev_high\b"), "이전 고점"),
+    (re.compile(r"\bhigh\s+([0-9,]+원)을"), r"이전 고점 \1을"),
+    (re.compile(r"현재가\s+([0-9,]+원)은"), r"현재가는 \1으로"),
+    (re.compile(r"외국인프로그램"), "외국인·프로그램"),
     (re.compile(r"관계\s*=\s*medium"), "관계=보통"),
     (re.compile(r"관계\s*=\s*high"), "관계=높음"),
     (re.compile(r"관계\s*=\s*low"), "관계=낮음"),
@@ -1827,6 +2382,7 @@ def _clean_rule_rows(rows: Any) -> list[dict[str, Any]]:
             {
                 **row,
                 "group": _clean_display_text(row.get("group")) or _strategy_group_label(row.get("name"), row.get("category")),
+                "best_for": _clean_display_text(row.get("best_for")),
                 "good_reasons": _clean_display_list(row.get("good_reasons")),
                 "bad_or_missing_reasons": _clean_display_list(row.get("bad_or_missing_reasons")),
                 "entry": _clean_display_text(row.get("entry")) or "-",
@@ -1841,11 +2397,96 @@ def _clean_visible_markdown(markdown: Any) -> str:
     return _replace_internal_labels(_SOURCE_REF_RE.sub(" ", str(markdown or "")).strip())
 
 
+def _related_subject_code(raw: dict[str, Any], evidence: dict[str, Any], result: dict[str, Any]) -> str:
+    candidates: list[Any] = []
+    for source in (evidence, result, raw):
+        for key in ("symbol", "code", "stock_code", "ticker"):
+            candidates.append(source.get(key))
+    symbols = raw.get("symbols")
+    if isinstance(symbols, list):
+        candidates.extend(symbols)
+    for candidate in candidates:
+        code = _normalize_naver_stock_code(candidate)
+        if code:
+            return code
+    return ""
+
+
+def _related_subject_name(raw: dict[str, Any], evidence: dict[str, Any], result: dict[str, Any]) -> str:
+    for source in (evidence, result, raw):
+        text = _first_text(source.get("name"), source.get("stock_name"), source.get("company_name"))
+        if text:
+            return text
+    return _first_text(raw.get("query"), raw.get("request"))
+
+
+def _iter_theme_candidate_rows() -> Iterable[tuple[str, dict[str, Any]]]:
+    for row in HUKE_STOCKS:
+        if isinstance(row, dict):
+            yield str(row.get("theme") or ""), row
+    for theme, rows in HUKE_THEME_DETAIL_STOCKS.items():
+        for row in rows:
+            if isinstance(row, dict):
+                yield str(theme or row.get("theme") or ""), row
+    for item in (_load_krx_theme_universe().get("themes") or []):
+        if not isinstance(item, dict):
+            continue
+        theme = str(item.get("parent_theme") or item.get("name") or "")
+        for row in item.get("members") or []:
+            if isinstance(row, dict):
+                yield theme, row
+
+
+def _related_subject_theme(raw: dict[str, Any], evidence: dict[str, Any], result: dict[str, Any]) -> str:
+    code = _related_subject_code(raw, evidence, result)
+    theme_by_code = _terminal_theme_by_code()
+    if code and theme_by_code.get(code):
+        return theme_by_code[code]
+    name = _related_subject_name(raw, evidence, result).strip().lower()
+    if not name:
+        return ""
+    for theme, row in _iter_theme_candidate_rows():
+        row_name = str(row.get("name") or row.get("stock_name") or "").strip().lower()
+        row_code = _normalize_naver_stock_code(row.get("code"))
+        if (row_name and name in row_name) or (row_code and row_code == code):
+            return theme
+    return ""
+
+
+def _fallback_related_stocks(raw: dict[str, Any], evidence: dict[str, Any], result: dict[str, Any], *, limit: int = 6) -> list[dict[str, Any]]:
+    theme = _related_subject_theme(raw, evidence, result)
+    if not theme:
+        return []
+    subject_code = _related_subject_code(raw, evidence, result)
+    sectors = _huke_theme_sectors([dict(row) for row in HUKE_STOCKS])
+    theme_rows = _huke_theme_stock_map(sectors, [dict(row) for row in HUKE_STOCKS]).get(theme, [])
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in theme_rows:
+        code = _normalize_naver_stock_code(row.get("code"))
+        if not code or code == subject_code or code in seen:
+            continue
+        seen.add(code)
+        rows.append(
+            {
+                **dict(row),
+                "code": code,
+                "symbol": code,
+                "relationship": "same_theme",
+                "related_source": "same_theme_fallback",
+            }
+        )
+        if len(rows) >= limit:
+            break
+    return rows
+
+
 def project_ui_response(raw: dict[str, Any]) -> dict[str, Any]:
     engine, result = _agent_result(raw)
     decision = result.get("portfolio_decision") or {}
     risk = result.get("risk_review") or {}
     evidence = result.get("evidence") or {}
+    stock_header = build_stock_header(raw)
     supply_summary = build_supply_summary(evidence) if evidence else []
     chart_payload = build_chart_payload(evidence) if evidence else {}
     symbol_flow = evidence.get("symbol_flow") if isinstance(evidence.get("symbol_flow"), dict) else {}
@@ -1871,6 +2512,13 @@ def project_ui_response(raw: dict[str, Any]) -> dict[str, Any]:
     else:
         related_stocks = result.get("related_stocks") or related_context.get("items") or []
         related_stock_caveats = result.get("related_stock_caveats") or related_context.get("notes") or []
+    if not related_stocks:
+        related_stocks = _fallback_related_stocks(raw, evidence, result)
+    related_stocks = _enrich_related_stocks(related_stocks) if related_stocks else []
+
+    decision_summary = _clean_display_text(decision.get("summary") or decision.get("headline"))
+    fallback_summary = _clean_display_text(raw.get("summary"))
+    short_term_rule_summary = _clean_rule_rows(raw.get("short_term_rule_summary") or [])
 
     return {
         "agent": raw.get("agent"),
@@ -1881,19 +2529,30 @@ def project_ui_response(raw: dict[str, Any]) -> dict[str, Any]:
         "symbols": raw.get("symbols") or [],
         "name": evidence.get("name"),
         "as_of_date": as_of_date,
-        "stock_header": build_stock_header(raw),
+        "stock_header": stock_header,
         "decision": {
             "final_rating": decision.get("final_rating"),
             "final_action": decision.get("final_action"),
-            "summary": decision.get("summary") or decision.get("headline"),
+            "summary": decision_summary,
             "evidence": evidence_lines,
             "risks": risk_lines,
             "next_steps": next_steps,
             "risk_level": risk_level,
         },
+        "brief_summary": build_brief_summary(
+            stock_header=stock_header,
+            decision_summary=decision_summary,
+            fallback_summary=fallback_summary,
+            evidence_lines=_clean_display_list(evidence_lines),
+            risk_lines=_clean_display_list(risk_lines),
+            next_steps=_clean_display_list(next_steps),
+            supply_summary=supply_summary,
+            chart_payload=chart_payload,
+            rule_rows=short_term_rule_summary,
+        ),
         "supply_summary": supply_summary,
         "chart": chart_payload,
-        "short_term_rule_summary": _clean_rule_rows(raw.get("short_term_rule_summary") or []),
+        "short_term_rule_summary": short_term_rule_summary,
         "focus": raw.get("focus") or [],
         "markdown": _clean_visible_markdown(raw.get("markdown") or ""),
         "report_paths": raw.get("report_paths") or {},
@@ -1971,6 +2630,86 @@ def _prune_jobs(now: float | None = None) -> None:
         old_ids = [job_id for job_id, job in _JOBS.items() if now - float(job.get("updated_at") or now) > JOB_TTL_SECONDS]
         for job_id in old_ids:
             _JOBS.pop(job_id, None)
+            _JOB_CANCEL_HANDLES.pop(job_id, None)
+        if old_ids:
+            old_id_set = set(old_ids)
+            for client_id, active_job_id in list(_CLIENT_ACTIVE_JOBS.items()):
+                if active_job_id in old_id_set:
+                    _CLIENT_ACTIVE_JOBS.pop(client_id, None)
+
+
+def _client_analysis_session_id(value: Any) -> str:
+    text = re.sub(r"[^A-Za-z0-9_.:-]", "", str(value or "").strip())
+    return text[:96]
+
+
+def _client_analysis_run_id(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_client_analysis_start(client_id: str, run_id: int) -> tuple[str, bool]:
+    if not client_id or run_id <= 0:
+        return "", False
+    with _JOBS_LOCK:
+        latest_run_id = int(_CLIENT_LATEST_RUNS.get(client_id) or 0)
+        if run_id < latest_run_id:
+            return "", True
+        _CLIENT_LATEST_RUNS[client_id] = run_id
+        previous_job_id = _CLIENT_ACTIVE_JOBS.pop(client_id, "")
+    return previous_job_id, False
+
+
+def _client_analysis_is_stale(client_id: str, run_id: int) -> bool:
+    if not client_id or run_id <= 0:
+        return False
+    with _JOBS_LOCK:
+        return run_id < int(_CLIENT_LATEST_RUNS.get(client_id) or 0)
+
+
+def _set_client_active_job(client_id: str, run_id: int, job_id: str) -> bool:
+    if not client_id or run_id <= 0:
+        return True
+    with _JOBS_LOCK:
+        if run_id < int(_CLIENT_LATEST_RUNS.get(client_id) or 0):
+            return False
+        _CLIENT_ACTIVE_JOBS[client_id] = job_id
+    return True
+
+
+def _clear_client_active_job(job_id: str) -> None:
+    with _JOBS_LOCK:
+        for client_id, active_job_id in list(_CLIENT_ACTIVE_JOBS.items()):
+            if active_job_id == job_id:
+                _CLIENT_ACTIVE_JOBS.pop(client_id, None)
+
+
+def _stale_client_analysis_response() -> dict[str, Any]:
+    return {
+        "job_id": "",
+        "status": "canceled",
+        "message": "새 검색 요청으로 이전 요청을 중단했습니다.",
+        "partial": {
+            "is_partial": True,
+            "job_status": "canceled",
+            "summary": "새 검색 요청으로 중단됨",
+        },
+        "cancel_requested": True,
+    }
+
+
+def _register_job_cancel_handle(job_id: str, handle: Any) -> None:
+    if handle is None:
+        return
+    with _JOBS_LOCK:
+        _JOB_CANCEL_HANDLES[job_id] = handle
+
+
+def _unregister_job_cancel_handle(job_id: str) -> None:
+    with _JOBS_LOCK:
+        _JOB_CANCEL_HANDLES.pop(job_id, None)
 
 
 def _set_job(job_id: str, **updates: Any) -> None:
@@ -1997,6 +2736,7 @@ def cancel_ui_analysis_job(job_id: str) -> dict[str, Any] | None:
         return None
     _prune_jobs()
     now = time.time()
+    cancel_handle = None
     with _JOBS_LOCK:
         job = _JOBS.get(clean_job_id)
         if not job:
@@ -2019,13 +2759,43 @@ def cancel_ui_analysis_job(job_id: str) -> dict[str, Any] | None:
         )
         if isinstance(partial, dict):
             job["partial"] = partial
-        return dict(job)
+        cancel_handle = _JOB_CANCEL_HANDLES.get(clean_job_id)
+        for client_id, active_job_id in list(_CLIENT_ACTIVE_JOBS.items()):
+            if active_job_id == clean_job_id:
+                _CLIENT_ACTIVE_JOBS.pop(client_id, None)
+        canceled = dict(job)
+    if cancel_handle is not None and hasattr(cancel_handle, "cancel"):
+        cancel_handle.cancel()
+    return canceled
 
 
 def _job_cancel_requested(job_id: str) -> bool:
     with _JOBS_LOCK:
         job = _JOBS.get(job_id) or {}
         return bool(job.get("cancel_requested") or job.get("status") == "canceled")
+
+
+def _build_job_llm_client(job_id: str, request_payload: dict[str, Any], runtime_context: dict[str, Any]) -> Any | None:
+    existing = runtime_context.get("llm_client")
+    if existing is not None:
+        return existing
+    if str(request_payload.get("analysis_engine") or "").strip().lower() != "llm":
+        return None
+    try:
+        from kr_trading_agents_ext.llm_client import CodexCLIClient
+    except ImportError:
+        return None
+    llm_model = _normalize_llm_model(request_payload.get("llm_model") or request_payload.get("model") or runtime_context.get("llm_model"))
+    llm_reasoning_effort = _normalize_llm_reasoning_effort(
+        request_payload.get("llm_reasoning_effort")
+        or request_payload.get("reasoning_effort")
+        or runtime_context.get("llm_reasoning_effort")
+    )
+    return CodexCLIClient(
+        model=llm_model or None,
+        reasoning_effort=llm_reasoning_effort or None,
+        cancel_requested=lambda: _job_cancel_requested(job_id),
+    )
 
 
 def _evidence_to_plain(evidence: Any) -> dict[str, Any]:
@@ -2043,6 +2813,11 @@ def _run_analysis_job(job_id: str, prepared: dict[str, Any], runtime_context: di
         if _job_cancel_requested(job_id):
             return
         request_payload = dict(prepared["request_payload"])
+        runtime_context = dict(runtime_context)
+        job_llm_client = _build_job_llm_client(job_id, request_payload, runtime_context)
+        if job_llm_client is not None:
+            runtime_context["llm_client"] = job_llm_client
+            _register_job_cancel_handle(job_id, job_llm_client)
         symbols = list(prepared.get("symbols") or [])
         selected_mode = prepared.get("selected_mode")
         _set_job(job_id, status="collecting", message="원자료 수집 중", partial=_preview_response(prepared, status="collecting", message="원자료 수집 중"))
@@ -2117,14 +2892,28 @@ def _run_analysis_job(job_id: str, prepared: dict[str, Any], runtime_context: di
         if _job_cancel_requested(job_id):
             return
         _set_job(job_id, status="error", message=f"{type(exc).__name__}: {exc}", error=f"{type(exc).__name__}: {exc}")
+    finally:
+        _unregister_job_cancel_handle(job_id)
+        _clear_client_active_job(job_id)
 
 
 def start_ui_analysis_job(body: dict[str, Any], runtime_context: dict[str, Any] | None = None) -> dict[str, Any]:
     runtime_context = runtime_context or {}
+    client_id = _client_analysis_session_id(body.get("client_session_id"))
+    client_run_id = _client_analysis_run_id(body.get("client_run_id"))
+    previous_job_id, is_stale = _record_client_analysis_start(client_id, client_run_id)
+    if previous_job_id:
+        cancel_ui_analysis_job(previous_job_id)
+    if is_stale:
+        return _stale_client_analysis_response()
     prepared = _prepare_ui_request(body, runtime_context)
+    if _client_analysis_is_stale(client_id, client_run_id):
+        return _stale_client_analysis_response()
     job_id = uuid4().hex
     now = time.time()
     initial = _preview_response(prepared, status="queued", message="분석 대기 중")
+    if not _set_client_active_job(client_id, client_run_id, job_id):
+        return _stale_client_analysis_response()
     with _JOBS_LOCK:
         _JOBS[job_id] = {
             "job_id": job_id,
@@ -2132,6 +2921,8 @@ def start_ui_analysis_job(body: dict[str, Any], runtime_context: dict[str, Any] 
             "message": "분석 대기 중",
             "partial": initial,
             "cancel_requested": False,
+            "client_session_id": client_id,
+            "client_run_id": client_run_id,
             "created_at": now,
             "updated_at": now,
         }
@@ -2177,6 +2968,61 @@ HUKE_THEME_SECTORS: list[dict[str, Any]] = [
     {"name": "교육", "count": 2, "amount": 0.4, "pct": 0.19, "leader": "비상교육", "up": 50, "down": 0},
 ]
 
+HUKE_THEME_SECTOR_MERGE_TARGETS: dict[str, str] = {
+    # 타산업 교차병합 제거: 전자부품/PCB·기판/디스플레이/소프트웨어/보안/핀테크/가상자산/리테일테크/에너지는
+    # 부모 대테마로 흡수하지 않는다(아래 _HEATMAP_EXCLUDED_SECTORS로 대테마에서도 제외).
+    "AI/소프트웨어/보안": "AI",
+    "화장품": "소비재",
+    "전력기기/전선": "전력기기",
+    "지주/밸류업": "금융",
+    "수급랭킹": "기타",
+}
+
+# 겹치거나 저가치라 대테마에서 숨기는 섹터(데이터/유니버스는 보존, 히트맵·세부맵에만 비노출)
+_HEATMAP_EXCLUDED_SECTORS: frozenset[str] = frozenset({
+    "전자부품", "PCB/기판", "디스플레이", "소프트웨어", "보안",
+    "핀테크", "가상자산", "리테일테크", "에너지",
+    "철강/금속", "의료기기", "교육",
+})
+
+
+def _theme_sector_canonical_name(name: Any) -> str:
+    text = str(name or "").strip()
+    return HUKE_THEME_SECTOR_MERGE_TARGETS.get(text, text)
+
+
+def _theme_sector_member_names(name: Any) -> tuple[str, ...]:
+    canonical = _theme_sector_canonical_name(name)
+    names = [canonical]
+    for source_name, target_name in HUKE_THEME_SECTOR_MERGE_TARGETS.items():
+        if target_name == canonical and source_name not in names:
+            names.append(source_name)
+    return tuple(names)
+
+
+def _merge_huke_theme_sector_row(target: dict[str, Any], row: dict[str, Any]) -> None:
+    current_amount = float(_to_number(target.get("amount")) or 0)
+    next_amount = float(_to_number(row.get("amount")) or 0)
+    current_pct = float(_to_number(target.get("pct")) or 0)
+    next_pct = float(_to_number(row.get("pct")) or 0)
+    amount_total = current_amount + next_amount
+    if amount_total > 0:
+        target["pct"] = round(((current_pct * current_amount) + (next_pct * next_amount)) / amount_total, 2)
+    target["amount"] = round(amount_total, 1)
+    target["count"] = max(int(target.get("count") or 0), int(row.get("count") or 0))
+    target["up"] = max(0, int(target.get("up") or 0)) + max(0, int(row.get("up") or 0))
+    target["down"] = max(0, int(target.get("down") or 0)) + max(0, int(row.get("down") or 0))
+    target["leader"] = target.get("leader") or row.get("leader")
+    target["subtheme_count"] = int(target.get("subtheme_count") or 0) + int(row.get("subtheme_count") or 0)
+    merged = list(target.get("merged_themes") or [target.get("name")])
+    source_name = str(row.get("name") or "").strip()
+    if source_name and source_name not in merged:
+        merged.append(source_name)
+    target["merged_themes"] = merged
+    if row.get("source"):
+        target["source"] = f"{target.get('source') or 'sector'}:{row.get('source')}"
+
+
 HUKE_STOCKS: list[dict[str, Any]] = [
     {"code": "000660", "name": "SK하이닉스", "theme": "반도체", "price": 2363000, "change": 30000, "pct": 1.29, "foreign": -11610123, "trend": -2110876, "streak": -17, "score": 100},
     {"code": "001440", "name": "대한전선", "theme": "전력기기", "price": 125500, "change": -2800, "pct": -2.18, "foreign": 249769, "trend": 41195, "streak": 20, "score": 100},
@@ -2220,8 +3066,9 @@ HUKE_PREFERRED_PAIRS: list[dict[str, Any]] = [
     {"common_code": "011170", "common_name": "롯데케미칼", "preferred_code": "011175", "preferred_name": "롯데케미칼우", "market": "KOSPI", "common_price": 78300, "preferred_price": 49600, "average_gap_pct": 34.10, "trading_value": 2.0, "same_days": 96, "quality": "good", "grade": "B", "notes": []},
     {"common_code": "003620", "common_name": "KG모빌리티", "preferred_code": "00362K", "preferred_name": "KG모빌리티우", "market": "KOSPI", "common_price": 7120, "preferred_price": 4240, "average_gap_pct": 36.60, "trading_value": 0.22, "same_days": 28, "quality": "missing", "grade": "D", "notes": ["동일 거래일 부족", "거래대금 부족"]},
     {"common_code": "032350", "common_name": "롯데관광개발", "preferred_code": "03235K", "preferred_name": "롯데관광개발우", "market": "KOSPI", "common_price": 9250, "preferred_price": 5980, "average_gap_pct": 32.20, "trading_value": 0.18, "same_days": 21, "quality": "missing", "grade": "D", "notes": ["데이터 부족"]},
-    {"common_code": "950220", "common_name": "네오이뮨텍", "preferred_code": "95022K", "preferred_name": "네오이뮨텍우", "market": "KOSDAQ", "common_price": 2690, "preferred_price": 1890, "average_gap_pct": 24.0, "trading_value": 0.09, "same_days": 13, "quality": "missing", "grade": "D", "notes": ["데이터 부족"]},
-    {"common_code": "950140", "common_name": "잉글우드랩", "preferred_code": "95014K", "preferred_name": "잉글우드랩우", "market": "KOSDAQ", "common_price": 12200, "preferred_price": 8420, "average_gap_pct": 27.50, "trading_value": 0.31, "same_days": 30, "quality": "watch", "grade": "C", "notes": ["거래대금 부족"]},
+    {"common_code": "034810", "common_name": "해성산업", "preferred_code": "03481K", "preferred_name": "해성산업1우", "market": "KOSDAQ", "common_price": 6500, "preferred_price": 6060, "average_gap_pct": 6.77, "trading_value": 0.06, "same_days": 30, "quality": "watch", "grade": "C", "notes": ["거래대금 부족"]},
+    {"common_code": "021040", "common_name": "대호특수강", "preferred_code": "021045", "preferred_name": "대호특수강우", "market": "KOSDAQ", "common_price": 1004, "preferred_price": 2595, "average_gap_pct": -158.47, "trading_value": 0.01, "same_days": 30, "quality": "watch", "grade": "C", "notes": ["거래대금 부족"]},
+    {"common_code": "032680", "common_name": "소프트센", "preferred_code": "032685", "preferred_name": "소프트센우", "market": "KOSDAQ", "common_price": 919, "preferred_price": 23000, "average_gap_pct": -2402.72, "trading_value": 0.25, "same_days": 30, "quality": "watch", "grade": "C", "notes": ["거래대금 부족"]},
 ]
 
 
@@ -2229,7 +3076,6 @@ HUKE_THEME_DETAIL_STOCKS: dict[str, list[dict[str, Any]]] = {
     "반도체": [
         {"code": "005930", "name": "삼성전자", "price": 362500, "pct": 10.88, "amount": 310.1},
         {"code": "000660", "name": "SK하이닉스", "price": 2363000, "pct": 1.29, "amount": 292.4},
-        {"code": "009150", "name": "삼성전기", "price": 125500, "pct": -4.84, "amount": 88.4},
         {"code": "042700", "name": "한미반도체", "price": 127900, "pct": 6.12, "amount": 73.9},
         {"code": "000990", "name": "DB하이텍", "price": 53400, "pct": 2.04, "amount": 38.6},
         {"code": "403870", "name": "HPSP", "price": 42100, "pct": -1.31, "amount": 31.5},
@@ -2415,14 +3261,528 @@ def _huke_known_stock_values() -> dict[str, dict[str, Any]]:
     return values
 
 
+def _round_naver_eok_amount(value: float) -> float:
+    return round(value, 2) if abs(value) < 1 else round(value, 1)
+
+
+def _parse_naver_eok_value(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    text = str(value).strip().replace(",", "")
+    if not text or text in {"-", "N/A"}:
+        return None
+    sign = -1 if text.startswith("-") else 1
+    text = text.lstrip("+-").strip()
+    if "백만" in text:
+        number = _to_number(text.split("백만", 1)[0])
+        return _round_naver_eok_amount(sign * number / 100) if number is not None else None
+    total = 0.0
+    found_unit = False
+    jo_match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*조", text)
+    if jo_match:
+        total += float(jo_match.group(1)) * 10000
+        found_unit = True
+    eok_match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*억", text)
+    if eok_match:
+        total += float(eok_match.group(1))
+        found_unit = True
+    if found_unit:
+        return _round_naver_eok_amount(sign * total)
+    number = _to_number(text)
+    if number is None:
+        return None
+    return _round_naver_eok_amount(sign * number / 100_000_000)
+
+
+def _naver_stock_api_json(url: str) -> Any:
+    req = Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": NAVER_STOCK_QUOTE_USER_AGENT,
+        },
+    )
+    with urlopen(req, timeout=NAVER_STOCK_QUOTE_TIMEOUT_SECONDS) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _naver_total_info_map(payload: dict[str, Any]) -> dict[str, Any]:
+    infos = payload.get("totalInfos") if isinstance(payload, dict) else []
+    result: dict[str, Any] = {}
+    for item in infos or []:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code") or "")
+        if code:
+            result[code] = item.get("value")
+    return result
+
+
+def _normalize_naver_stock_code(code: Any) -> str:
+    clean_code = str(code or "").strip().upper()
+    return clean_code if NAVER_STOCK_CODE_PATTERN.fullmatch(clean_code) else ""
+
+
+def _fetch_naver_stock_quote_uncached(code: str) -> dict[str, Any] | None:
+    clean_code = _normalize_naver_stock_code(code)
+    if not clean_code:
+        return None
+    basic_payload = _naver_stock_api_json(f"https://m.stock.naver.com/api/stock/{clean_code}/basic")
+    integration_payload = _naver_stock_api_json(f"https://m.stock.naver.com/api/stock/{clean_code}/integration")
+    info_map = _naver_total_info_map(integration_payload if isinstance(integration_payload, dict) else {})
+    price = _first_price_number(basic_payload.get("closePrice") if isinstance(basic_payload, dict) else None, info_map.get("lastClosePrice"))
+    pct = _first_number(basic_payload.get("fluctuationsRatio") if isinstance(basic_payload, dict) else None)
+    volume = _first_number(info_map.get("accumulatedTradingVolume"))
+    amount = _parse_naver_eok_value(info_map.get("accumulatedTradingValue"))
+    market_cap = _parse_naver_eok_value(info_map.get("marketValue"))
+    amount_estimated = False
+    if amount is None and price is not None and volume is not None:
+        amount = _round_naver_eok_amount(price * volume / 100_000_000)
+        amount_estimated = True
+    if price is None and pct is None and amount is None:
+        return None
+    return {
+        "code": clean_code,
+        "name": integration_payload.get("stockName") if isinstance(integration_payload, dict) else None,
+        "price": int(price) if price is not None and float(price).is_integer() else price,
+        "pct": round(pct, 2) if pct is not None else None,
+        "amount": _round_naver_eok_amount(amount) if amount is not None else None,
+        "marketCap": _round_naver_eok_amount(market_cap) if market_cap is not None else None,
+        "volume": int(volume) if volume is not None else None,
+        "quote_status": "verified",
+        "quote_source": "naver_mobile_stock",
+        "quote_amount_estimated": amount_estimated,
+        "quote_date": str((basic_payload.get("localTradedAt") if isinstance(basic_payload, dict) else "") or "")[:10],
+        "quote_time": basic_payload.get("localTradedAt") if isinstance(basic_payload, dict) else None,
+        "quote_market_status": basic_payload.get("marketStatus") if isinstance(basic_payload, dict) else None,
+        "quote_delay_time": basic_payload.get("delayTime") if isinstance(basic_payload, dict) else None,
+        "quote_delay_name": basic_payload.get("delayTimeName") if isinstance(basic_payload, dict) else None,
+        "collected_at": datetime.now(KST).replace(microsecond=0).isoformat(),
+    }
+
+
+def _fetch_naver_stock_quote(code: str, *, force_refresh: bool = False) -> dict[str, Any] | None:
+    clean_code = _normalize_naver_stock_code(code)
+    if not clean_code:
+        return None
+    now = time.time()
+    if not force_refresh:
+        with _NAVER_STOCK_QUOTE_LOCK:
+            cached = _NAVER_STOCK_QUOTE_CACHE.get(clean_code)
+            if cached and now - cached[0] < NAVER_STOCK_QUOTE_TTL_SECONDS:
+                return dict(cached[1]) if isinstance(cached[1], dict) else None
+    try:
+        quote = _fetch_naver_stock_quote_uncached(clean_code)
+    except Exception:
+        quote = None
+    with _NAVER_STOCK_QUOTE_LOCK:
+        _NAVER_STOCK_QUOTE_CACHE[clean_code] = (now, dict(quote) if isinstance(quote, dict) else None)
+    return quote
+
+
+# --- 토스증권 Open API (시세 보강: 현재가/시총 벌크) ---------------------------
+_TOSS_TOKEN_CACHE: dict[str, Any] = {"token": "", "expires_at": 0.0}
+_TOSS_TOKEN_LOCK = threading.RLock()
+_TOSS_OVERLAY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_TOSS_OVERLAY_TTL_SECONDS = 300
+_TOSS_DISABLED_UNTIL: dict[str, float] = {"ts": 0.0}
+# 등락률/거래대금은 종목별 candles 호출이 필요 → 10req/s 한도에 맞춰 스로틀.
+_TOSS_CANDLE_LOCK = threading.Lock()
+_TOSS_CANDLE_LAST: dict[str, float] = {"ts": 0.0}
+_TOSS_CANDLE_MIN_INTERVAL = 0.12
+
+
+def _toss_env() -> dict[str, str]:
+    path = os.environ.get("TOSS_ENV_FILE") or str(Path(__file__).resolve().parents[1] / "config" / "toss.env")
+    env: dict[str, str] = {}
+    try:
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            env[key.strip()] = value.strip()
+    except Exception:
+        return {}
+    return env
+
+
+def _toss_base() -> str:
+    return (_toss_env().get("TOSS_OPEN_API_BASE_URL") or "https://openapi.tossinvest.com").rstrip("/")
+
+
+def _toss_token() -> str:
+    now = time.time()
+    with _TOSS_TOKEN_LOCK:
+        if _TOSS_TOKEN_CACHE["token"] and float(_TOSS_TOKEN_CACHE["expires_at"]) - now > 60:
+            return str(_TOSS_TOKEN_CACHE["token"])
+    env = _toss_env()
+    cid = env.get("TOSS_OPEN_API_CLIENT_ID", "")
+    sec = env.get("TOSS_OPEN_API_CLIENT_SECRET", "")
+    if not cid or not sec:
+        return ""
+    try:
+        data = urlencode({"grant_type": "client_credentials", "client_id": cid, "client_secret": sec}).encode()
+        req = Request(_toss_base() + "/oauth2/token", data=data, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        with urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        token = str(payload.get("access_token") or "")
+        ttl = float(_to_number(payload.get("expires_in")) or 0)
+        with _TOSS_TOKEN_LOCK:
+            _TOSS_TOKEN_CACHE["token"] = token
+            _TOSS_TOKEN_CACHE["expires_at"] = now + max(60.0, ttl - 120.0)
+        return token
+    except Exception:  # pragma: no cover - 자격증명/네트워크 의존
+        return ""
+
+
+def _toss_get_json(path: str, token: str) -> Any:
+    req = Request(_toss_base() + path, headers={"Authorization": "Bearer " + token})
+    with urlopen(req, timeout=12) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _toss_candle_throttle() -> None:
+    with _TOSS_CANDLE_LOCK:
+        wait = _TOSS_CANDLE_MIN_INTERVAL - (time.time() - _TOSS_CANDLE_LAST["ts"])
+        if wait > 0:
+            time.sleep(wait)
+        _TOSS_CANDLE_LAST["ts"] = time.time()
+
+
+def _toss_candle_change(code: str, token: str) -> dict[str, Any] | None:
+    """토스 일봉 2개로 등락률(종가 대비)·거래대금(대표가×거래량, 억) 근사치를 만든다."""
+    for attempt in range(3):
+        try:
+            _toss_candle_throttle()
+            data = _toss_get_json("/api/v1/candles?symbol=" + code + "&interval=1d&count=2", token)
+            # 응답 형태가 {"result": {"candles": [...]}} 또는 {"candles": [...]} 등으로 올 수 있어 견고하게 파싱.
+            result = data.get("result") if isinstance(data, dict) else None
+            if isinstance(result, dict):
+                candles = result.get("candles")
+            elif isinstance(result, list):
+                candles = result
+            else:
+                candles = data.get("candles") if isinstance(data, dict) else None
+            if not isinstance(candles, list) or len(candles) < 2:
+                return None
+            rows = sorted(candles, key=lambda c: str(c.get("timestamp") or ""))
+            latest, prev = rows[-1], rows[-2]
+            close = _to_number(latest.get("closePrice"))
+            prev_close = _to_number(prev.get("closePrice"))
+            volume = _to_number(latest.get("volume"))
+            high = _to_number(latest.get("highPrice"))
+            low = _to_number(latest.get("lowPrice"))
+            out: dict[str, Any] = {}
+            if prev_close not in (None, 0):
+                out["prev_close"] = prev_close  # 오버레이에서 표시가격(lastPrice) 대비 등락률 재계산용
+            if close is not None and prev_close not in (None, 0):
+                out["pct"] = round((close - prev_close) / prev_close * 100, 2)
+            if close is not None and volume:
+                typical = (high + low + close) / 3 if (high is not None and low is not None) else close
+                out["amount"] = round(typical * volume / 100_000_000, 1)  # 거래대금(억) 근사
+            return out or None
+        except Exception as exc:  # pragma: no cover - 네트워크/레이트리밋 의존
+            if getattr(exc, "code", None) == 429 and attempt < 2:
+                headers = getattr(exc, "headers", None)
+                retry_after = headers.get("Retry-After") if hasattr(headers, "get") else None
+                try:
+                    delay = float(retry_after) if retry_after is not None else 0.0
+                except (TypeError, ValueError):
+                    delay = 0.0
+                time.sleep(max(delay, 0.4 * (attempt + 1)))
+                continue
+            return None
+    return None
+
+
+def _fetch_toss_price_marketcap(codes: list[str], *, with_candles: bool = True) -> dict[str, dict[str, Any]]:
+    """토스로 현재가/시총(벌크) + (with_candles면) 등락률/거래대금(종목별 candles)을 받는다.
+    토스 candles 엔드포인트는 종목당 ~1s + 8워커/스로틀 한계라 48종목이면 ~10s로 매우 느리다.
+    테마맵은 with_candles=False로 벌크(현재가/시총)만 빠르게 받고, 등락률/거래대금은 네이버 폴백(병렬)으로 채운다."""
+    now = time.time()
+    if now < _TOSS_DISABLED_UNTIL["ts"]:
+        return {}
+    valid = [str(c) for c in codes if re.fullmatch(r"\d{6}", str(c or ""))]
+    out: dict[str, dict[str, Any]] = {}
+    pending: list[str] = []
+    for code in valid:
+        cached = _TOSS_OVERLAY_CACHE.get(code)
+        if cached and now - cached[0] < _TOSS_OVERLAY_TTL_SECONDS:
+            out[code] = cached[1]
+        elif code not in pending:
+            pending.append(code)
+    if not pending:
+        return out
+    token = _toss_token()
+    if not token:
+        _TOSS_DISABLED_UNTIL["ts"] = now + 60
+        return out
+    try:
+        for i in range(0, len(pending), 200):
+            chunk = pending[i:i + 200]
+            syms = ",".join(chunk)
+            prices = _toss_get_json("/api/v1/prices?symbols=" + syms, token)
+            stocks = _toss_get_json("/api/v1/stocks?symbols=" + syms, token)
+            price_by = {str(r.get("symbol")): _to_number(r.get("lastPrice")) for r in (prices.get("result") or []) if isinstance(r, dict)}
+            shares_by = {str(r.get("symbol")): _to_number(r.get("sharesOutstanding")) for r in (stocks.get("result") or []) if isinstance(r, dict)}
+            entries: dict[str, dict[str, Any]] = {}
+            for code in chunk:
+                price = price_by.get(code)
+                if price is None or price <= 0:
+                    continue
+                entry: dict[str, Any] = {
+                    "price": int(price) if float(price).is_integer() else price,
+                    "quote_source": "toss_open_api",
+                }
+                shares = shares_by.get(code)
+                if shares and shares > 0:
+                    entry["marketCap"] = round(price * shares / 100_000_000, 1)
+                entries[code] = entry
+            # 등락률/거래대금은 종목별 candles로 보강(스로틀·병렬). 실패하면 그 필드만 비고 네이버가 폴백.
+            cand_codes = list(entries.keys()) if with_candles else []
+            if cand_codes:
+                worker_count = max(1, min(8, len(cand_codes)))
+                with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                    for code, change in zip(cand_codes, executor.map(lambda c: _toss_candle_change(c, token), cand_codes)):
+                        if isinstance(change, dict):
+                            # 등락률은 표시가격(lastPrice) 대비 전일종가로 재계산 → price와 일치. 없으면 캔들 pct 사용.
+                            prev_close = change.get("prev_close")
+                            entry_price = entries[code].get("price")
+                            if prev_close not in (None, 0) and entry_price not in (None, ""):
+                                entries[code]["pct"] = round((float(entry_price) - float(prev_close)) / float(prev_close) * 100, 2)
+                            elif change.get("pct") is not None:
+                                entries[code]["pct"] = change["pct"]
+                            if change.get("amount") is not None:
+                                entries[code]["amount"] = change["amount"]
+                                entries[code]["amount_estimated"] = True
+            for code, entry in entries.items():
+                _TOSS_OVERLAY_CACHE[code] = (now, entry)
+                out[code] = entry
+    except Exception:  # pragma: no cover - 자격증명/네트워크 의존
+        _TOSS_DISABLED_UNTIL["ts"] = now + 60
+    return out
+
+
+def _enrich_theme_rows_with_quotes(
+    rows: list[dict[str, Any]],
+    *,
+    fetcher: Any = None,
+    max_workers: int = 10,
+    force_refresh: bool = False,
+) -> list[dict[str, Any]]:
+    fetch_quote = fetcher or (lambda code: _fetch_naver_stock_quote(code, force_refresh=force_refresh))
+    codes = []
+    seen: set[str] = set()
+    for row in rows:
+        code = _normalize_naver_stock_code(row.get("code"))
+        if code and code not in seen:
+            seen.add(code)
+            codes.append(code)
+    use_toss = fetcher is None
+    # 1) 토스 우선(현재가/시총=벌크, 등락률/거래대금=candles). 커스텀 fetcher(테스트/배치)면 건너뜀.
+    toss_overlay: dict[str, dict[str, Any]] = {}
+    if use_toss and codes:
+        # 토스는 현재가/시총(벌크)만 빠르게. 등락률/거래대금은 아래 네이버 폴백(병렬)이 채운다 → 느린 candles 회피.
+        toss_overlay = _fetch_toss_price_marketcap(codes, with_candles=False)
+
+    def _toss_full(code: str) -> bool:
+        entry = toss_overlay.get(code)
+        return bool(entry and entry.get("price") not in (None, "") and entry.get("pct") is not None)
+
+    # 2) 네이버는 폴백: 토스가 현재가+등락률까지 못 채운 종목만 조회(이중 호출 방지 = 일원화).
+    naver_codes = codes if not use_toss else [code for code in codes if not _toss_full(code)]
+    quotes: dict[str, dict[str, Any]] = {}
+    if naver_codes:
+        worker_count = max(1, min(max_workers, len(naver_codes)))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            for code, quote in zip(naver_codes, executor.map(fetch_quote, naver_codes)):
+                if isinstance(quote, dict):
+                    quotes[code] = quote
+    enriched: list[dict[str, Any]] = []
+    for row in rows:
+        next_row = dict(row)
+        code = _normalize_naver_stock_code(next_row.get("code"))
+        quote = quotes.get(code)
+        if quote:
+            for key in ("name", "price", "pct", "amount", "volume", "marketCap"):
+                if quote.get(key) not in (None, ""):
+                    next_row[key] = quote.get(key)
+            next_row["quote_status"] = "verified"
+            next_row["quote_source"] = quote.get("quote_source") or "naver_mobile_stock"
+            next_row["quote_date"] = quote.get("quote_date")
+            next_row["quote_time"] = quote.get("quote_time")
+            next_row["quote_market_status"] = quote.get("quote_market_status")
+            next_row["quote_delay_time"] = quote.get("quote_delay_time")
+            next_row["quote_delay_name"] = quote.get("quote_delay_name")
+            next_row["quote_amount_estimated"] = bool(quote.get("quote_amount_estimated"))
+            next_row["quote_collected_at"] = quote.get("collected_at")
+        elif not toss_overlay.get(code):
+            next_row["quote_status"] = "unavailable" if next_row.get("quote_status") == "needs_quote" else next_row.get("quote_status", "unavailable")
+        # 3) 토스 값으로 덮어쓴다(현재가/시총/등락률/거래대금). 빠진 필드는 네이버 폴백값이 남는다.
+        toss = toss_overlay.get(code)
+        if toss:
+            if toss.get("price") not in (None, ""):
+                next_row["price"] = toss["price"]
+            if toss.get("marketCap") not in (None, ""):
+                next_row["marketCap"] = toss["marketCap"]
+            if toss.get("pct") is not None:
+                next_row["pct"] = toss["pct"]
+            if toss.get("amount") is not None:
+                next_row["amount"] = toss["amount"]
+                next_row["quote_amount_estimated"] = True
+            next_row["quote_status"] = "verified"  # 토스 실시세로 인정
+            next_row["price_source"] = "toss_open_api"
+            if toss.get("pct") is not None:
+                next_row["quote_source"] = "toss_open_api"  # 등락률까지 토스면 완전 일원화
+        enriched.append(next_row)
+    return enriched
+
+
+def _related_stock_code(row: dict[str, Any]) -> str:
+    return _normalize_naver_stock_code(_first_text(row.get("symbol"), row.get("code")))
+
+
+def _related_stock_supply_source(row: dict[str, Any]) -> dict[str, Any]:
+    source = dict(row)
+    for key in ("supply", "flow", "flow_snapshot", "symbol_flow"):
+        nested = row.get(key)
+        if isinstance(nested, dict):
+            source.update(nested)
+    return source
+
+
+def _related_stock_supply_summary(row: dict[str, Any]) -> list[dict[str, Any]]:
+    source = _related_stock_supply_source(row)
+    price = _first_price_number(source.get("price"), source.get("current_price"), source.get("closePrice"))
+    investor_amount_unit = str(source.get("investor_amount_unit") or source.get("amount_unit") or "won")
+    items = [
+        _supply_item(
+            "프로그램",
+            _first_number(
+                source.get("program_net_buy_qty"),
+                source.get("program_net_buy_quantity"),
+                source.get("program_net_buy"),
+                source.get("program"),
+            ),
+            amount=_first_number(source.get("program_net_buy_amt"), source.get("program_net_buy_amount")),
+            amount_unit=str(source.get("program_net_buy_amt_unit") or source.get("program_amount_unit") or investor_amount_unit),
+            estimate_price=price,
+            time=source.get("program_time"),
+            zero_is_missing=True,
+        ),
+        _supply_item(
+            "외국인",
+            _first_number(
+                source.get("foreign_net_buy_qty"),
+                source.get("foreign_net_buy_quantity"),
+                source.get("foreign_net_buy"),
+                source.get("foreignerPureBuyQuant"),
+                source.get("foreign"),
+            ),
+            amount=_first_number(source.get("foreign_net_buy_amt"), source.get("foreign_net_buy_amount")),
+            amount_unit=str(source.get("foreign_net_buy_amt_unit") or investor_amount_unit),
+            estimate_price=price,
+            zero_is_missing=True,
+        ),
+        _supply_item(
+            "기관",
+            _first_number(
+                source.get("institution_net_buy_qty"),
+                source.get("institution_net_buy_quantity"),
+                source.get("institution_net_buy"),
+                source.get("organPureBuyQuant"),
+                source.get("institution"),
+            ),
+            amount=_first_number(source.get("institution_net_buy_amt"), source.get("institution_net_buy_amount")),
+            amount_unit=str(source.get("institution_net_buy_amt_unit") or investor_amount_unit),
+            estimate_price=price,
+            zero_is_missing=True,
+        ),
+        _supply_item(
+            "개인",
+            _first_number(
+                source.get("individual_net_buy_qty"),
+                source.get("individual_net_buy_quantity"),
+                source.get("individual_net_buy"),
+                source.get("individualPureBuyQuant"),
+                source.get("individual"),
+            ),
+            amount=_first_number(source.get("individual_net_buy_amt"), source.get("individual_net_buy_amount")),
+            amount_unit=str(source.get("individual_net_buy_amt_unit") or investor_amount_unit),
+            estimate_price=price,
+            zero_is_missing=True,
+        ),
+    ]
+    return [item for item in items if item.get("qty") is not None or item.get("amount") is not None]
+
+
+def _enrich_related_stocks(rows: list[dict[str, Any]], *, fetcher: Any = None, max_workers: int = 8) -> list[dict[str, Any]]:
+    source_rows = [dict(row) for row in rows if isinstance(row, dict)]
+    if not source_rows:
+        return []
+    codes: list[str] = []
+    seen: set[str] = set()
+    for row in source_rows[:12]:
+        code = _related_stock_code(row)
+        if code and code not in seen:
+            seen.add(code)
+            codes.append(code)
+
+    quotes: dict[str, dict[str, Any]] = {}
+    fetch_quote = fetcher or _fetch_naver_stock_quote
+    if codes and fetch_quote:
+        worker_count = max(1, min(max_workers, len(codes)))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            for code, quote in zip(codes, executor.map(fetch_quote, codes)):
+                if isinstance(quote, dict):
+                    quotes[code] = quote
+
+    known_values = _huke_known_stock_values()
+    enriched: list[dict[str, Any]] = []
+    for row in source_rows:
+        next_row = dict(row)
+        code = _related_stock_code(next_row)
+        if code:
+            next_row.setdefault("code", code)
+            next_row.setdefault("symbol", code)
+        known = known_values.get(code) or {}
+        for key in ("name", "price", "pct", "amount"):
+            if next_row.get(key) in (None, "") and known.get(key) not in (None, ""):
+                next_row[key] = known.get(key)
+        quote = quotes.get(code) or {}
+        if quote:
+            for key in ("name", "price", "pct", "amount", "volume", "marketCap"):
+                if quote.get(key) not in (None, ""):
+                    next_row[key] = quote.get(key)
+            next_row["quote_status"] = quote.get("quote_status") or "verified"
+            next_row["quote_source"] = quote.get("quote_source") or "naver_mobile_stock"
+            next_row["quote_date"] = quote.get("quote_date")
+            next_row["quote_time"] = quote.get("quote_time")
+            next_row["quote_amount_estimated"] = bool(quote.get("quote_amount_estimated"))
+        elif known and not next_row.get("quote_status"):
+            next_row["quote_status"] = "seed"
+        if not isinstance(next_row.get("supply_summary"), list):
+            next_row["supply_summary"] = _related_stock_supply_summary(next_row)
+        enriched.append(next_row)
+    return enriched
+
+
 def _theme_universe_rows_for(theme: str, *, sector_amount: float = 1.0, sector_pct: float = 0) -> list[dict[str, Any]]:
     data = _load_krx_theme_universe()
     known_by_code = _huke_known_stock_values()
+    canonical_theme = _theme_sector_canonical_name(theme)
+    merge_aliases = canonical_theme == theme
+    theme_members = set(_theme_sector_member_names(theme)) if merge_aliases else {theme}
     rows: list[dict[str, Any]] = []
     for theme_idx, item in enumerate(data.get("themes") or []):
         if not isinstance(item, dict):
             continue
-        if theme not in _theme_universe_buckets(item.get("name"), item.get("parent_theme")):
+        buckets = _theme_universe_buckets(item.get("name"), item.get("parent_theme"))
+        canonical_buckets = {_theme_sector_canonical_name(bucket) for bucket in buckets} if merge_aliases else set()
+        if merge_aliases and theme not in canonical_buckets and not theme_members.intersection(buckets):
+            continue
+        if not merge_aliases and theme not in buckets:
             continue
         subtheme = str(item.get("name") or "")
         members = item.get("members") if isinstance(item.get("members"), list) else []
@@ -2434,14 +3794,11 @@ def _theme_universe_rows_for(theme: str, *, sector_amount: float = 1.0, sector_p
             if not code or not name:
                 continue
             rank = len(rows)
-            amount_factor = 0.18 if theme == subtheme else 0.035
-            amount = round(max(0.2, float(sector_amount or 1) * amount_factor * max(0.22, 1 - rank / 90)), 1)
             known = known_by_code.get(code) or {}
             known_amount = _to_number(known.get("amount"))
             known_price = _to_number(known.get("price"))
             known_pct = _to_number(known.get("pct"))
-            if known_amount is not None:
-                amount = max(amount, round(known_amount, 1))
+            has_known_quote = any(value is not None for value in (known_amount, known_price, known_pct))
             rows.append(
                 {
                     "code": code,
@@ -2449,10 +3806,11 @@ def _theme_universe_rows_for(theme: str, *, sector_amount: float = 1.0, sector_p
                     "theme": theme,
                     "subtheme": subtheme,
                     "price": known_price,
-                    "pct": known_pct if known_pct is not None else sector_pct,
-                    "amount": amount,
+                    "pct": known_pct,
+                    "amount": round(known_amount, 1) if known_amount is not None else None,
                     "score": known.get("score") or max(55, 76 - min(18, theme_idx) + max(0, 8 - member_idx)),
                     "source": "krx_theme_universe",
+                    "quote_status": "seed" if has_known_quote else "needs_quote",
                 }
             )
     return rows
@@ -2460,12 +3818,17 @@ def _theme_universe_rows_for(theme: str, *, sector_amount: float = 1.0, sector_p
 
 def _theme_universe_sector_base_name(theme_name: Any, parent_theme: Any, base_names: set[str]) -> str:
     parent = str(parent_theme or "")
-    if parent in base_names:
-        return parent
+    canonical_parent = _theme_sector_canonical_name(parent)
+    if canonical_parent in base_names:
+        return canonical_parent
     name = str(theme_name or "")
+    canonical_name = _theme_sector_canonical_name(name)
+    if canonical_name in base_names:
+        return canonical_name
     for bucket in _theme_universe_buckets(name, parent):
-        if bucket in base_names and bucket != name:
-            return bucket
+        canonical_bucket = _theme_sector_canonical_name(bucket)
+        if canonical_bucket in base_names and canonical_bucket != name:
+            return canonical_bucket
     return ""
 
 
@@ -2536,13 +3899,19 @@ def _huke_theme_universe_sector_rows() -> list[dict[str, Any]]:
 def _huke_theme_sectors(stocks: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     sector_by_name: dict[str, dict[str, Any]] = {}
     for order, row in enumerate(HUKE_THEME_SECTORS):
-        name = str(row.get("name") or "")
+        raw_name = str(row.get("name") or "")
+        name = _theme_sector_canonical_name(raw_name)
         if name:
-            sector_by_name[name] = {"order": order, "source": "seed", **dict(row)}
+            next_row = {"order": order, "source": "seed", **dict(row), "name": name, "merged_themes": [raw_name]}
+            if name in sector_by_name:
+                _merge_huke_theme_sector_row(sector_by_name[name], next_row)
+            else:
+                sector_by_name[name] = next_row
     for row in _huke_theme_universe_sector_rows():
-        name = str(row.get("name") or "")
+        name = _theme_sector_canonical_name(row.get("name"))
         if not name:
             continue
+        row = {**row, "name": name}
         if name in sector_by_name:
             existing = sector_by_name[name]
             existing["count"] = max(int(existing.get("count") or 0), int(row.get("count") or 0))
@@ -2555,7 +3924,7 @@ def _huke_theme_sectors(stocks: list[dict[str, Any]] | None = None) -> list[dict
             sector_by_name[name] = dict(row)
 
     for row in stocks or []:
-        theme = str(row.get("theme") or "").strip()
+        theme = _theme_sector_canonical_name(row.get("theme"))
         if not theme or theme in sector_by_name:
             continue
         sector_by_name[theme] = {
@@ -2569,7 +3938,8 @@ def _huke_theme_sectors(stocks: list[dict[str, Any]] | None = None) -> list[dict
             "source": "live_stock_theme",
             "order": 2000 + len(sector_by_name),
         }
-    return sorted(sector_by_name.values(), key=lambda row: (float(row.get("amount") or 0), -int(row.get("order") or 0)), reverse=True)
+    ordered = sorted(sector_by_name.values(), key=lambda row: (float(row.get("amount") or 0), -int(row.get("order") or 0)), reverse=True)
+    return [row for row in ordered if str(row.get("name") or "") not in _HEATMAP_EXCLUDED_SECTORS]
 
 
 HUKE_THEME_DETAIL_STOCKS.update(
@@ -2578,7 +3948,6 @@ HUKE_THEME_DETAIL_STOCKS.update(
             [
                 ("005930", "삼성전자", 362500, 10.88, 310.1),
                 ("000660", "SK하이닉스", 2363000, 1.29, 292.4),
-                ("009150", "삼성전기", 125500, -4.84, 88.4),
                 ("042700", "한미반도체", 127900, 6.12, 73.9),
                 ("000990", "DB하이텍", 53400, 2.04, 38.6),
                 ("403870", "HPSP", 42100, -1.31, 31.5),
@@ -2606,9 +3975,7 @@ HUKE_THEME_DETAIL_STOCKS.update(
                 ("012510", "더존비즈온", 120100, 0.08, 12.8),
                 ("022100", "포스코DX", 44150, 2.32, 10.9),
                 ("036570", "엔씨소프트", 221000, -0.92, 9.7),
-                ("108860", "셀바스AI", 18900, 4.12, 8.5),
-                ("099190", "아이센스", 21400, 1.44, 6.4),
-                ("347860", "알체라", 6420, 2.08, 4.3),
+                ("108860", "셀바스AI", 18900, 4.12, 8.5),                ("347860", "알체라", 6420, 2.08, 4.3),
                 ("376300", "디어유", 31200, 1.27, 3.9),
             ]
         ),
@@ -2623,9 +3990,7 @@ HUKE_THEME_DETAIL_STOCKS.update(
                 ("018880", "한온시스템", 5120, -0.39, 8.7),
                 ("003620", "KG모빌리티", 7120, 1.11, 7.4),
                 ("005850", "에스엘", 36500, 2.43, 6.9),
-                ("013570", "디와이", 7130, 1.92, 4.6),
-                ("126560", "현대퓨처넷", 4050, 0.61, 3.8),
-                ("011070", "LG이노텍", 153000, 0.84, 18.4),
+                ("013570", "디와이", 7130, 1.92, 4.6),                ("011070", "LG이노텍", 153000, 0.84, 18.4),
             ]
         ),
         "2차전지": _theme_rows(
@@ -2642,6 +4007,7 @@ HUKE_THEME_DETAIL_STOCKS.update(
                 ("393890", "더블유씨피", 26300, 0.96, 4.8),
                 ("121600", "나노신소재", 91200, 1.81, 4.4),
                 ("222080", "씨아이에스", 11150, 2.36, 3.9),
+                ("361610", "SK아이이테크놀로지", 45200, 1.18, 6.5),
             ]
         ),
         "전력기기": _theme_rows(
@@ -2652,12 +4018,12 @@ HUKE_THEME_DETAIL_STOCKS.update(
                 ("267260", "HD현대일렉트릭", 491000, -1.83, 14.0),
                 ("103590", "일진전기", 40500, 3.34, 8.5),
                 ("006260", "LS", 157000, 1.86, 8.2),
-                ("017040", "광명전기", 2640, 2.71, 3.6),
+                ("062040", "산일전기", 58200, 2.44, 6.1),
                 ("033100", "제룡전기", 68900, 2.18, 5.2),
-                ("189860", "서전기전", 5420, 1.48, 2.1),
-                ("199820", "제일일렉트릭", 15500, 0.88, 2.0),
-                ("001820", "삼화콘덴서", 43100, 1.32, 3.1),
-                ("009470", "삼화전기", 54500, 1.74, 3.3),
+                ("000500", "가온전선", 51800, 1.27, 4.0),
+                ("006340", "대원전선", 3120, 1.95, 2.6),
+                ("147830", "제룡산업", 11200, 1.42, 2.3),
+                ("017040", "광명전기", 2640, 2.71, 1.6),
             ]
         ),
         "건설": _theme_rows(
@@ -2667,9 +4033,7 @@ HUKE_THEME_DETAIL_STOCKS.update(
                 ("028050", "삼성E&A", 26700, 0.92, 16.1),
                 ("047040", "대우건설", 4180, 1.21, 12.3),
                 ("375500", "DL이앤씨", 36500, -0.44, 10.7),
-                ("294870", "HDC현대산업개발", 21700, 2.19, 8.4),
-                ("002790", "아모레G", 32400, 0.61, 5.6),
-                ("013580", "계룡건설", 15100, 0.88, 2.9),
+                ("294870", "HDC현대산업개발", 21700, 2.19, 8.4),                ("013580", "계룡건설", 15100, 0.88, 2.9),
                 ("002410", "범양건영", 2240, 1.12, 1.7),
                 ("001470", "삼부토건", 1540, -1.03, 1.5),
             ]
@@ -2685,7 +4049,7 @@ HUKE_THEME_DETAIL_STOCKS.update(
                 ("010820", "퍼스텍", 3380, 2.06, 3.4),
                 ("099320", "쎄트렉아이", 47600, 1.81, 3.1),
                 ("065450", "빅텍", 4580, 1.44, 2.7),
-                ("361610", "SK아이이테크놀로지", 34700, -0.96, 2.5),
+                ("064960", "SNT모티브", 62300, 1.82, 3.2),
             ]
         ),
         "원전": _theme_rows(
@@ -2696,8 +4060,6 @@ HUKE_THEME_DETAIL_STOCKS.update(
                 ("010120", "LS ELECTRIC", 286000, 3.06, 5.2),
                 ("298040", "효성중공업", 498000, 2.47, 4.8),
                 ("083650", "비에이치아이", 16900, 2.16, 3.4),
-                ("053080", "케이엔솔", 18100, 1.22, 2.3),
-                ("126340", "비나텍", 39200, 0.78, 2.1),
                 ("011700", "한신기계", 3720, 1.06, 1.8),
                 ("017040", "광명전기", 2640, 2.71, 1.6),
             ]
@@ -2727,9 +4089,7 @@ HUKE_THEME_DETAIL_STOCKS.update(
                 ("010620", "HD현대미포", 132000, 1.48, 5.6),
                 ("082740", "한화엔진", 17500, 2.12, 4.3),
                 ("071970", "HD현대마린엔진", 69800, -1.83, 3.8),
-                ("100090", "SK오션플랜트", 14400, 1.35, 2.9),
-                ("064960", "SNT모티브", 44300, 0.73, 2.2),
-                ("077970", "STX엔진", 19600, 1.91, 2.0),
+                ("100090", "SK오션플랜트", 14400, 1.35, 2.9),                ("077970", "STX엔진", 19600, 1.91, 2.0),
             ]
         ),
         "바이오": _theme_rows(
@@ -2769,9 +4129,7 @@ HUKE_THEME_DETAIL_STOCKS.update(
                 ("108490", "로보티즈", 25800, 1.92, 2.5),
                 ("090710", "휴림로봇", 2850, 2.47, 2.1),
                 ("056080", "유진로봇", 7020, 1.11, 1.8),
-                ("348340", "뉴로메카", 32200, 2.04, 1.7),
-                ("053080", "케이엔솔", 18100, 1.22, 1.4),
-                ("389500", "에스비비테크", 26800, 1.77, 1.3),
+                ("348340", "뉴로메카", 32200, 2.04, 1.7),                ("389500", "에스비비테크", 26800, 1.77, 1.3),
             ]
         ),
         "화학/소재": _theme_rows(
@@ -2810,6 +4168,12 @@ HUKE_THEME_DETAIL_STOCKS.update(
                 ("028260", "삼성물산", 168000, 0.62, 3.7),
                 ("003550", "LG", 165800, 1.14, 3.2),
                 ("034730", "SK", 176500, -0.41, 2.9),
+                ("078930", "GS", 41500, 0.73, 2.5),
+                ("267250", "HD현대", 78500, 1.02, 3.0),
+                ("000150", "두산", 331000, 1.46, 2.7),
+                ("001040", "CJ", 121500, 0.58, 2.3),
+                ("402340", "SK스퀘어", 92800, 1.12, 2.6),
+                ("004990", "롯데지주", 24150, -0.41, 1.4),
                 ("000120", "CJ대한통운", 102000, 0.86, 2.1),
                 ("004170", "신세계", 162000, -0.38, 1.5),
                 ("008770", "호텔신라", 53600, 1.05, 1.3),
@@ -2969,9 +4333,7 @@ HUKE_THEME_DETAIL_STOCKS.update(
         ),
         "디스플레이": _theme_rows(
             [
-                ("034220", "LG디스플레이", 15100, -9.07, 0.2),
-                ("010130", "고려아연", 540000, 1.08, 0.6),
-                ("108320", "LX세미콘", 73300, 1.42, 0.8),
+                ("034220", "LG디스플레이", 15100, -9.07, 0.2),                ("108320", "LX세미콘", 73300, 1.42, 0.8),
                 ("039030", "이오테크닉스", 178000, 3.08, 0.7),
                 ("336370", "솔루스첨단소재", 11960, 0.78, 0.3),
                 ("178320", "서진시스템", 28300, 1.37, 0.5),
@@ -3027,44 +4389,126 @@ HUKE_THEME_DETAIL_STOCKS.update(
 )
 
 
+# 테마 멤버십 오분류 정리(데이터 소스 catch-all 보정).
+# KRX 유니버스의 "전력기기/전선"·"스마트그리드/전력제어"는 콘덴서·태양광·방산·검침까지
+# 싹 끌어모은 catch-all이라, 전력기기(중전기/변압기/전선)와 무관한 종목이 섞인다.
+# 아래 코드들은 base 테마에서 제외한다(원래 업종으로는 자유롭게 남는다).
+# 삼성전기(009150)는 이전 결정/계약 테스트로 전력기기에 유지하므로 여기 넣지 않는다.
+_THEME_MEMBER_EXCLUDE: dict[str, set[str]] = {
+    "전력기기": {
+        "001820",  # 삼화콘덴서 (적층세라믹콘덴서/MLCC, 전력기기 아님)
+        "009470",  # 삼화전기 (콘덴서)
+        "011930",  # 신성이엔지 (태양광/클린룸)
+        "042370",  # 비츠로테크 (방산/플라즈마)
+        "054220",  # 비츠로시스 (검침/계측 시스템)
+        "040160",  # 누리플렉스 (AMI/스마트미터)
+        "057540",  # 옴니시스템 (스마트미터)
+        "199820",  # 제일일렉트릭 (소형 잡주, 대표성 없음)
+    },
+    "AI": {
+        "099190",  # 아이센스 (혈당측정 의료기기, AI 아님)
+        "066790",  # 씨씨에스 (케이블TV 방송, AI 아님)
+    },
+    "방산": {
+        "361610",  # SK아이이테크놀로지 (EV/ESS 분리막 → 2차전지로 재배치, 방산 유니버스 태그 무력화)
+        # 027360 아주IB투자: 유니버스 "우주" 묶음(이노스페이스 등) 관련주라 유지(제외 취소).
+    },
+    "원전": {
+        "126340",  # 비나텍 (슈퍼커패시터/수소연료전지, 원전 아님)
+    },
+    "조선": {
+        "064960",  # SNT모티브 (자동차모터+방산 → 방산으로 재배치, 조선 유니버스 태그 무력화)
+    },
+    "자동차": {
+        "126560",  # 현대퓨처넷 (광고/네트워크 지주, 자동차 아님)
+    },
+}
+
+# 순수 지주/상사는 금융·조선 등 특정 테마에서만 빼면 assigned_codes 구조상 다음 테마로 옮겨붙는다.
+# 그래서 "기타"(지주/상사 캐치올)를 제외한 모든 테마에서 빼고, 본거지인 "기타"에만 남긴다.
+_THEME_MEMBER_HOLDINGS_HOME = "기타"
+_THEME_MEMBER_EXCLUDE_GLOBAL: set[str] = {
+    "028260",  # 삼성물산 (상사/건설 지주)
+    "003550",  # LG (지주)
+    "267250",  # HD현대 (지주)
+    "001040",  # CJ (지주)
+    "000150",  # 두산 (지주)
+    "402340",  # SK스퀘어 (투자지주)
+    "004990",  # 롯데지주 (지주)
+    "034730",  # SK (그룹 지주 — SK텔레콤은 별도로 AI에 남음)
+    "078930",  # GS (그룹 지주 — 정유/유통, 화학사 아님)
+}
+
+
+def _is_theme_member_excluded(theme: Any, code: Any) -> bool:
+    code_str = str(code or "")
+    theme_str = str(theme or "")
+    # 지주/상사는 본거지 "기타"에만 두고 나머지 테마에선 전부 제외.
+    if code_str in _THEME_MEMBER_EXCLUDE_GLOBAL and theme_str != _THEME_MEMBER_HOLDINGS_HOME:
+        return True
+    bucket = _THEME_MEMBER_EXCLUDE.get(theme_str)
+    if not bucket:
+        return False
+    return code_str in bucket
+
+
 def _huke_theme_stock_map(sectors: list[dict[str, Any]], stocks: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     result: dict[str, list[dict[str, Any]]] = {}
+    assigned_codes: set[str] = set()
     for idx, sector in enumerate(sectors):
         theme = str(sector.get("name") or "")
+        member_themes = _theme_sector_member_names(theme)
         seen: set[str] = set()
         rows_by_code: dict[str, dict[str, Any]] = {}
         rows: list[dict[str, Any]] = []
         for row in stocks:
-            if str(row.get("theme") or "") != theme:
+            raw_theme = str(row.get("theme") or "").strip()
+            if _theme_sector_canonical_name(raw_theme) != theme:
                 continue
             code = str(row.get("code") or "")
+            if code and code in assigned_codes:
+                continue
+            if _is_theme_member_excluded(theme, code):
+                continue
             seen.add(code)
-            price = _to_number(row.get("price")) or 0
-            foreign = abs(_to_number(row.get("foreign")) or 0)
+            price = _to_number(row.get("price"))
+            amount = _to_number(row.get("amount"))
             rows.append(
                 {
                     "code": code,
                     "name": row.get("name"),
                     "theme": theme,
-                    "subtheme": row.get("subtheme") or "",
+                    "subtheme": row.get("subtheme") or (raw_theme if raw_theme and raw_theme != theme else ""),
                     "price": price,
                     "pct": row.get("pct"),
-                    "amount": round(max(0.2, price * max(foreign, 10000) / 100000000), 1),
+                    "amount": round(amount, 1) if amount is not None else None,
                     "score": row.get("score"),
+                    "quote_status": row.get("quote_status") or ("kiwoom" if amount is not None else "needs_quote"),
                 }
             )
             if code:
                 rows_by_code[code] = rows[-1]
-        for row in HUKE_THEME_DETAIL_STOCKS.get(theme, []):
-            code = str(row.get("code") or "")
-            if code and code in seen:
-                continue
-            seen.add(code)
-            rows.append({"theme": theme, "subtheme": row.get("subtheme") or "", "score": 70 + (len(rows) % 25), **row})
-            if code:
-                rows_by_code[code] = rows[-1]
+        for detail_theme in member_themes:
+            for row in HUKE_THEME_DETAIL_STOCKS.get(detail_theme, []):
+                code = str(row.get("code") or "")
+                if code and code in assigned_codes:
+                    continue
+                if code and code in seen:
+                    continue
+                if _is_theme_member_excluded(theme, code):
+                    continue
+                seen.add(code)
+                has_quote = any(row.get(key) not in (None, "") for key in ("price", "pct", "amount"))
+                subtheme = row.get("subtheme") or (detail_theme if detail_theme != theme else "")
+                rows.append({**row, "theme": theme, "subtheme": subtheme, "score": row.get("score") or 70 + (len(rows) % 25), "quote_status": "seed" if has_quote else "needs_quote"})
+                if code:
+                    rows_by_code[code] = rows[-1]
         for row in _theme_universe_rows_for(theme, sector_amount=float(sector.get("amount") or 1), sector_pct=float(sector.get("pct") or 0)):
             code = str(row.get("code") or "")
+            if code and code in assigned_codes:
+                continue
+            if _is_theme_member_excluded(theme, code):
+                continue
             if code and code in seen:
                 existing = rows_by_code.get(code)
                 if existing is not None and row.get("subtheme") and not existing.get("subtheme"):
@@ -3086,9 +4530,11 @@ def _huke_theme_stock_map(sectors: list[dict[str, Any]], stocks: list[dict[str, 
                     "pct": sector.get("pct"),
                     "amount": sector.get("amount"),
                     "score": max(50, 85 - idx),
+                    "quote_status": "sector",
                 }
             )
-        result[theme] = sorted(rows, key=lambda row: float(row.get("amount") or 0), reverse=True)[:48]
+        result[theme] = sorted(rows, key=lambda row: float(_to_number(row.get("amount")) or 0), reverse=True)[:48]
+        assigned_codes.update(code for code in seen if code)
     return result
 
 
@@ -3112,8 +4558,9 @@ def _huke_theme_subtheme_stock_maps(sectors: list[dict[str, Any]]) -> dict[str, 
             sector_amount=float(sector.get("amount") or 1),
             sector_pct=float(sector.get("pct") or 0),
         )
+        rows = [row for row in rows if not _is_theme_member_excluded(base_name, row.get("code"))]
         if rows:
-            result[name] = sorted(rows, key=lambda row: float(row.get("amount") or 0), reverse=True)[:48]
+            result[name] = sorted(rows, key=lambda row: float(_to_number(row.get("amount")) or 0), reverse=True)[:48]
     return result
 
 
@@ -3124,8 +4571,23 @@ def _sync_theme_sector_breadth(sectors: list[dict[str, Any]], theme_stocks: dict
         theme = str(row.get("name") or "")
         rows = [item for item in theme_stocks.get(theme, []) if str(item.get("code") or "")]
         if rows:
-            up = sum(1 for item in rows if (_to_number(item.get("pct")) or 0) >= 0)
-            down = max(0, len(rows) - up)
+            quoted_rows = [item for item in rows if _to_number(item.get("pct")) is not None]
+            amount_values = [_to_number(item.get("amount")) for item in rows]
+            known_amount_values = [float(value) for value in amount_values if value is not None]
+            if known_amount_values:
+                row["amount"] = round(sum(known_amount_values), 1)
+                leader = max(rows, key=lambda item: float(_to_number(item.get("amount")) or 0))
+                row["leader"] = leader.get("name") or row.get("leader")
+            pct_base = 0.0
+            pct_weight = 0.0
+            for item in quoted_rows:
+                weight = max(0.1, float(_to_number(item.get("amount")) or 0.1))
+                pct_base += weight
+                pct_weight += float(_to_number(item.get("pct")) or 0) * weight
+            if pct_base > 0:
+                row["pct"] = round(pct_weight / pct_base, 2)
+            up = sum(1 for item in quoted_rows if (_to_number(item.get("pct")) or 0) >= 0)
+            down = max(0, len(quoted_rows) - up)
             row["shown_count"] = len(rows)
             row["count"] = max(int(row.get("count") or 0), len(rows))
             row["up"] = up
@@ -3137,7 +4599,11 @@ def _sync_theme_sector_breadth(sectors: list[dict[str, Any]], theme_stocks: dict
             row["down"] = max(0, count - up)
             row["shown_count"] = count
         synced.append(row)
-    return synced
+    return sorted(
+        synced,
+        key=lambda item: (float(_to_number(item.get("amount")) or 0), -int(_to_number(item.get("order")) or 0)),
+        reverse=True,
+    )
 
 
 FLOW_PERIODS: dict[str, float] = {
@@ -3146,71 +4612,187 @@ FLOW_PERIODS: dict[str, float] = {
     "20d": 1.0,
     "60d": 2.15,
     "120d": 3.4,
-    "250d": 5.2,
 }
 
 
-def _flow_row_base_quantity(row: dict[str, Any], idx: int) -> int:
-    existing = _to_number(row.get("foreign"))
-    if existing not in (None, 0):
-        return int(existing)
-    amount = abs(_to_number(row.get("amount")) or 0.4)
-    price = abs(_to_number(row.get("price")) or 0)
-    pct = _to_number(row.get("pct")) or 0
-    code = str(row.get("code") or "")
-    seed = sum(ord(ch) for ch in code) if code else idx * 37
-    sign = -1 if pct < 0 else 1
-    if seed % 7 in {0, 3}:
-        sign *= -1
-    if price > 0:
-        estimated_shares = (amount * 100_000_000) / max(price, 1)
-        base = max(800, min(18_000_000, estimated_shares * (0.55 + (seed % 9) / 10)))
-    else:
-        base = max(1_200, min(9_000_000, amount * 24_000 * (1 + (seed % 11) / 15)))
-    return int(round(base)) * sign
+FLOW_INVESTORS: tuple[tuple[str, str], ...] = (
+    ("program", "프로그램"),
+    ("foreign", "외국인"),
+    ("institution", "기관"),
+    ("individual", "개인"),
+)
 
 
-def _flow_row_periods(row: dict[str, Any], base_qty: int, idx: int) -> dict[str, dict[str, Any]]:
+def _flow_investor_quantity(row: dict[str, Any], investor: str) -> float | None:
+    return _first_number(
+        row.get(investor),
+        row.get(f"{investor}_net_buy_qty"),
+        row.get(f"{investor}_net_buy_quantity"),
+    )
+
+
+def _flow_investor_amount(row: dict[str, Any], investor: str) -> float | None:
+    return _first_number(
+        row.get(f"{investor}_amount"),
+        row.get(f"{investor}_net_buy_amt"),
+        row.get(f"{investor}_net_buy_amount"),
+    )
+
+
+def _flow_row_is_exact(row: dict[str, Any]) -> bool:
+    return bool(row.get("flow_exact") or row.get("source") == "kiwoom_rank_scan")
+
+
+def _flow_row_sort_quantity(row: dict[str, Any]) -> float:
+    return _first_number(row.get("foreign"), row.get("program"), row.get("institution"), row.get("individual"), row.get("trend")) or 0
+
+
+def _flow_exact_periods(row: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    quantities = {
+        investor: _flow_investor_quantity(row, investor)
+        for investor, _label in FLOW_INVESTORS
+    }
+    amounts = {
+        investor: _flow_investor_amount(row, investor)
+        for investor, _label in FLOW_INVESTORS
+    }
+    values = {
+        investor: int(value) if value is not None else None
+        for investor, value in quantities.items()
+    }
+    amount_values = {
+        investor: float(value) if value is not None else None
+        for investor, value in amounts.items()
+    }
+    ratios = {investor: None for investor, _label in FLOW_INVESTORS}
+    streaks = {investor: 0 for investor, _label in FLOW_INVESTORS}
+    recent_exits = {investor: False for investor, _label in FLOW_INVESTORS}
+    metric = {
+        **values,
+        "trend": values.get("program"),
+        "ratio": None,
+        "streak": 0,
+        "recent_exit": False,
+        "ratios": ratios,
+        "streaks": streaks,
+        "recent_exits": recent_exits,
+        "amounts": amount_values,
+        "amount_unit": row.get("flow_amount_unit") or "million_krw",
+        "exact": True,
+        "source": row.get("source") or "kiwoom_rank_scan",
+    }
+    return {key: dict(metric) for key in FLOW_PERIODS}
+
+
+# 기간 키 → 누적 일수. ka10059 일별 시계열을 이만큼 합산해 진짜 기간 수급을 만든다.
+# ka10059는 한 번에 ~100거래일만 줘서 250d는 120d와 사실상 동일(중복) → 제외.
+FLOW_PERIOD_DAYS: dict[str, int] = {"1d": 1, "5d": 5, "20d": 20, "60d": 60, "120d": 120}
+_KA10059_INVESTOR_COLS = {"foreign": "frgnr_invsr", "institution": "orgn", "individual": "ind_invsr", "pension": "penfnd_etc"}
+
+
+def _ka10059_rows_desc(rows: Any) -> list[dict[str, Any]]:
+    items = [row for row in (rows or []) if isinstance(row, dict)]
+    return sorted(items, key=lambda row: str(row.get("dt") or row.get("date") or ""), reverse=True)
+
+
+def _signed_run_length(series_latest_first: list[float]) -> int:
+    """최근일부터 같은 부호(순매수/순매도)가 며칠 연속인지. 매수=양수, 매도=음수 부호 유지."""
+
+    nums = [v for v in series_latest_first if v is not None]
+    if not nums or nums[0] == 0:
+        return 0
+    sign = 1 if nums[0] > 0 else -1
+    run = 0
+    for value in nums:
+        cur = 1 if value > 0 else (-1 if value < 0 else 0)
+        if cur == sign:
+            run += 1
+        else:
+            break
+    return run * sign
+
+
+def _ka10059_period_sums(qty_rows: Any, amt_rows: Any) -> dict[str, dict[str, Any]]:
+    """ka10059 일별 행(수량/금액)을 1D/5D/20D/60D/120D 누적으로 합산한다.
+
+    프로그램은 ka10059에 없어 None. 금액은 amt_qty_tp=1 기준 백만원 단위.
+    streak(연속 순매수일)은 기간 무관(현재 연속 흐름), ratio(수급비율)=기간 순매수금액/거래대금×100.
+    """
+
+    qty = _ka10059_rows_desc(qty_rows)
+    amt = _ka10059_rows_desc(amt_rows)
+    series_rows = qty if qty else amt  # 받은 쪽(수량 또는 금액)으로 부호(연속일) 계산 — 부호는 동일.
+    # 거래량/전일 거래량(종목 총거래량, acc_trde_qty). 기간 무관 — 최근일/직전일 그대로 노출.
+    trade_value_today = _to_number((series_rows[0] or {}).get("acc_trde_prica")) if series_rows else None
+    vol_today = _to_number((series_rows[0] or {}).get("acc_trde_qty")) if series_rows else None
+    vol_prev = _to_number((series_rows[1] or {}).get("acc_trde_qty")) if len(series_rows) > 1 else None
+
+    # 연속일/최근이탈: 일별 순매수 부호 시계열 기준. 기간과 무관한 "지금 연속 흐름".
+    streaks_all: dict[str, Any] = {}
+    exits_all: dict[str, Any] = {}
+    for investor, col in _KA10059_INVESTOR_COLS.items():
+        series = [float(value) for value in (_to_number(row.get(col)) for row in series_rows) if value is not None]
+        streaks_all[investor] = _signed_run_length(series)
+        # 최근 매수하다 오늘 매도로 돌아섰는지(직전 5일 누적 순매수 > 0인데 오늘 순매도)
+        exits_all[investor] = bool(series and series[0] < 0 and sum(series[1:6]) > 0)
+    streaks_all["program"] = 0
+    exits_all["program"] = False
+
     periods: dict[str, dict[str, Any]] = {}
-    price = abs(_to_number(row.get("price")) or 0)
-    amount = abs(_to_number(row.get("amount")) or 0.4)
-    pct = _to_number(row.get("pct")) or 0
-    code = str(row.get("code") or "")
-    seed = sum(ord(ch) for ch in code) if code else idx * 53
-    estimated_float = max(abs(base_qty) * 11, (amount * 100_000_000 / max(price, 1000)) * 22 if price else amount * 900_000)
-    base_streak = int(_to_number(row.get("streak")) or 0)
-    if base_streak == 0:
-        base_streak = max(1, min(20, 2 + seed % 19)) * (1 if base_qty >= 0 else -1)
-    for key, multiplier in FLOW_PERIODS.items():
-        drift = 1 + ((seed % 13) - 6) * 0.012
-        qty = int(round(base_qty * multiplier * drift))
-        if key == "1d" and seed % 5 == 0:
-            qty = -int(qty * 0.65)
-        trend = int(round(qty * (0.28 + (seed % 7) * 0.035)))
-        if key in {"1d", "5d"} and abs(trend) > abs(qty):
-            trend = int(qty * 0.55)
-        ratio = (qty / max(estimated_float, 1)) * 100
-        streak = max(-20, min(20, int(round(base_streak * min(1, multiplier / 1.2)))))
-        if key == "1d":
-            streak = 1 if qty >= 0 else -1
-        periods[key] = {
-            "foreign": qty,
-            "trend": trend,
-            "ratio": round(ratio, 2),
-            "streak": streak,
-            "recent_exit": bool(base_qty > 0 and qty < 0) or bool(base_qty < 0 and qty > 0 and pct < 0),
+    for pkey, ndays in FLOW_PERIOD_DAYS.items():
+        values: dict[str, Any] = {}
+        amounts: dict[str, Any] = {}
+        ratios: dict[str, Any] = {}
+        prica_sum = (
+            sum(float(_to_number(row.get("acc_trde_prica")) or 0) for row in amt[:ndays]) if amt else 0.0
+        )
+        vol_sum = (
+            sum(float(_to_number(row.get("acc_trde_qty")) or 0) for row in qty[:ndays]) if qty else 0.0
+        )
+        for investor, col in _KA10059_INVESTOR_COLS.items():
+            qty_sum = int(sum(float(_to_number(row.get(col)) or 0) for row in qty[:ndays])) if qty else None
+            values[investor] = qty_sum
+            if amt:
+                amt_sum = round(sum(float(_to_number(row.get(col)) or 0) for row in amt[:ndays]), 2)
+                amounts[investor] = amt_sum
+                # 수급비율 = 순매수금액 / 거래대금 × 100.
+                ratios[investor] = round(100.0 * amt_sum / prica_sum, 2) if prica_sum else None
+            else:
+                amounts[investor] = None
+                # 금액 콜이 없으면(수량 기준 조회) 수량/거래량으로 비율 계산 — 가격이 상쇄되어 거의 동일.
+                ratios[investor] = round(100.0 * qty_sum / vol_sum, 2) if (qty_sum is not None and vol_sum) else None
+        values["program"] = None
+        amounts["program"] = None
+        ratios["program"] = None
+        periods[pkey] = {
+            **values,
+            "trend": values.get("foreign"),
+            "ratio": ratios.get("foreign"),
+            "streak": streaks_all.get("foreign", 0),
+            "recent_exit": exits_all.get("foreign", False),
+            "ratios": ratios,
+            "streaks": dict(streaks_all),
+            "recent_exits": dict(exits_all),
+            "amounts": amounts,
+            "amount_unit": "million_krw",
+            "volume": int(vol_today) if vol_today is not None else None,
+            "trade_value": trade_value_today,
+            "prev_volume": int(vol_prev) if vol_prev is not None else None,
+            "exact": True,
+            "source": "ka10059_period",
         }
     return periods
 
 
-def _huke_flow_rows(stocks: list[dict[str, Any]], sell_rows: list[dict[str, Any]], theme_stocks: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+def _huke_flow_rows(stocks: list[dict[str, Any]], sell_rows: list[dict[str, Any]], theme_stocks: dict[str, list[dict[str, Any]]], *, include_products: bool = False) -> list[dict[str, Any]]:
     rows_by_code: dict[str, dict[str, Any]] = {}
+    code_pattern = r"[0-9A-Z]{6}" if include_products else r"\d{6}"
 
     def merge(row: dict[str, Any], theme: str = "") -> None:
         code = str(row.get("code") or "").strip()
-        if not re.fullmatch(r"\d{6}", code or ""):
+        if not re.fullmatch(code_pattern, code or ""):
             return
-        if _is_terminal_excluded_product(code, row.get("name")):
+        if not include_products and (row.get("product") or _is_terminal_excluded_product(code, row.get("name"))):
             return
         current = rows_by_code.setdefault(
             code,
@@ -3223,7 +4805,16 @@ def _huke_flow_rows(stocks: list[dict[str, Any]], sell_rows: list[dict[str, Any]
                 "change": None,
                 "pct": None,
                 "foreign": None,
+                "program": None,
+                "institution": None,
+                "individual": None,
                 "trend": None,
+                "foreign_amount": None,
+                "program_amount": None,
+                "institution_amount": None,
+                "individual_amount": None,
+                "flow_exact": bool(row.get("flow_exact")),
+                "flow_amount_unit": row.get("flow_amount_unit") or "",
                 "streak": None,
                 "amount": 0,
                 "score": 0,
@@ -3235,9 +4826,27 @@ def _huke_flow_rows(stocks: list[dict[str, Any]], sell_rows: list[dict[str, Any]
                 current[key] = row.get(key)
         if theme and (not current.get("theme") or current.get("theme") == "수급"):
             current["theme"] = theme
-        for key in ("price", "change", "pct", "foreign", "trend", "streak", "score"):
+        for key in (
+            "price",
+            "change",
+            "pct",
+            "foreign",
+            "program",
+            "institution",
+            "individual",
+            "trend",
+            "foreign_amount",
+            "program_amount",
+            "institution_amount",
+            "individual_amount",
+            "flow_amount_unit",
+            "streak",
+            "score",
+        ):
             if row.get(key) not in (None, ""):
                 current[key] = row.get(key)
+        if row.get("flow_exact"):
+            current["flow_exact"] = True
         current["amount"] = max(float(current.get("amount") or 0), float(_to_number(row.get("amount")) or 0))
 
     for row in stocks:
@@ -3250,11 +4859,12 @@ def _huke_flow_rows(stocks: list[dict[str, Any]], sell_rows: list[dict[str, Any]
 
     flow_rows: list[dict[str, Any]] = []
     for idx, row in enumerate(rows_by_code.values(), 1):
-        base_qty = _flow_row_base_quantity(row, idx)
-        periods = _flow_row_periods(row, base_qty, idx)
-        current = periods["20d"]
+        if not _flow_row_is_exact(row):
+            continue
+        periods = _flow_exact_periods(row)
+        current = periods["1d"]
         streak = int(current.get("streak") or 0)
-        side = "buy" if int(current.get("foreign") or 0) >= 0 else "sell"
+        side = "buy" if _flow_row_sort_quantity(current) >= 0 else "sell"
         flow_rows.append(
             {
                 "code": row.get("code"),
@@ -3265,10 +4875,17 @@ def _huke_flow_rows(stocks: list[dict[str, Any]], sell_rows: list[dict[str, Any]
                 "change": row.get("change") if row.get("change") is not None else round((float(_to_number(row.get("price")) or 0) * float(_to_number(row.get("pct")) or 0)) / 100),
                 "pct": row.get("pct"),
                 "foreign": current.get("foreign"),
+                "program": current.get("program"),
+                "institution": current.get("institution"),
+                "individual": current.get("individual"),
                 "trend": current.get("trend"),
                 "streak": streak,
                 "ratio": current.get("ratio"),
                 "periods": periods,
+                "amounts": current.get("amounts") or {},
+                "amount_unit": current.get("amount_unit") or row.get("flow_amount_unit") or "",
+                "flow_exact": bool(current.get("exact") or row.get("flow_exact")),
+                "source": row.get("source"),
                 "badge": "반전 후보" if current.get("recent_exit") else ("연속 매수" if side == "buy" else "연속 매도"),
                 "side": side,
                 "latest": "2026.06.01",
@@ -3284,13 +4901,23 @@ def _build_huke_flow_payload(
     theme_stocks: dict[str, list[dict[str, Any]]],
     *,
     latest: str,
+    include_products: bool = False,
 ) -> dict[str, Any]:
-    rows = _huke_flow_rows(stocks, sell_rows, theme_stocks)
-    buy = sorted([row for row in rows if int(row.get("foreign") or 0) >= 0], key=lambda row: (abs(int(row.get("streak") or 0)), abs(int(row.get("foreign") or 0))), reverse=True)
-    sell = sorted([row for row in rows if int(row.get("foreign") or 0) < 0], key=lambda row: (abs(int(row.get("streak") or 0)), abs(int(row.get("foreign") or 0))), reverse=True)
+    rows = _huke_flow_rows(stocks, sell_rows, theme_stocks, include_products=include_products)
+    buy = sorted(
+        [row for row in rows if row.get("side") != "sell"],
+        key=lambda row: (abs(int(row.get("streak") or 0)), abs(_flow_row_sort_quantity(row))),
+        reverse=True,
+    )
+    sell = sorted(
+        [row for row in rows if row.get("side") == "sell"],
+        key=lambda row: (abs(int(row.get("streak") or 0)), abs(_flow_row_sort_quantity(row))),
+        reverse=True,
+    )
     displayed = len(buy)
     total_foreign = sum(int(row.get("foreign") or 0) for row in buy)
     recent_exit = sum(1 for row in rows if (row.get("periods", {}).get("20d") or {}).get("recent_exit"))
+    default_period = "1d" if any(row.get("flow_exact") for row in rows) else "20d"
     return {
         "summary": {
             "displayed": displayed,
@@ -3298,15 +4925,16 @@ def _build_huke_flow_payload(
             "recent_exit": recent_exit,
             "coverage": f"{len(rows)} / {len(rows)}",
             "latest": latest,
-            "period": "20d",
+            "period": default_period,
             "side": "buy",
             "sort": "streak",
         },
         "rows": rows,
         "buy": buy,
         "sell": sell,
+        "investors": [{"key": key, "label": label} for key, label in FLOW_INVESTORS],
         "periods": list(FLOW_PERIODS),
-        "sorts": ["streak", "ratio", "quantity", "trend"],
+        "sorts": ["quantity", "streak", "ratio"],
     }
 
 
@@ -3372,16 +5000,16 @@ def _preferred_quality_label(value: Any) -> str:
     if quality == "watch":
         return "주의"
     if quality == "missing":
-        return "데이터부족"
+        return "자료 부족"
     return "확인"
 
 
 def _preferred_status(row: dict[str, Any], gap_delta: float) -> tuple[str, str]:
     quality = str(row.get("quality") or "").lower()
     if quality == "missing":
-        return "데이터 부족", "missing"
+        return "자료 부족", "missing"
     if quality == "watch":
-        return "품질 등급 주의", "watch"
+        return "자료 상태 주의", "watch"
     if gap_delta >= 10:
         return "평균보다 할인 확대", "expanded"
     if gap_delta >= 5:
@@ -3391,25 +5019,54 @@ def _preferred_status(row: dict[str, Any], gap_delta: float) -> tuple[str, str]:
     return "평균권", "neutral"
 
 
-def build_preferred_share_payload(rows: list[dict[str, Any]] | None = None, *, collected_at: Any = None) -> dict[str, Any]:
+def _preferred_quote_map(source_rows: list[dict[str, Any]], fetcher: Any) -> dict[str, dict[str, Any]]:
+    if not fetcher:
+        return {}
+    codes: list[str] = []
+    seen: set[str] = set()
+    for row in source_rows:
+        for key in ("common_code", "preferred_code"):
+            code = _normalize_naver_stock_code(row.get(key))
+            if code and code not in seen:
+                seen.add(code)
+                codes.append(code)
+    if not codes:
+        return {}
+    quotes: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(codes)))) as executor:
+        for code, quote in zip(codes, executor.map(fetcher, codes)):
+            if isinstance(quote, dict):
+                quotes[code] = quote
+    return quotes
+
+
+def build_preferred_share_payload(rows: list[dict[str, Any]] | None = None, *, collected_at: Any = None, fetcher: Any = None) -> dict[str, Any]:
     """보통주-우선주 가격 괴리율 화면용 payload를 만든다."""
 
     source_rows = rows or HUKE_PREFERRED_PAIRS
+    quote_map = _preferred_quote_map(source_rows, fetcher)
     normalized: list[dict[str, Any]] = []
     for idx, raw in enumerate(source_rows, 1):
-        common_price = _terminal_live_value(raw.get("common_price"), default=0)
-        preferred_price = _terminal_live_value(raw.get("preferred_price"), default=0)
+        common_code = _normalize_naver_stock_code(raw.get("common_code")) or str(raw.get("common_code") or "")
+        preferred_code = _normalize_naver_stock_code(raw.get("preferred_code")) or str(raw.get("preferred_code") or "")
+        common_quote = quote_map.get(common_code) or {}
+        preferred_quote = quote_map.get(preferred_code) or {}
+        common_price = _terminal_live_value(common_quote.get("price", raw.get("common_price")), default=0)
+        preferred_price = _terminal_live_value(preferred_quote.get("price", raw.get("preferred_price")), default=0)
         average_gap = _terminal_live_value(raw.get("average_gap_pct"), default=0)
         current_gap = round((1 - preferred_price / common_price) * 100, 2) if common_price > 0 and preferred_price > 0 else None
         gap_delta = round((current_gap or 0) - average_gap, 2) if current_gap is not None else None
         status, status_tone = _preferred_status(dict(raw), gap_delta or 0)
         notes = [str(item) for item in raw.get("notes") or [] if str(item).strip()]
         quality = str(raw.get("quality") or "good").lower()
+        trading_value = _terminal_live_value(preferred_quote.get("amount", raw.get("trading_value")), default=0)
+        quote_date = preferred_quote.get("quote_date") or common_quote.get("quote_date")
+        quote_time = preferred_quote.get("quote_time") or common_quote.get("quote_time")
         row = {
             "rank": idx,
-            "common_code": str(raw.get("common_code") or ""),
+            "common_code": common_code,
             "common_name": str(raw.get("common_name") or ""),
-            "preferred_code": str(raw.get("preferred_code") or ""),
+            "preferred_code": preferred_code,
             "preferred_name": str(raw.get("preferred_name") or ""),
             "market": str(raw.get("market") or "KOSPI").upper(),
             "common_price": int(common_price) if common_price else None,
@@ -3417,7 +5074,7 @@ def build_preferred_share_payload(rows: list[dict[str, Any]] | None = None, *, c
             "current_gap_pct": current_gap,
             "average_gap_pct": average_gap,
             "gap_delta_pct": gap_delta,
-            "trading_value": _terminal_live_value(raw.get("trading_value"), default=0),
+            "trading_value": trading_value,
             "same_days": int(_terminal_live_value(raw.get("same_days"), default=0)),
             "quality": quality,
             "quality_label": _preferred_quality_label(quality),
@@ -3426,6 +5083,9 @@ def build_preferred_share_payload(rows: list[dict[str, Any]] | None = None, *, c
             "status_tone": status_tone,
             "notes": notes,
             "missing": quality == "missing" or bool(notes and any("부족" in note for note in notes)),
+            "quote_status": "verified" if common_quote or preferred_quote else "seed",
+            "quote_date": quote_date,
+            "quote_time": quote_time,
         }
         normalized.append(row)
     normalized.sort(key=lambda item: ((item.get("gap_delta_pct") or -999), item.get("trading_value") or 0), reverse=True)
@@ -3452,7 +5112,7 @@ def build_preferred_share_payload(rows: list[dict[str, Any]] | None = None, *, c
         "notes": [
             "현재 괴리율 = 100 - 우선주가격/보통주가격*100",
             "평균 대비는 현재 괴리율에서 과거 평균 괴리율을 뺀 값",
-            "거래대금·동일거래일 부족 종목은 별도 품질 표시",
+            "거래대금·동일거래일 부족 종목은 별도 자료 상태로 표시",
         ],
     }
 
@@ -3787,28 +5447,54 @@ def build_chart_condition_payload(discovery_payload: dict[str, Any] | None = Non
     }
 
 
+def _kiwoom_rank_share_quantity(*values: Any) -> int | None:
+    quantity = _first_number(*values)
+    if quantity is None:
+        return None
+    return int(round(quantity * 1000))
+
+
 def _terminal_live_row_from_candidate(candidate: dict[str, Any], idx: int, theme_by_code: dict[str, str]) -> dict[str, Any] | None:
     code = str(candidate.get("code") or "").strip()
-    if not re.fullmatch(r"\d{6}", code or ""):
+    # ETF/ETN(영숫자 코드 포함)도 스냅샷엔 보관하되 product 태그를 단다. 표시 여부는 소비 단계에서 결정.
+    if not re.fullmatch(r"[0-9A-Z]{6}", code or ""):
         return None
     name = candidate.get("name") or code
-    if _is_terminal_excluded_product(code, name):
-        return None
     metrics = candidate.get("metrics") if isinstance(candidate.get("metrics"), dict) else {}
     score = int(_terminal_live_value(candidate.get("score"), default=0))
-    foreign = _terminal_live_value(
+    foreign = _kiwoom_rank_share_quantity(
         metrics.get("foreign_net_buy_quantity"),
-        metrics.get("foreign_net_buy_amount"),
         metrics.get("investor_net_buy_quantity"),
+    )
+    foreign_amount = _first_number(
+        metrics.get("foreign_net_buy_amount"),
         metrics.get("investor_net_buy_amount"),
     )
-    trend = _terminal_live_value(
+    program = _kiwoom_rank_share_quantity(
         metrics.get("program_net_buy_quantity"),
-        metrics.get("program_net_buy_amount"),
-        metrics.get("institution_net_buy_quantity"),
-        metrics.get("institution_net_buy_amount"),
-        default=foreign,
+        metrics.get("program_net_buy_qty"),
     )
+    program_amount = _first_number(
+        metrics.get("program_net_buy_amount"),
+        metrics.get("program_net_buy_amt"),
+    )
+    institution = _kiwoom_rank_share_quantity(
+        metrics.get("institution_net_buy_quantity"),
+        metrics.get("institution_net_buy_qty"),
+    )
+    institution_amount = _first_number(
+        metrics.get("institution_net_buy_amount"),
+        metrics.get("institution_net_buy_amt"),
+    )
+    individual = _kiwoom_rank_share_quantity(
+        metrics.get("individual_net_buy_quantity"),
+        metrics.get("individual_net_buy_qty"),
+    )
+    individual_amount = _first_number(
+        metrics.get("individual_net_buy_amount"),
+        metrics.get("individual_net_buy_amt"),
+    )
+    trading_value = _first_number(metrics.get("trading_value"), metrics.get("trade_value"))
     return {
         "code": code,
         "name": name,
@@ -3817,10 +5503,22 @@ def _terminal_live_row_from_candidate(candidate: dict[str, Any], idx: int, theme
         "change": 0,
         "pct": _terminal_live_value(metrics.get("change_pct")),
         "foreign": foreign,
-        "trend": trend,
-        "streak": max(1, min(20, score + idx % 4)),
+        "foreign_amount": foreign_amount,
+        "program": program,
+        "program_amount": program_amount,
+        "institution": institution,
+        "institution_amount": institution_amount,
+        "individual": individual,
+        "individual_amount": individual_amount,
+        "trend": program,
+        "streak": None,
+        "amount": round(abs(trading_value) / 100_000_000, 1) if trading_value is not None else None,
         "score": max(50, min(100, 55 + score * 9)),
         "source": "kiwoom_rank_scan",
+        "flow_exact": True,
+        "flow_amount_unit": "million_krw",
+        "quote_status": "kiwoom" if trading_value is not None else "needs_quote",
+        "product": _is_terminal_excluded_product(code, name),
     }
 
 
@@ -3828,13 +5526,30 @@ def _terminal_sell_rows_from_rank_scan(scan: dict[str, Any], theme_by_code: dict
     rows: list[dict[str, Any]] = []
     sections = scan.get("sections") if isinstance(scan.get("sections"), dict) else {}
     for item in ((sections.get("foreign_institution") or {}).get("rows") or []):
-        sell_pairs = [
+        flow_pairs = [
+            (
+                item.get("foreign_net_buy_code") or item.get("code"),
+                item.get("foreign_net_buy_name") or item.get("name"),
+                item.get("foreign_net_buy_quantity"),
+                item.get("foreign_net_buy_amount"),
+                "외국인",
+                1,
+            ),
+            (
+                item.get("institution_net_buy_code"),
+                item.get("institution_net_buy_name"),
+                item.get("institution_net_buy_quantity"),
+                item.get("institution_net_buy_amount"),
+                "기관",
+                1,
+            ),
             (
                 item.get("foreign_net_sell_code"),
                 item.get("foreign_net_sell_name"),
                 item.get("foreign_net_sell_quantity"),
                 item.get("foreign_net_sell_amount"),
                 "외국인",
+                -1,
             ),
             (
                 item.get("institution_net_sell_code"),
@@ -3842,15 +5557,18 @@ def _terminal_sell_rows_from_rank_scan(scan: dict[str, Any], theme_by_code: dict
                 item.get("institution_net_sell_quantity"),
                 item.get("institution_net_sell_amount"),
                 "기관",
+                -1,
             ),
         ]
-        for code_value, name, qty, amount, label in sell_pairs:
+        for code_value, name, qty, amount, label, sign in flow_pairs:
             code = str(code_value or "").strip()
-            if not re.fullmatch(r"\d{6}", code or ""):
+            if not re.fullmatch(r"[0-9A-Z]{6}", code or ""):
                 continue
-            if _is_terminal_excluded_product(code, name):
-                continue
-            flow_value = -abs(_terminal_live_value(qty, amount))
+            flow_qty = _kiwoom_rank_share_quantity(qty)
+            flow_amount = _first_number(amount)
+            quantity_value = sign * abs(flow_qty) if flow_qty is not None else None
+            amount_value = sign * abs(flow_amount) if flow_amount is not None else None
+            is_foreign = label == "외국인"
             rows.append(
                 {
                     "code": code,
@@ -3859,16 +5577,75 @@ def _terminal_sell_rows_from_rank_scan(scan: dict[str, Any], theme_by_code: dict
                     "price": int(abs(_terminal_live_value(item.get("current_price"), default=0))) or None,
                     "change": 0,
                     "pct": _terminal_live_value(item.get("change_pct")),
-                    "foreign": flow_value,
-                    "trend": flow_value,
+                    "foreign": quantity_value if is_foreign else None,
+                    "foreign_amount": amount_value if is_foreign else None,
+                    "institution": None if is_foreign else quantity_value,
+                    "institution_amount": None if is_foreign else amount_value,
+                    "program": None,
+                    "program_amount": None,
+                    "individual": None,
+                    "individual_amount": None,
+                    "trend": None,
                     "streak": -max(1, min(20, len(rows) + 1)),
+                    "amount": None,
                     "score": max(50, 90 - len(rows)),
                     "source": "kiwoom_rank_scan",
+                    "flow_exact": True,
+                    "flow_amount_unit": "million_krw",
+                    "quote_status": "needs_quote",
+                    "product": _is_terminal_excluded_product(code, name),
                 }
             )
+    for item in ((sections.get("program_net_buy") or {}).get("rows") or []):
+        code = str(item.get("code") or "").strip()
+        name = item.get("name") or code
+        if not re.fullmatch(r"[0-9A-Z]{6}", code or ""):
+            continue
+        program_qty = _kiwoom_rank_share_quantity(item.get("program_net_buy_quantity"))
+        rows.append(
+            {
+                "code": code,
+                "name": name,
+                "theme": theme_by_code.get(code, "프로그램"),
+                "price": int(abs(_terminal_live_value(item.get("current_price"), default=0))) or None,
+                "change": 0,
+                "pct": _terminal_live_value(item.get("change_pct")),
+                "foreign": None,
+                "foreign_amount": None,
+                "institution": None,
+                "institution_amount": None,
+                "program": program_qty,
+                "program_amount": _first_number(item.get("program_net_buy_amount")),
+                "individual": None,
+                "individual_amount": None,
+                "trend": program_qty,
+                "streak": 0,
+                "amount": None,
+                "score": max(50, 90 - len(rows)),
+                "source": "kiwoom_rank_scan",
+                "flow_exact": True,
+                "flow_amount_unit": "million_krw",
+                "quote_status": "needs_quote",
+                "product": _is_terminal_excluded_product(code, name),
+            }
+        )
     deduped: dict[str, dict[str, Any]] = {}
     for row in rows:
-        deduped.setdefault(str(row.get("code") or ""), row)
+        code = str(row.get("code") or "")
+        current = deduped.setdefault(code, row)
+        for key in (
+            "foreign",
+            "foreign_amount",
+            "institution",
+            "institution_amount",
+            "program",
+            "program_amount",
+            "individual",
+            "individual_amount",
+            "trend",
+        ):
+            if row.get(key) not in (None, ""):
+                current[key] = row.get(key)
     return list(deduped.values())
 
 
@@ -3961,16 +5738,24 @@ def _build_terminal_payload_from_rows(
     source: str = "demo",
     source_environment: Any = None,
     collected_at: Any = None,
+    include_products: bool = False,
 ) -> dict[str, Any]:
     all_stocks = [dict(row) for row in stocks] or [dict(row) for row in HUKE_STOCKS]
-    filtered_stocks = _terminal_filter_stocks(all_stocks, query)
-    sectors = _huke_theme_sectors(all_stocks)
+    # 테마/발굴/섹터는 항상 개별종목만(ETF 제외). ETF는 "ETF 포함" 토글 시 수급 흐름에만 들어간다.
+    non_product_stocks = [row for row in all_stocks if not row.get("product")]
+    filtered_stocks = _terminal_filter_stocks(non_product_stocks, query)
+    sectors = _huke_theme_sectors(non_product_stocks)
     positive = sum(1 for row in sectors if row["pct"] > 0)
     negative = sum(1 for row in sectors if row["pct"] < 0)
     buy_rows = sorted(filtered_stocks, key=lambda row: (row.get("streak") or 0, row.get("foreign") or 0), reverse=True)
-    sell_source = _terminal_filter_stocks(sell_rows or all_stocks, query)
+    # 수급 흐름 입력: include_products면 ETF 포함, 아니면 개별종목만.
+    flow_buy_source = _terminal_filter_stocks(all_stocks if include_products else non_product_stocks, query)
+    sell_base = sell_rows if sell_rows is not None else all_stocks
+    if not include_products:
+        sell_base = [row for row in sell_base if not row.get("product")]
+    sell_source = _terminal_filter_stocks(sell_base, query)
     sell_rank_rows = sorted(sell_source, key=lambda row: (row.get("streak") or 0, row.get("foreign") or 0))
-    theme_stocks = _huke_theme_stock_map(sectors, all_stocks)
+    theme_stocks = _huke_theme_stock_map(sectors, non_product_stocks)
     theme_stocks.update(_huke_theme_subtheme_stock_maps(sectors))
     sectors = _sync_theme_sector_breadth(sectors, theme_stocks)
     positive = sum(1 for row in sectors if row["pct"] > 0)
@@ -3989,7 +5774,8 @@ def _build_terminal_payload_from_rows(
     if live_error:
         warnings.append(live_error)
     discovery_payload = build_discovery_payload(filtered_stocks, collected_at=collected)
-    flow_payload = _build_huke_flow_payload(filtered_stocks, sell_rank_rows, theme_stocks, latest=now.strftime("%Y.%m.%d"))
+    flow_payload = _build_huke_flow_payload(flow_buy_source, sell_rank_rows, theme_stocks, latest=now.strftime("%Y.%m.%d"), include_products=include_products)
+    preferred_fetcher = _fetch_naver_stock_quote if live_status != "fallback" else None
     return {
         "brand": "KR Stock Agent",
         "db_rows": 3695858,
@@ -4013,13 +5799,13 @@ def _build_terminal_payload_from_rows(
             "theme_stocks": theme_stocks,
         },
         "flow": flow_payload,
-        "preferred": build_preferred_share_payload(collected_at=collected),
+        "preferred": build_preferred_share_payload(collected_at=collected, fetcher=preferred_fetcher),
         "discovery": discovery_payload,
         "chart_conditions": build_chart_condition_payload(discovery_payload, collected_at=collected),
         "forecast": {
             "cards": [
                 {"name": "예측판", "value": "관찰 우위", "note": "수급/추세 동시 충족 후보 중심"},
-                {"name": "수학적모델", "value": "조건 점수 83", "note": "상대강도, 추세, 유동성 가중"},
+                {"name": "수학적모델", "value": "조건 점수 83", "note": "상대강도, 추세, 유동성 기준"},
                 {"name": "우선주", "value": "본주 우선", "note": "우선주 수급 결측은 별도 표시"},
             ]
         },
@@ -4027,7 +5813,7 @@ def _build_terminal_payload_from_rows(
     }
 
 
-def build_huke_terminal_payload(query: Any = "", *, use_live: bool = False, force_refresh: bool = False) -> dict[str, Any]:
+def build_huke_terminal_payload(query: Any = "", *, use_live: bool = False, force_refresh: bool = False, include_products: bool = False) -> dict[str, Any]:
     live_payload, live_status, live_error = _terminal_live_snapshot(use_live, force_refresh=force_refresh)
     if live_payload and live_payload.get("stocks"):
         return _build_terminal_payload_from_rows(
@@ -4039,6 +5825,7 @@ def build_huke_terminal_payload(query: Any = "", *, use_live: bool = False, forc
             source="kiwoom_rank_scan",
             source_environment=live_payload.get("source_environment"),
             collected_at=live_payload.get("collected_at"),
+            include_products=include_products,
         )
     return _build_terminal_payload_from_rows(
         [dict(row) for row in HUKE_STOCKS],
@@ -4046,7 +5833,575 @@ def build_huke_terminal_payload(query: Any = "", *, use_live: bool = False, forc
         live_status=live_status,
         live_error=live_error,
         source="fallback_seed",
+        include_products=include_products,
     )
+
+
+# --- 테마 세부 종목맵: 종목별 실제 수급(외국인/기관/프로그램/개인) 일괄 조회 + 캐시 ---
+_THEME_SUPPLY_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_THEME_SUPPLY_TTL_SECONDS = 600
+_THEME_SUPPLY_FAIL_TTL_SECONDS = 120
+_THEME_SUPPLY_DEFAULT_LIMIT = 48
+_THEME_SUPPLY_MAX_WORKERS = 6
+_FLOW_PERIOD_CACHE: dict[str, tuple[float, dict[str, dict[str, Any]] | None]] = {}
+_FLOW_PERIOD_TTL_SECONDS = 600
+_FLOW_PERIOD_MAX_WORKERS = 6
+_FLOW_PERIOD_DEFAULT_LIMIT = 40
+
+# 프로그램 기간 수급(ka90013)은 종목당 페이징이 필요해 비용이 크다 → 투자자=프로그램일 때만 조건부 로드.
+_PROGRAM_PERIOD_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_PROGRAM_PERIOD_TTL_SECONDS = 600
+_KA90013_MAX_PAGES = 3  # 페이지당 ~20행 → 약 60행(1d/5d/20d/60d 커버). 데이터 부족한 120d는 None.
+
+
+def _supply_summary_to_flow_values(supply_summary: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """build_supply_summary 결과(프로그램/외국인/기관/개인)를 flow metric 키로 변환한다."""
+
+    by_label: dict[str, dict[str, Any]] = {}
+    for item in supply_summary or []:
+        base = str(item.get("label") or "").split("(")[0].strip()
+        if base:
+            by_label[base] = item
+
+    def _qty(base: str) -> int | None:
+        value = by_label.get(base, {}).get("qty")
+        return int(value) if isinstance(value, (int, float)) else None
+
+    def _amt(base: str) -> float | None:
+        value = by_label.get(base, {}).get("amount")
+        return float(value) if isinstance(value, (int, float)) else None
+
+    values = {"foreign": _qty("외국인"), "program": _qty("프로그램"), "institution": _qty("기관"), "individual": _qty("개인")}
+    amounts = {"foreign": _amt("외국인"), "program": _amt("프로그램"), "institution": _amt("기관"), "individual": _amt("개인")}
+    return values, amounts
+
+
+def _fetch_symbol_supply_flow_row(client: Any, code: str) -> dict[str, Any] | None:
+    """종목 1개의 실제 수급을 조회해 트리맵이 바로 쓰는 flow-row 형태로 변환(+캐시)한다."""
+
+    now = time.time()
+    cached = _THEME_SUPPLY_CACHE.get(code)
+    if cached is not None:
+        ts, payload = cached
+        ttl = _THEME_SUPPLY_TTL_SECONDS if payload is not None else _THEME_SUPPLY_FAIL_TTL_SECONDS
+        if now - ts < ttl:
+            return payload
+    try:
+        from .kr.flow.symbol_flow import build_krx_symbol_flow_snapshot_v2
+    except ImportError:  # direct script execution
+        from kr.flow.symbol_flow import build_krx_symbol_flow_snapshot_v2
+    result: dict[str, Any] | None = None
+    try:
+        snapshot = build_krx_symbol_flow_snapshot_v2(client, code)
+        evidence = {"symbol": code, "symbol_flow": snapshot, "collected_at": snapshot.get("collected_at")}
+        values, amounts = _supply_summary_to_flow_values(build_supply_summary(evidence))
+        if any(v is not None for v in values.values()) or any(a is not None for a in amounts.values()):
+            metric = {
+                **values,
+                "trend": values.get("program"),
+                "ratio": None,
+                "streak": 0,
+                "recent_exit": False,
+                "ratios": {investor: None for investor in values},
+                "streaks": {investor: 0 for investor in values},
+                "recent_exits": {investor: False for investor in values},
+                "amounts": amounts,
+                "amount_unit": "won",
+                "exact": True,
+                "source": "theme_symbol_supply",
+            }
+            result = {
+                "code": code,
+                "flow_exact": True,
+                "source": "theme_symbol_supply",
+                "amount_unit": "won",
+                "amounts": amounts,
+                "periods": {period: dict(metric) for period in FLOW_PERIODS},
+                "collected_at": snapshot.get("collected_at"),
+                **values,
+                "trend": values.get("program"),
+            }
+    except Exception:  # pragma: no cover - 실제 API/환경 의존
+        result = None
+    _THEME_SUPPLY_CACHE[code] = (now, result)
+    return result
+
+
+class UnknownThemeError(ValueError):
+    def __init__(self, theme: str, available: list[str]) -> None:
+        self.theme = theme
+        self.available = available
+        super().__init__("선택한 테마의 종목 데이터가 없습니다.")
+
+
+def _theme_stock_rows_map() -> dict[str, list[dict[str, Any]]]:
+    all_stocks = [dict(row) for row in HUKE_STOCKS]
+    sectors = _huke_theme_sectors(all_stocks)
+    theme_stocks = _huke_theme_stock_map(sectors, all_stocks)
+    theme_stocks.update(_huke_theme_subtheme_stock_maps(sectors))
+    return theme_stocks
+
+
+def _available_theme_names(theme_stocks: dict[str, list[dict[str, Any]]] | None = None, *, limit: int = 80) -> list[str]:
+    names: list[str] = []
+
+    def add(name: Any) -> None:
+        text = str(name or "").strip()
+        if text and text not in names:
+            names.append(text)
+
+    for name in sorted((theme_stocks or {}).keys()):
+        add(name)
+    for row in HUKE_THEME_SECTORS:
+        add(_theme_sector_canonical_name(row.get("name")))
+    data = _load_krx_theme_universe()
+    for item in data.get("themes") or []:
+        if not isinstance(item, dict):
+            continue
+        add(item.get("parent_theme"))
+        add(item.get("name"))
+        add(_theme_sector_canonical_name(item.get("parent_theme")))
+        add(_theme_sector_canonical_name(item.get("name")))
+    return names[:limit]
+
+
+def _theme_rows_for_request(theme: Any, *, theme_stocks: dict[str, list[dict[str, Any]]] | None = None) -> tuple[str, list[dict[str, Any]]]:
+    theme_name = str(theme or "").strip()
+    if not theme_name:
+        raise ValueError("theme이 필요합니다.")
+    stock_map = theme_stocks or _theme_stock_rows_map()
+    rows = [dict(row) for row in (stock_map.get(theme_name) or [])]
+    if not rows:
+        rows = _theme_universe_rows_for(theme_name)
+    if not rows:
+        raise UnknownThemeError(theme_name, _available_theme_names(stock_map))
+    return theme_name, rows
+
+
+def build_theme_supply_payload(theme: Any, *, limit: Any = _THEME_SUPPLY_DEFAULT_LIMIT, force_refresh: bool = False) -> dict[str, Any]:
+    """세부 종목맵용으로 테마 상위 N종목의 실제 수급을 종목별로 일괄 조회한다."""
+
+    theme_name, rows = _theme_rows_for_request(theme)
+    try:
+        limit_n = max(1, min(int(limit or _THEME_SUPPLY_DEFAULT_LIMIT), 48))
+    except (TypeError, ValueError):
+        limit_n = _THEME_SUPPLY_DEFAULT_LIMIT
+    targets: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for row in sorted(rows, key=lambda r: float(_to_number(r.get("amount")) or 0), reverse=True):
+        code = str(row.get("code") or "").strip()
+        if re.fullmatch(r"\d{6}", code or "") and code not in seen:
+            seen.add(code)
+            targets.append((code, str(row.get("name") or code)))
+        if len(targets) >= limit_n:
+            break
+    if force_refresh:
+        for code, _name in targets:
+            _THEME_SUPPLY_CACHE.pop(code, None)
+    rows_out: list[dict[str, Any]] = []
+    if targets:
+        try:
+            from .kr.kiwoom.client import build_kiwoom_data_client
+        except ImportError:  # direct script execution
+            from kr.kiwoom.client import build_kiwoom_data_client
+        client = build_kiwoom_data_client()
+        codes = [code for code, _name in targets]
+        names = {code: name for code, name in targets}
+        worker_count = max(1, min(_THEME_SUPPLY_MAX_WORKERS, len(codes)))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            for code, flow_row in zip(codes, executor.map(lambda target_code: _fetch_symbol_supply_flow_row(client, target_code), codes)):
+                if flow_row:
+                    enriched = dict(flow_row)
+                    enriched["name"] = names.get(code) or code
+                    rows_out.append(enriched)
+    return {
+        "theme": theme_name,
+        "rows": rows_out,
+        "requested": len(targets),
+        "resolved": len(rows_out),
+        "limit": limit_n,
+        "source": "kiwoom_symbol_flow_v2",
+        "collected_at": datetime.now(KST).replace(microsecond=0).isoformat(),
+    }
+
+
+def _fetch_flow_period_row(client: Any, code: str, *, force_refresh: bool = False, basis: str = "amount") -> dict[str, Any] | None:
+    """ka10059 일별 시계열로 종목 한 개의 기간별(1D~120D) 누적 수급 + 현재가/등락률을 만든다.
+
+    화면 표시기준(basis)에 해당하는 콜만 호출해 속도를 2배로: 금액=amt_qty_tp 1, 수량=2.
+    연속일/수급비율은 받은 쪽에서 계산되므로 한 콜로 충분하다.
+    """
+
+    basis = "quantity" if str(basis).lower() == "quantity" else "amount"
+    cache_key = f"{code}:{basis}"
+    now = time.time()
+    if not force_refresh:
+        cached = _FLOW_PERIOD_CACHE.get(cache_key)
+        if cached and now - cached[0] < _FLOW_PERIOD_TTL_SECONDS:
+            return cached[1]
+    try:
+        from .kr.flow.symbol_flow import _call_ka10059
+    except ImportError:  # direct script execution
+        from kr.flow.symbol_flow import _call_ka10059
+    result: dict[str, Any] | None = None
+    try:
+        today = datetime.now(KST).strftime("%Y%m%d")
+        if basis == "quantity":
+            fetched = _call_ka10059(client, code, today, amt_qty_tp="2")
+            periods = _ka10059_period_sums(fetched.rows, [])
+        else:
+            fetched = _call_ka10059(client, code, today, amt_qty_tp="1")
+            periods = _ka10059_period_sums([], fetched.rows)
+        if any(periods[p].get("ratio") is not None or periods[p].get("amounts", {}).get("foreign") is not None or periods[p].get("foreign") is not None for p in periods):
+            latest = _ka10059_rows_desc(fetched.rows)
+            price = None
+            pct = None
+            if latest:
+                price_raw = _to_number(latest[0].get("cur_prc"))
+                price = int(abs(price_raw)) if price_raw is not None else None
+                pct_raw = _to_number(latest[0].get("flu_rt"))
+                pct = round(pct_raw / 100, 2) if pct_raw is not None else None  # ka10059 flu_rt은 0.01% 단위(×100)
+            result = {"periods": periods, "price": price, "pct": pct}
+    except Exception:  # pragma: no cover - 실제 API/환경 의존
+        result = None
+    _FLOW_PERIOD_CACHE[cache_key] = (now, result)
+    return result
+
+
+def _fetch_ka90013_rows(client: Any, code: str, today: str) -> list[dict[str, Any]]:
+    """ka90013(종목일별프로그램매매추이) 일별 원본 행을 날짜 내림차순으로 반환. 실패 시 [].
+
+    페이지당 ~20행이라 _KA90013_MAX_PAGES만큼만 받는다. 프로그램 기간 누적/일별 패널이 공유한다.
+    """
+
+    try:
+        from .kr.flow.symbol_flow import _is_rate_limited_error, _retry_after_seconds, _throttle_ka10059
+        from .kr.kiwoom.collectors import call_market_tr
+    except ImportError:  # direct script execution
+        from kr.flow.symbol_flow import _is_rate_limited_error, _retry_after_seconds, _throttle_ka10059
+        from kr.kiwoom.collectors import call_market_tr
+
+    def _page(cont: str, nkey: str) -> Any:
+        for attempt in range(3):
+            _throttle_ka10059(client)
+            try:
+                return call_market_tr(
+                    client,
+                    "ka90013",
+                    {"amt_qty_tp": "2", "stk_cd": code, "date": today},
+                    cont_yn=cont,
+                    next_key=nkey,
+                )
+            except Exception as exc:  # pragma: no cover - 레이트리밋 의존
+                if not _is_rate_limited_error(exc) or attempt == 2:
+                    raise
+                time.sleep(_retry_after_seconds(exc, 0.9 * (attempt + 1)))
+        return None
+
+    rows: list[dict[str, Any]] = []
+    cont_yn, next_key = "N", ""
+    for _ in range(_KA90013_MAX_PAGES):
+        res = _page(cont_yn, next_key)
+        if res is None:
+            break
+        rows.extend(row for row in (res.rows or []) if isinstance(row, dict))
+        cont_yn = (res.cont_yn or "N").upper()
+        next_key = res.next_key or ""
+        if cont_yn != "Y" or not next_key:
+            break
+    return _ka10059_rows_desc(rows)  # 날짜 내림차순(최근 우선)
+
+
+def _fetch_program_period_row(client: Any, code: str, *, force_refresh: bool = False) -> dict[str, Any] | None:
+    """ka90013(종목일별프로그램매매추이)로 프로그램 기간별 순매수(수량/금액)+연속일을 만든다.
+
+    페이지당 ~20행이라 _KA90013_MAX_PAGES만큼만 받아 채울 수 있는 기간만 채운다(나머지 None).
+    """
+
+    now = time.time()
+    if not force_refresh:
+        cached = _PROGRAM_PERIOD_CACHE.get(code)
+        if cached and now - cached[0] < _PROGRAM_PERIOD_TTL_SECONDS:
+            return cached[1]
+    result: dict[str, Any] | None = None
+    try:
+        today = datetime.now(KST).strftime("%Y%m%d")
+        rows = _fetch_ka90013_rows(client, code, today)
+        if rows:
+            qty_series = [float(_to_number(row.get("prm_netprps_qty")) or 0) for row in rows]
+            streak = _signed_run_length(qty_series)
+            periods: dict[str, Any] = {}
+            for pkey, ndays in FLOW_PERIOD_DAYS.items():
+                if len(rows) < ndays:
+                    periods[pkey] = None  # 그 기간을 채울 데이터가 부족 → 표시 안 함(오해 방지)
+                    continue
+                chunk = rows[:ndays]
+                qty = int(sum(float(_to_number(row.get("prm_netprps_qty")) or 0) for row in chunk))
+                amt = round(sum(float(_to_number(row.get("prm_netprps_amt")) or 0) for row in chunk), 2)
+                vol = sum(float(_to_number(row.get("trde_qty")) or 0) for row in chunk)
+                periods[pkey] = {"qty": qty, "amt": amt, "ratio": round(100.0 * qty / vol, 2) if vol else None}
+            result = {"periods": periods, "streak": streak}
+    except Exception:  # pragma: no cover - 실제 API/환경 의존
+        result = None
+    _PROGRAM_PERIOD_CACHE[code] = (now, result)
+    return result
+
+
+_FLOW_DAILY_DEFAULT_DAYS = 10
+
+
+def build_flow_daily_payload(code: Any, *, days: Any = _FLOW_DAILY_DEFAULT_DAYS, basis: str = "amount") -> dict[str, Any]:
+    """수급 순위에서 종목 클릭 시 오른쪽 패널에 뿌릴 '최근 2주 일별 수급'.
+
+    순위표와 동일 소스(ka10059 투자자 + ka90013 프로그램)로 5주체(외국인/기관/개인/연기금/프로그램)의
+    일별 순매수를 날짜 내림차순으로 반환한다. amount는 백만원(÷100=억), quantity는 주.
+    """
+
+    basis = "quantity" if str(basis).lower() == "quantity" else "amount"
+    clean = _clean_chart_symbol(code)
+    if not re.fullmatch(r"[0-9A-Z]{6}", clean or ""):
+        raise ValueError("6자리 종목코드가 필요합니다.")
+    try:
+        days_n = max(1, min(int(days), 30))
+    except (TypeError, ValueError):
+        days_n = _FLOW_DAILY_DEFAULT_DAYS
+
+    try:
+        from .kr.kiwoom.client import build_kiwoom_data_client
+        from .kr.flow.symbol_flow import _call_ka10059
+    except ImportError:  # direct script execution
+        from kr.kiwoom.client import build_kiwoom_data_client
+        from kr.flow.symbol_flow import _call_ka10059
+
+    client = build_kiwoom_data_client()
+    today = datetime.now(KST).strftime("%Y%m%d")
+    amt_qty_tp = "2" if basis == "quantity" else "1"
+    fetched = _call_ka10059(client, clean, today, amt_qty_tp=amt_qty_tp)
+    inv_rows = _ka10059_rows_desc(fetched.rows)[:days_n]
+
+    # 프로그램(ka90013)은 별도 TR — 날짜별 값 맵. amount=prm_netprps_amt(백만원), quantity=prm_netprps_qty(주).
+    prog_col = "prm_netprps_qty" if basis == "quantity" else "prm_netprps_amt"
+    prog_by_date: dict[str, float] = {}
+    try:
+        for prow in _fetch_ka90013_rows(client, clean, today):
+            pdate = str(prow.get("dt") or prow.get("date") or "")
+            pval = _to_number(prow.get(prog_col))
+            if pdate and pval is not None:
+                prog_by_date[pdate] = pval
+    except Exception:  # pragma: no cover - 실제 API/환경 의존
+        prog_by_date = {}
+
+    rows_out: list[dict[str, Any]] = []
+    for row in inv_rows:
+        date = str(row.get("dt") or row.get("date") or "")
+        entry: dict[str, Any] = {"date": date}
+        for investor, col in _KA10059_INVESTOR_COLS.items():
+            entry[investor] = _to_number(row.get(col))
+        entry["program"] = prog_by_date.get(date)
+        price_raw = _to_number(row.get("cur_prc"))
+        entry["price"] = int(abs(price_raw)) if price_raw is not None else None
+        pct_raw = _to_number(row.get("flu_rt"))
+        entry["pct"] = round(pct_raw / 100, 2) if pct_raw is not None else None  # flu_rt은 0.01% 단위
+        rows_out.append(entry)
+
+    return {
+        "ok": True,
+        "code": clean,
+        "basis": basis,
+        "amount_unit": "million_krw",
+        "days": days_n,
+        "rows": rows_out,
+        "source": "ka10059_daily+ka90013",
+        "collected_at": datetime.now(KST).replace(microsecond=0).isoformat(),
+    }
+
+
+def _merge_program_into_periods(periods: dict[str, Any], program: dict[str, Any] | None) -> None:
+    """ka10059 기간 metric에 프로그램(수량/금액/비율/연속일)을 주입한다."""
+
+    streak = int((program or {}).get("streak") or 0)
+    prog_periods = (program or {}).get("periods") or {}
+    for pkey, metric in periods.items():
+        if not isinstance(metric, dict):
+            continue
+        pp = prog_periods.get(pkey) if isinstance(prog_periods, dict) else None
+        metric["program"] = pp.get("qty") if isinstance(pp, dict) else None
+        metric.setdefault("amounts", {})["program"] = pp.get("amt") if isinstance(pp, dict) else None
+        metric.setdefault("ratios", {})["program"] = pp.get("ratio") if isinstance(pp, dict) else None
+        metric.setdefault("streaks", {})["program"] = streak if isinstance(pp, dict) else 0
+
+
+def build_flow_periods_payload(codes: Any, *, limit: Any = _FLOW_PERIOD_DEFAULT_LIMIT, force_refresh: bool = False, with_program: bool = False, basis: str = "amount") -> dict[str, Any]:
+    """수급 순위에 보이는 종목들의 진짜 기간별(1D/5D/20D/60D/120D) 수급을 종목별로 계산한다."""
+
+    basis = "quantity" if str(basis).lower() == "quantity" else "amount"
+
+    if isinstance(codes, str):
+        raw = [part.strip() for part in codes.split(",")]
+    else:
+        raw = [str(part or "").strip() for part in (codes or [])]
+    try:
+        limit_n = max(1, min(int(limit or _FLOW_PERIOD_DEFAULT_LIMIT), 60))
+    except (TypeError, ValueError):
+        limit_n = _FLOW_PERIOD_DEFAULT_LIMIT
+    targets: list[str] = []
+    for value in raw:
+        code = value[1:] if value[:1].upper() == "A" and value[1:].isdigit() else value
+        code = str(code or "").strip().upper()
+        # 6자리 숫자(일반주) + 영숫자 단축코드(ETF/ETN, 예: 0197X0) 모두 허용.
+        if re.fullmatch(r"[0-9A-Z]{6}", code) and code not in targets:
+            targets.append(code)
+        if len(targets) >= limit_n:
+            break
+    rows_out: dict[str, dict[str, Any]] = {}
+    if targets:
+        try:
+            from .kr.kiwoom.client import build_kiwoom_data_client
+        except ImportError:  # direct script execution
+            from kr.kiwoom.client import build_kiwoom_data_client
+        client = build_kiwoom_data_client()
+        worker_count = max(1, min(_FLOW_PERIOD_MAX_WORKERS, len(targets)))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            fetched = executor.map(lambda target: _fetch_flow_period_row(client, target, force_refresh=force_refresh, basis=basis), targets)
+            for code, entry in zip(targets, fetched):
+                if entry and entry.get("periods"):
+                    rows_out[code] = {"code": code, "periods": entry["periods"], "price": entry.get("price"), "pct": entry.get("pct")}
+        if with_program and rows_out:
+            prog_targets = list(rows_out.keys())
+            prog_workers = max(1, min(_FLOW_PERIOD_MAX_WORKERS, len(prog_targets)))
+            with ThreadPoolExecutor(max_workers=prog_workers) as executor:
+                progs = executor.map(lambda target: _fetch_program_period_row(client, target, force_refresh=force_refresh), prog_targets)
+                for code, program in zip(prog_targets, progs):
+                    _merge_program_into_periods(rows_out[code]["periods"], program)
+    note = (
+        "외국인/기관/개인/연기금은 ka10059 기간 누적. 프로그램은 ka90013으로 데이터 채워지는 기간만(최근 1d/5d/20d/60d 위주, 120d는 부족 시 빈값)."
+        if with_program
+        else "프로그램은 ka10059 미제공으로 기간 누적 없음(외국인/기관/개인/연기금만). 프로그램 선택 시 ka90013으로 별도 조회."
+    )
+    return {
+        "rows": rows_out,
+        "requested": len(targets),
+        "resolved": len(rows_out),
+        "periods": list(FLOW_PERIOD_DAYS),
+        "source": "ka10059_period",
+        "program_loaded": bool(with_program),
+        "note": note,
+        "collected_at": datetime.now(KST).replace(microsecond=0).isoformat(),
+    }
+
+
+def build_theme_quote_payload(theme: Any, *, force_refresh: bool = False) -> dict[str, Any]:
+    theme_name, rows = _theme_rows_for_request(theme)
+    enriched = _enrich_theme_rows_with_quotes(rows, force_refresh=force_refresh)
+    verified = sum(1 for row in enriched if row.get("quote_status") == "verified")
+    missing = sum(1 for row in enriched if row.get("quote_status") != "verified")
+    return {
+        "theme": theme_name,
+        "rows": sorted(enriched, key=lambda row: float(_to_number(row.get("amount")) or 0), reverse=True)[:48],
+        "source": "naver_mobile_stock",
+        "verified_count": verified,
+        "missing_count": missing,
+        "force_refresh": bool(force_refresh),
+        "collected_at": datetime.now(KST).replace(microsecond=0).isoformat(),
+    }
+
+
+def build_market_turnover_payload() -> dict[str, Any]:
+    reason = "시장별 총거래대금 원자료를 제공하는 로컬 수집기가 없습니다."
+    collected_at = datetime.now(KST).replace(microsecond=0).isoformat()
+    return {
+        "available": False,
+        "source": "not_available",
+        "reason": reason,
+        "unit": "won",
+        "markets": {
+            "kospi": {"available": False, "value": None, "reason": reason},
+            "kosdaq": {"available": False, "value": None, "reason": reason},
+        },
+        "collected_at": collected_at,
+    }
+
+
+def _public_external_error(operation: str) -> dict[str, Any]:
+    return {"error": f"{operation} 중 일시적인 오류가 발생했습니다.", "retryable": True}
+
+
+def _unknown_theme_payload(exc: UnknownThemeError) -> dict[str, Any]:
+    return {"error": "unknown theme", "message": str(exc), "theme": exc.theme, "available": exc.available}
+
+
+def build_theme_quote_batch_payload(themes: Any, *, force_refresh: bool = False) -> dict[str, Any]:
+    if isinstance(themes, str):
+        raw_theme_names = [part.strip() for part in themes.split(",")]
+    else:
+        raw_theme_names = [str(part or "").strip() for part in (themes or [])]
+    theme_names: list[str] = []
+    for name in raw_theme_names:
+        if name and name not in theme_names:
+            theme_names.append(name)
+    if not theme_names:
+        raise ValueError("theme 목록이 필요합니다.")
+    theme_names = theme_names[:16]
+
+    theme_stocks = _theme_stock_rows_map()
+    rows_by_theme: dict[str, list[dict[str, Any]]] = {}
+    codes: list[str] = []
+    seen_codes: set[str] = set()
+    first_unknown: UnknownThemeError | None = None
+    for theme_name in theme_names:
+        try:
+            theme_name, rows = _theme_rows_for_request(theme_name, theme_stocks=theme_stocks)
+        except UnknownThemeError as exc:
+            if first_unknown is None:
+                first_unknown = exc
+            continue
+        rows_by_theme[theme_name] = rows
+        for row in rows:
+            code = str(row.get("code") or "").strip()
+            if re.fullmatch(r"\d{6}", code) and code not in seen_codes:
+                seen_codes.add(code)
+                codes.append(code)
+    if not rows_by_theme and first_unknown is not None:
+        raise first_unknown
+    if not rows_by_theme:
+        raise ValueError("선택한 테마의 종목 데이터가 없습니다.")
+
+    quotes: dict[str, dict[str, Any]] = {}
+    if codes:
+        worker_count = max(1, min(14, len(codes)))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            for code, quote in zip(codes, executor.map(lambda item: _fetch_naver_stock_quote(item, force_refresh=force_refresh), codes)):
+                if isinstance(quote, dict):
+                    quotes[code] = quote
+
+    def fetch_quote(code: str) -> dict[str, Any] | None:
+        quote = quotes.get(str(code or "").strip())
+        return dict(quote) if isinstance(quote, dict) else None
+
+    collected_at = datetime.now(KST).replace(microsecond=0).isoformat()
+    payloads: list[dict[str, Any]] = []
+    for theme_name in theme_names:
+        rows = rows_by_theme.get(theme_name)
+        if not rows:
+            payloads.append({"theme": theme_name, "rows": [], "verified_count": 0, "missing_count": 0})
+            continue
+        enriched = _enrich_theme_rows_with_quotes(rows, fetcher=fetch_quote, max_workers=1, force_refresh=force_refresh)
+        verified = sum(1 for row in enriched if row.get("quote_status") == "verified")
+        missing = sum(1 for row in enriched if row.get("quote_status") != "verified")
+        payloads.append(
+            {
+                "theme": theme_name,
+                "rows": sorted(enriched, key=lambda row: float(_to_number(row.get("amount")) or 0), reverse=True)[:48],
+                "verified_count": verified,
+                "missing_count": missing,
+            }
+        )
+    return {
+        "themes": payloads,
+        "source": "naver_mobile_stock",
+        "force_refresh": bool(force_refresh),
+        "collected_at": collected_at,
+    }
 
 
 HTML = r"""<!doctype html>
@@ -4055,15 +6410,20 @@ HTML = r"""<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>KR Stock Agent UI</title>
+  <link rel="stylesheet" href="/assets/trading-journal.css" />
   <style>
     :root {
-      --bg: #0b1020;
-      --panel: #111827;
-      --panel2: #162033;
-      --text: #e5e7eb;
-      --muted: #9ca3af;
-      --line: #263246;
-      --accent: #60a5fa;
+      --bg0: #0d1013;
+      --bg1: #14181d;
+      --bg2: #1a2027;
+      --bg3: #212933;
+      --bg: var(--bg0);
+      --panel: var(--bg1);
+      --panel2: var(--bg2);
+      --text: #e8ecf1;
+      --muted: #9aa6b3;
+      --line: #2a323d;
+      --accent: #4f8ef7;
       --good: #22c55e;
       --mid: #f59e0b;
       --bad: #ef4444;
@@ -4071,27 +6431,50 @@ HTML = r"""<!doctype html>
       --page-gutter: clamp(12px, 1.6vw, 28px);
       --workspace-max-width: 1760px;
       --dashboard-side-width: clamp(340px, 28vw, 540px);
+      /* 유동 타입 스케일: 큰 화면에선 기존 px 유지, 창을 줄이면 비율에 맞춰 축소 */
+      --fs-2xs: clamp(10px, 0.35vw + 6.5px, 11px);
+      --fs-xs: clamp(10.5px, 0.4vw + 7px, 12px);
+      --fs-sm: clamp(11.5px, 0.45vw + 7.5px, 13px);
+      --fs-md: clamp(12px, 0.5vw + 8px, 14px);
+      --fs-base: clamp(13px, 0.5vw + 9px, 15px);
+      --fs-lg: clamp(14px, 0.7vw + 8.5px, 17px);
+      --fs-xl: clamp(15px, 0.8vw + 9px, 18px);
+      --fs-2xl: clamp(20px, 1.5vw + 9px, 28px);
+      /* 유동 박스 치수 */
+      --theme-cell-height: clamp(132px, 12vw, 168px);
+      --market-canvas-height: clamp(220px, 26vh, 320px);
+    }
+    body[data-theme="navy"] {
+      --bg0: #0b1020; --bg1: #111827; --bg2: #162033; --bg3: #1c2940;
+      --text: #eef1f6; --muted: #aab6c8; --line: #263246; --accent: #60a5fa;
+    }
+    body[data-theme="navy"] {
+      background:
+        radial-gradient(1100px 560px at 50% -14%, rgba(70,104,184,.16), transparent 60%),
+        linear-gradient(180deg, #0c1424 0%, #080e19 50%, #060a12 100%);
     }
     *, *::before, *::after { box-sizing: border-box; }
     :where(button, input, select, textarea) { min-width: 0; max-width: 100%; }
     :where(button) { overflow: hidden; text-overflow: ellipsis; }
     body {
       margin: 0;
-      background: radial-gradient(circle at top left, #172554 0, var(--bg) 34rem);
+      background: linear-gradient(180deg, #101418 0%, #0d1013 40%, #0b0e11 100%);
       color: var(--text);
       font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: var(--fs-base);
+      line-height: 1.55;
       overflow-x: hidden;
     }
     header { padding: 24px var(--page-gutter) 10px; width: 100%; max-width: var(--workspace-max-width); margin: 0 auto; }
-    h1 { margin: 0 0 8px; font-size: 28px; }
+    h1 { margin: 0 0 8px; font-size: var(--fs-2xl); }
     .sub { color: var(--muted); margin: 0; line-height: 1.5; }
     main { width: 100%; max-width: var(--workspace-max-width); margin: 0 auto; padding: 14px var(--page-gutter) 36px; }
     .panel {
-      background: linear-gradient(180deg, rgba(17,24,39,.96), rgba(17,24,39,.90));
+      background: var(--bg1);
       border: 1px solid var(--line);
       border-radius: 18px;
       padding: 18px;
-      box-shadow: 0 20px 60px rgba(0,0,0,.22);
+      box-shadow: 0 6px 20px rgba(0,0,0,.28);
       margin-bottom: 16px;
     }
     .resizable-box {
@@ -4290,48 +6673,44 @@ HTML = r"""<!doctype html>
     .dashboard-side .panel { margin-bottom: 12px; }
     .summary-panel .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .dashboard-side .supply-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .dashboard-side .quick-read-grid,
     .dashboard-side .decision-grid { grid-template-columns: 1fr; }
     .grid { display: grid; grid-template-columns: 1.2fr .8fr; gap: 16px; }
-    .quick-read-grid { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:12px; }
-    .quick-read-grid .panel { margin-bottom: 12px; }
     .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-    .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 14px; padding: 14px; min-height: 82px; }
-    .card .k { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
-    .card .v { font-size: 18px; font-weight: 800; word-break: keep-all; }
+    .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; min-height: 44px; }
+    .card .k { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+    .card .v { font-size: 16px; font-weight: 800; word-break: keep-all; }
     .stock-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 16px;
-      margin-bottom: 14px;
+      padding: 8px 12px;
+      margin-bottom: 8px;
       background: rgba(15, 23, 42, .78);
       border: 1px solid var(--line);
-      border-radius: 16px;
+      border-radius: 11px;
     }
-    .stock-name { font-size: 24px; font-weight: 900; letter-spacing: -.02em; }
-    .stock-code { color: var(--muted); font-size: 13px; margin-top: 3px; }
+    .stock-name { font-size: 17px; font-weight: 900; letter-spacing: -.02em; }
+    .stock-code { color: var(--muted); font-size: 11px; margin-top: 1px; }
     .stock-price-wrap { text-align: right; }
-    .stock-price { font-size: 23px; font-weight: 900; }
-    .stock-change { font-size: 14px; font-weight: 800; margin-top: 4px; }
-    .stock-meta { color: var(--muted); font-size: 12px; margin-top: 4px; max-width: 360px; }
+    .stock-price { font-size: 18px; font-weight: 900; }
+    .stock-change { font-size: 12px; font-weight: 800; margin-top: 2px; }
     .stock-change.good { color: #86efac; }
     .stock-change.bad { color: #fca5a5; }
     .stock-change.neutral, .stock-change.missing { color: var(--muted); }
     .chart-panel { padding: 0; overflow: hidden; background: #000; display:flex; flex-direction:column; }
     .chart-top {
-      display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:nowrap; overflow:hidden;
+      display:flex; align-items:center; justify-content:space-between; gap:8px 10px; flex-wrap:wrap; overflow:visible;
       padding: 14px 16px;
       border-bottom: 1px solid var(--line);
-      background: linear-gradient(180deg, rgba(15,23,42,.96), rgba(5,11,24,.92));
+      background: var(--bg1);
     }
     .chart-title { display:flex; align-items:baseline; gap:8px; min-width:0; flex:0 1 160px; overflow:hidden; }
-    .chart-title h2 { margin:0; font-size:18px; white-space:nowrap; flex:0 0 auto; }
-    .chart-sub { color:var(--muted); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; max-width:86px; }
+    .chart-title h2 { margin:0; font-size:var(--fs-xl); white-space:nowrap; flex:0 0 auto; }
+    .chart-sub { color:var(--muted); font-size:var(--fs-xs); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; max-width:86px; }
     .chart-period-picker {
       display:flex; align-items:center; gap:5px; min-height:var(--chart-toolbar-height, 32px); margin:0; min-width:0; flex:0 1 auto;
-      color:#cbd5e1; font-size:12px; font-weight:900;
+      color:#cbd5e1; font-size:var(--fs-xs); font-weight:900;
     }
     .chart-period-row, .chart-check-row {
       display:flex; align-items:center; justify-content:flex-start; gap:5px; flex-wrap:nowrap; flex:0 1 auto; min-width:0;
@@ -4339,33 +6718,33 @@ HTML = r"""<!doctype html>
     }
     .chart-period-picker select {
       width:clamp(52px, 8cqw, 96px); min-width:52px; max-width:96px; height:var(--chart-toolbar-height, 32px); box-sizing:border-box;
-      padding:0 20px 0 8px; border-radius:999px; font-size:12px; font-weight:900;
+      padding:0 20px 0 8px; border-radius:999px; font-size:var(--fs-xs); font-weight:900;
       background:#0f172a; color:#cbd5e1; border:1px solid rgba(96,165,250,.45);
     }
     .chart-actions {
-      display:flex; flex-direction:row; flex-wrap:nowrap; gap:5px; align-items:center; justify-content:flex-end;
-      flex:1 1 auto; min-width:0; overflow:hidden; container-type:inline-size; --chart-toolbar-height:32px;
+      display:flex; flex-direction:row; flex-wrap:wrap; gap:5px; align-items:center; justify-content:flex-end;
+      flex:1 1 auto; min-width:0; overflow:visible; container-type:inline-size; --chart-toolbar-height:32px;
     }
     .chart-controls {
-      display:flex; gap:5px; align-items:center; justify-content:flex-start; flex-wrap:nowrap; flex:0 1 auto; min-width:0;
+      display:flex; gap:5px; align-items:center; justify-content:flex-start; flex-wrap:wrap; flex:0 1 auto; min-width:0;
       min-height:var(--chart-toolbar-height, 32px);
     }
     .chart-check {
-      display:inline-flex; align-items:center; gap:4px; color:#cbd5e1; font-size:12px; font-weight:800; flex:0 1 auto; min-width:0;
+      display:inline-flex; align-items:center; gap:4px; color:#cbd5e1; font-size:var(--fs-xs); font-weight:800; flex:0 1 auto; min-width:0;
       height:var(--chart-toolbar-height, 32px); box-sizing:border-box;
       border:1px solid rgba(148,163,184,.22); background:rgba(15,23,42,.72); border-radius:999px; padding:0 7px;
       white-space:nowrap; margin:0;
     }
     .chart-check input { width:auto; padding:0; accent-color:#60a5fa; }
     .chart-controls select {
-      width:clamp(52px, 8cqw, 96px); min-width:52px; max-width:96px; padding:6px 20px 6px 8px; border-radius:999px; font-size:12px; font-weight:800;
+      width:clamp(52px, 8cqw, 96px); min-width:52px; max-width:96px; padding:6px 20px 6px 8px; border-radius:999px; font-size:var(--fs-xs); font-weight:800;
       background:#0f172a; color:#cbd5e1;
     }
     .chart-ma-menu { position:relative; display:flex; align-items:center; height:var(--chart-toolbar-height, 32px); flex:0 1 auto; min-width:0; }
     .chart-ma-button {
       width:clamp(70px, 8cqw, 88px); min-width:70px; max-width:88px; height:var(--chart-toolbar-height, 32px); box-sizing:border-box;
       padding:0 8px; border:1px solid rgba(96,165,250,.45); border-radius:999px;
-      background:#0f172a; color:#cbd5e1; font-size:12px; font-weight:900;
+      background:#0f172a; color:#cbd5e1; font-size:var(--fs-xs); font-weight:900;
       display:inline-flex; align-items:center; justify-content:space-between; gap:6px;
     }
     .chart-ma-button span, .chart-select-button span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
@@ -4395,7 +6774,7 @@ HTML = r"""<!doctype html>
     .chart-select-button {
       width:clamp(84px, 9cqw, 96px); min-width:84px; max-width:96px; height:var(--chart-toolbar-height, 32px); box-sizing:border-box;
       padding:0 8px; border:1px solid rgba(96,165,250,.45); border-radius:999px;
-      background:#0f172a; color:#cbd5e1; font-size:12px; font-weight:900;
+      background:#0f172a; color:#cbd5e1; font-size:var(--fs-xs); font-weight:900;
       display:inline-flex; align-items:center; justify-content:space-between; gap:6px;
     }
     .chart-select-button::after { content:"▾"; color:#93c5fd; font-size:10px; }
@@ -4407,17 +6786,24 @@ HTML = r"""<!doctype html>
     .chart-select-options.hidden { display:none; }
     .chart-select-option {
       display:flex; width:100%; border:0; border-radius:0; background:transparent; padding:8px 12px;
-      color:#cbd5e1; font-size:12px; font-weight:800; text-align:left; cursor:pointer;
+      color:#cbd5e1; font-size:var(--fs-xs); font-weight:800; text-align:left; cursor:pointer;
     }
     .chart-select-option:hover, .chart-select-option.is-selected { background:rgba(96,165,250,.18); color:#eff6ff; }
     .chart-reset {
       width:auto; height:var(--chart-toolbar-height, 32px); box-sizing:border-box;
       padding:0 9px; border:1px solid rgba(148,163,184,.28); border-radius:999px;
-      background:#111827; color:#e5e7eb; font-size:12px; font-weight:800;
+      background:#111827; color:#e5e7eb; font-size:var(--fs-xs); font-weight:800;
     }
     .chart-wrap { position:relative; height:clamp(520px, 48vh, 760px); min-height:320px; flex:1 1 auto; background:#000; }
     #priceChart { display:block; width:100%; height:100%; cursor:crosshair; touch-action:none; }
     #priceChart.dragging { cursor:grabbing; }
+    #priceChart.lwc-hidden { display:none; }
+    /* TradingView Lightweight Charts 컨테이너(메인 priceChart 전용). 기본 숨김, JS가 활성 시 표시. */
+    #priceChartLwc { display:none; position:absolute; inset:0; width:100%; height:100%; }
+    .price-chart-lwc-legend {
+      position:absolute; left:16px; top:12px; z-index:7; display:none; flex-wrap:wrap; gap:8px; align-items:center;
+      color:#cbd5e1; font-size:var(--fs-xs); pointer-events:none;
+    }
     .chart-volume-resize {
       position:absolute; z-index:8; display:none; height:14px; transform:translateY(-50%);
       cursor:ns-resize; touch-action:none;
@@ -4434,7 +6820,7 @@ HTML = r"""<!doctype html>
     .chart-volume-resize:hover::after, .chart-volume-resize.is-dragging::after { background:#bfdbfe; }
     .chart-legend {
       position:absolute; left:16px; top:12px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;
-      color:#cbd5e1; font-size:12px; pointer-events:none;
+      color:#cbd5e1; font-size:var(--fs-xs); pointer-events:none;
     }
     .legend-pill { border:1px solid rgba(148,163,184,.22); background:rgba(15,23,42,.72); border-radius:999px; padding:4px 8px; }
     .legend-ma5 { color:#facc15; }
@@ -4443,27 +6829,34 @@ HTML = r"""<!doctype html>
     .chart-tooltip {
       position:absolute; left:14px; right:auto; top:48px; min-width:220px; max-width:280px;
       background:rgba(2,6,23,.92); border:1px solid rgba(148,163,184,.28); border-radius:12px;
-      padding:10px; color:#e5e7eb; font-size:12px; line-height:1.45; pointer-events:none;
+      padding:10px; color:#e5e7eb; font-size:var(--fs-xs); line-height:1.45; pointer-events:none;
       box-shadow:0 18px 40px rgba(0,0,0,.28);
     }
     .chart-empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--muted); pointer-events:none; }
     .market-index-panel { padding:0; overflow:hidden; background:#000; min-height:438px; }
     .market-index-top {
-      display:flex; align-items:center; justify-content:space-between; flex-wrap:nowrap; gap:8px; overflow:hidden;
+      display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 10px; overflow:visible;
       padding:12px 16px; border-bottom:1px solid var(--line); background:#05070d;
     }
     .market-index-title { display:flex; align-items:baseline; gap:8px; min-width:0; flex:0 1 170px; overflow:hidden; }
-    .market-index-title h2 { margin:0; font-size:18px; white-space:nowrap; flex:0 0 auto; }
-    .market-index-status { color:var(--muted); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-    .market-index-controls { display:flex; align-items:center; justify-content:flex-end; flex-wrap:nowrap; gap:5px; flex:1 1 auto; min-width:0; overflow:hidden; container-type:inline-size; }
-    .market-index-controls .chart-check { height:32px; box-sizing:border-box; padding:0 7px; font-size:12px; }
+    .market-index-title h2 { margin:0; font-size:var(--fs-xl); white-space:nowrap; flex:0 0 auto; }
+    .market-index-status { color:var(--muted); font-size:var(--fs-xs); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .market-index-add { display:flex; align-items:center; gap:6px; flex:0 0 auto; }
+    .market-index-add input { height:32px; padding:0 10px; border:1px solid var(--line); border-radius:8px; background:rgba(2,6,23,.5); color:var(--text); font-size:var(--fs-sm); width:220px; max-width:44vw; }
+    .market-index-add input:focus { border-color:var(--accent); outline:none; }
+    .market-index-add-btn { height:32px; }
+    .market-index-card-custom { position:relative; padding-top:16px; }
+    .market-index-remove { position:absolute; top:6px; right:8px; z-index:3; width:20px; height:20px; line-height:18px; text-align:center; border:1px solid rgba(248,250,252,.22); border-radius:999px; background:rgba(2,6,23,.55); color:#e3e9f2; font-size:var(--fs-sm); font-weight:900; cursor:pointer; padding:0; }
+    .market-index-remove:hover { border-color:rgba(248,113,113,.7); color:#fca5a5; }
+    .market-index-controls { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:6px; flex:1 1 auto; min-width:0; overflow:visible; container-type:inline-size; }
+    .market-index-controls .chart-check { height:32px; box-sizing:border-box; padding:0 7px; font-size:var(--fs-xs); }
     .market-index-controls .chart-ma-menu, .market-index-controls .chart-select-menu { height:32px; }
     .market-index-controls .chart-ma-button, .market-index-controls .chart-select-button, .market-index-controls .chart-reset { height:32px; }
-    .market-index-picker { display:flex; align-items:center; gap:5px; height:32px; margin:0; color:#dbeafe; font-size:12px; font-weight:900; white-space:nowrap; min-width:0; flex:0 1 auto; }
+    .market-index-picker { display:flex; align-items:center; gap:5px; height:32px; margin:0; color:#dbeafe; font-size:var(--fs-xs); font-weight:900; white-space:nowrap; min-width:0; flex:0 1 auto; }
     .market-index-picker select {
       width:clamp(52px, 8cqw, 96px); min-width:52px; max-width:96px; height:32px; padding:5px 20px 5px 8px;
       border:1px solid #315a91; border-radius:8px; background:#07142a; color:#eaf2ff;
-      font-size:12px; font-weight:800;
+      font-size:var(--fs-xs); font-weight:800;
     }
     .market-index-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap:1px; background:rgba(148,163,184,.22); }
     .market-index-card {
@@ -4477,31 +6870,34 @@ HTML = r"""<!doctype html>
     .market-index-card.is-active::after {
       content:"설정 중"; position:absolute; right:10px; bottom:10px; z-index:4;
       padding:3px 7px; border-radius:999px; border:1px solid rgba(96,165,250,.55);
-      background:rgba(15,23,42,.86); color:#bfdbfe; font-size:11px; font-weight:900; pointer-events:none;
+      background:rgba(15,23,42,.86); color:#bfdbfe; font-size:var(--fs-2xs); font-weight:900; pointer-events:none;
     }
     .market-index-card:focus-visible { outline-color:#bfdbfe; }
     .market-index-head { display:flex; align-items:flex-start; justify-content:space-between; gap:8px; min-height:42px; }
     .market-index-name { font-size:15px; font-weight:900; color:#f8fafc; }
     .market-index-value { text-align:right; font-weight:900; color:#f8fafc; font-variant-numeric:tabular-nums; }
-    .market-index-change { text-align:right; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
+    .market-index-change { text-align:right; font-size:var(--fs-xs); color:var(--muted); font-variant-numeric:tabular-nums; }
     .market-index-change.good { color:#f87171; }
     .market-index-change.bad { color:#60a5fa; }
     .market-index-change.neutral { color:#cbd5e1; }
-    .market-index-canvas-wrap { position:relative; height:320px; margin-top:8px; }
+    .market-index-canvas-wrap { position:relative; height:var(--market-canvas-height); margin-top:8px; }
     .market-index-canvas-wrap canvas { width:100%; height:100%; display:block; cursor:crosshair; touch-action:none; }
     .market-index-canvas-wrap canvas.dragging { cursor:grabbing; }
-    .market-index-empty { position:absolute; inset:0; display:grid; place-items:center; color:var(--muted); font-size:12px; pointer-events:none; }
+    .market-index-empty { position:absolute; inset:0; display:grid; place-items:center; color:var(--muted); font-size:var(--fs-xs); pointer-events:none; }
     .market-index-tooltip { left:10px; top:10px; min-width:180px; max-width:230px; }
-    .supply-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
-    .supply-card { background: #0f172a; border: 1px solid var(--line); border-radius: 14px; padding: 14px; }
+    .supply-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; margin-top: 7px; }
+    /* 글씨뿐 아니라 박스(패딩/간격/모서리)도 카드 폭(cqi)·창 비율에 맞춰 줄어든다. cqi = 카드 너비의 1%. */
+    .supply-grid { gap: clamp(5px, 0.6vw, 8px); margin-top: clamp(5px, 0.6vw, 8px); }
+    /* resizable-card의 min-height:76px가 내용(~40px)보다 커서 박스가 비어 보였음 → 내용 높이에 맞게 낮춘다. */
+    .supply-card { background: #0f172a; border: 1px solid var(--line); border-radius: clamp(8px, 5cqi, 12px); padding: clamp(4px, 3.4cqi, 9px) clamp(5px, 4.2cqi, 10px); container-type: inline-size; min-height: 0; }
     .supply-card.good { border-color: rgba(34,197,94,.45); background: rgba(34,197,94,.08); }
     .supply-card.bad { border-color: rgba(239,68,68,.50); background: rgba(239,68,68,.09); }
     .supply-card.neutral { border-color: rgba(245,158,11,.38); background: rgba(245,158,11,.08); }
     .supply-card.missing { border-color: rgba(148,163,184,.30); background: rgba(148,163,184,.07); }
-    .supply-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
-    .supply-label { color:#cbd5e1; font-weight:800; }
-    .supply-verdict { border-radius:999px; padding:3px 8px; font-size:12px; font-weight:800; background:rgba(255,255,255,.08); }
-    .supply-display { font-size:18px; font-weight:900; word-break:keep-all; }
+    .supply-head { display:flex; align-items:center; justify-content:space-between; gap:clamp(3px, 2cqi, 6px); margin-bottom:clamp(2px, 1.8cqi, 5px); }
+    .supply-label { color:#cbd5e1; font-weight:800; white-space:nowrap; font-size:clamp(10px, 5.5cqi, 13px); min-width:0; overflow:hidden; text-overflow:ellipsis; }
+    .supply-verdict { border-radius:999px; padding:clamp(1px, 0.9cqi, 3px) clamp(4px, 3cqi, 8px); font-size:clamp(8px, 4.2cqi, 12px); font-weight:800; background:rgba(255,255,255,.08); white-space:nowrap; flex:0 0 auto; }
+    .supply-display { font-size:clamp(10px, 8cqi, 16px); font-weight:900; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .supply-history {
       --supply-history-font: 11px;
       --supply-history-pad-x: calc(var(--supply-history-font) * 1.08);
@@ -4516,7 +6912,7 @@ HTML = r"""<!doctype html>
     .supply-history[open] > summary { border-bottom:1px solid rgba(148,163,184,.18); }
     .supply-history-body { padding: var(--supply-history-pad-y) var(--supply-history-pad-x) calc(var(--supply-history-pad-y) * 1.12); }
     .supply-history-controls { display:grid; grid-template-columns: minmax(0, 1fr) 86px; gap:8px; align-items:end; }
-    .supply-history-controls input, .supply-history-controls button { padding:8px 10px; font-size:12px; border-radius:10px; }
+    .supply-history-controls input, .supply-history-controls button { padding:8px 10px; font-size:var(--fs-xs); border-radius:10px; }
     .supply-history-status {
       margin-top:calc(var(--supply-history-font) * .66); min-height:calc(var(--supply-history-font) * 1.35);
       color:var(--muted); font-size:clamp(10px, var(--supply-history-font), 12px); line-height:1.35;
@@ -4542,8 +6938,8 @@ HTML = r"""<!doctype html>
     .supply-history-table thead th:first-child {
       position:sticky; left:0; z-index:2; width:calc(var(--supply-history-font) * 5.45); text-align:left; border-left:1px solid rgba(148,163,184,.16);
     }
-    .supply-history-value.good { color:#86efac; }
-    .supply-history-value.bad { color:#fca5a5; }
+    .supply-history-value.good { color:#fb7185; }
+    .supply-history-value.bad { color:#60a5fa; }
     .supply-history-value.neutral { color:#fde68a; }
     .supply-history-value.missing { color:#94a3b8; }
     .agent-research-panel, .debate-panel-wrap { width:100%; min-width:0; }
@@ -4555,10 +6951,26 @@ HTML = r"""<!doctype html>
       padding: 13px;
     }
     .agent-section-card h3, .decision-card h3 { margin:0; font-size:15px; }
-    .agent-section-meta { color:var(--muted); font-size:12px; margin-top:4px; }
-    .agent-section-summary { margin:10px 0 0; padding-left:18px; color:#dbeafe; font-size:13px; line-height:1.45; }
+    .agent-section-meta { color:var(--muted); font-size:var(--fs-xs); margin-top:4px; }
+    .agent-section-summary { margin:10px 0 0; padding-left:18px; color:#dbeafe; font-size:var(--fs-sm); line-height:1.45; }
     .agent-summary { color:#dbeafe; line-height:1.55; margin:0 0 8px; }
-    .mini-title { color:#cbd5e1; font-size:12px; font-weight:900; margin-top:8px; }
+    .related-stock-metrics { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; margin:11px 0 9px; }
+    .related-stock-metrics div {
+      min-width:0; border:1px solid rgba(148,163,184,.16); border-radius:10px; padding:8px; background:rgba(2,6,23,.22);
+    }
+    .related-stock-metrics span { display:block; color:#94a3b8; font-size:var(--fs-2xs); font-weight:900; }
+    .related-stock-metrics strong { display:block; margin-top:4px; color:#f8fafc; font-size:var(--fs-sm); line-height:1.25; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .related-stock-metrics strong.good, .related-supply-pill.good { color:#fb7185; }
+    .related-stock-metrics strong.bad, .related-supply-pill.bad { color:#60a5fa; }
+    .related-stock-metrics strong.neutral, .related-supply-pill.neutral { color:#fde68a; }
+    .related-stock-metrics strong.missing, .related-supply-pill.missing { color:#94a3b8; }
+    .related-stock-supply { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 9px; }
+    .related-supply-pill {
+      display:inline-flex; align-items:center; min-width:0; max-width:100%; border:1px solid rgba(148,163,184,.18);
+      border-radius:999px; padding:4px 8px; background:rgba(15,23,42,.54); color:#cbd5e1; font-size:var(--fs-2xs); font-weight:900;
+    }
+    .related-supply-pill span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .mini-title { color:#cbd5e1; font-size:var(--fs-xs); font-weight:900; margin-top:8px; }
     .mini-list { margin-top:4px; }
     .detail-toggle {
       margin-top: 8px;
@@ -4582,35 +6994,48 @@ HTML = r"""<!doctype html>
     #debatePanel.decision-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap:12px; }
     .scenario-grid { display:grid; grid-template-columns: minmax(0, 1fr); gap:8px; }
     .scenario-row { border:1px solid rgba(148,163,184,.18); border-radius:12px; padding:10px; background:rgba(2,6,23,.30); }
-    .scenario-row .k { color:var(--muted); font-size:12px; margin-bottom:4px; font-weight:800; }
+    .scenario-row .k { color:var(--muted); font-size:var(--fs-xs); margin-bottom:4px; font-weight:800; }
     .scenario-row .v { color:#e5e7eb; line-height:1.45; }
     .empty-note { color:var(--muted); border:1px dashed rgba(148,163,184,.28); border-radius:12px; padding:12px; background:rgba(15,23,42,.38); }
-    .summary-stack { display:flex; flex-direction:column; gap:12px; }
-    .summary-cards { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:10px; }
+    .summary-stack { display:flex; flex-direction:column; gap:9px; }
+    .summary-cards { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:8px; }
     .supply-section { min-width:0; }
     .brief-summary {
       margin-top: 0;
-      padding: 14px;
+      padding: 10px 11px;
       border: 1px solid rgba(96,165,250,.25);
-      border-radius: 14px;
+      border-radius: 12px;
       background: rgba(15,23,42,.72);
     }
-    .brief-summary .section-title { margin-bottom: 8px; }
-    .brief-summary p { color: #dbeafe; line-height: 1.62; margin: 0; }
+    .brief-summary .section-title { margin-bottom: 6px; }
+    .brief-summary :where(p, dl, dd, ul) { color: rgb(219 234 254); line-height: 1.48; margin: 0; }
+    .brief-summary dl { display: grid; gap: 6px; }
+    .brief-summary-row { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 10px; align-items: start; }
+    .brief-summary dt { color: rgb(147 197 253); font-weight: 800; white-space: nowrap; }
+    .brief-summary ul { padding-left: 18px; }
     .section-title { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; margin: 0 0 12px; }
     .section-title h2 { flex: 0 0 auto; margin: 0; font-size: 19px; white-space: nowrap; }
     .section-title .hint { flex: 1 1 180px; min-width: 0; text-align: right; }
     .hint { color: var(--muted); font-size: 13px; }
     .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; }
     table { width: 100%; border-collapse: collapse; min-width: 980px; }
+    .strategy-rules-table { min-width: 1110px; table-layout: fixed; }
+    .strategy-rules-table th, .strategy-rules-table td { word-break: keep-all; overflow-wrap: break-word; }
+    .strategy-rules-table .rule-sub { display:block; margin-top:2px; font-size:var(--fs-2xs); color:var(--muted); font-weight:400; }
+    .strategy-rules-table .rule-tag { display:inline-block; margin-left:6px; padding:1px 6px; border-radius:999px; border:1px solid var(--line); background:var(--bg2); color:var(--muted); font-size:var(--fs-2xs); font-weight:600; vertical-align:1px; white-space:nowrap; }
+    .strategy-rules-table th:nth-child(1), .strategy-rules-table td:nth-child(1) { width: 152px; }
+    .strategy-rules-table th:nth-child(2), .strategy-rules-table td:nth-child(2) { width: 82px; }
+    .strategy-rules-table th:nth-child(3), .strategy-rules-table td:nth-child(3) { width: 74px; }
+    .strategy-rules-table th:nth-child(6), .strategy-rules-table td:nth-child(6),
+    .strategy-rules-table th:nth-child(7), .strategy-rules-table td:nth-child(7) { width: 190px; }
     th, td { padding: 11px 12px; border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; }
     th { background: #0f172a; color: #cbd5e1; font-size: 13px; position: sticky; top: 0; }
     td { color: #e2e8f0; font-size: 14px; line-height: 1.42; }
     tr:last-child td { border-bottom: none; }
     .badge { display: inline-flex; align-items: center; justify-content: center; border-radius: 999px; padding: 4px 9px; font-size: 12px; font-weight: 800; white-space: nowrap; }
-    .좋음 { background: rgba(34,197,94,.15); color: #86efac; border: 1px solid rgba(34,197,94,.35); }
-    .일부좋음, .중립 { background: rgba(245,158,11,.14); color: #fcd34d; border: 1px solid rgba(245,158,11,.35); }
-    .주의, .나쁨 { background: rgba(239,68,68,.15); color: #fca5a5; border: 1px solid rgba(239,68,68,.35); }
+    .좋음, .충족 { background: rgba(34,197,94,.15); color: #86efac; border: 1px solid rgba(34,197,94,.35); }
+    .일부좋음, .부분충족, .중립, .관찰 { background: rgba(245,158,11,.14); color: #fcd34d; border: 1px solid rgba(245,158,11,.35); }
+    .주의, .나쁨, .미충족 { background: rgba(239,68,68,.15); color: #fca5a5; border: 1px solid rgba(239,68,68,.35); }
     .자료부족 { background: rgba(148,163,184,.14); color: #cbd5e1; border: 1px solid rgba(148,163,184,.30); }
     ul { margin: 8px 0 0; padding-left: 18px; color: #d1d5db; }
     li { margin: 4px 0; }
@@ -4653,16 +7078,9 @@ HTML = r"""<!doctype html>
     .huke-logo {
       width:52px; height:52px; border-radius:14px; border:1px solid rgba(96,165,250,.55);
       display:grid; place-items:center; background:rgba(59,130,246,.10); color:#bfdbfe;
-      font-size:18px; font-weight:1000; box-shadow:0 0 22px rgba(96,165,250,.12);
+      font-size:var(--fs-xl); font-weight:1000; box-shadow:0 0 22px rgba(96,165,250,.12);
     }
     .huke-brand h1 { margin:0; font-size:28px; letter-spacing:-.03em; }
-    .huke-top-search {
-      flex:1 1 240px; min-width:160px; max-width:320px;
-    }
-    .huke-top-search input {
-      height:38px; border-radius:999px; background:rgba(15,23,42,.74);
-      border-color:rgba(96,165,250,.42); font-size:13px;
-    }
     .huke-nav {
       display:flex; align-items:center; gap:7px; flex:1 1 620px; justify-content:flex-start; min-width:min(100%, 420px);
       overflow:visible; flex-wrap:wrap; scrollbar-width:none;
@@ -4671,19 +7089,21 @@ HTML = r"""<!doctype html>
     .huke-tab {
       width:auto; min-width:max-content; height:38px; padding:0 15px; border-radius:999px;
       border:1px solid rgba(148,163,184,.28); background:rgba(17,24,39,.86);
-      color:#e5e7eb; font-size:13px; font-weight:900; box-shadow:none;
+      color:#e5e7eb; font-size:var(--fs-sm); font-weight:900; box-shadow:none;
+      cursor:grab; user-select:none; touch-action:none;
     }
+    .huke-tab:active { cursor:grabbing; }
     .huke-tab.is-active {
       border-color:rgba(147,197,253,.9); background:rgba(30,64,175,.32);
       box-shadow:inset 0 0 0 1px rgba(147,197,253,.18);
     }
-    .huke-db-line {
-      max-width:var(--workspace-max-width); margin:0 auto 12px; padding:0 var(--page-gutter);
-      color:#9ca3af; font-size:12px; display:flex; gap:10px; flex-wrap:wrap;
+    .huke-nav.is-tab-reordering .huke-tab { cursor:grabbing; }
+    .huke-tab.is-terminal-tab-dragging {
+      opacity:.46; outline:1px dashed rgba(147,197,253,.88); outline-offset:3px;
     }
     .huke-terminal { margin-bottom:22px; }
     .huke-terminal.hidden { display:none; }
-    :where(.huke-terminal, .huke-panel, .huke-subpanel, .huke-metrics, .huke-metric, .huke-card-grid, .huke-feature-card, .huke-discovery, .huke-chart-card, .huke-list, .candidate-card, .chart-workspace, .chart-result-panel, .chart-preview-panel, .chart-result-card, .chart-diagnosis-card, .condition-builder, .condition-group, .preferred-controls, .preferred-filter-group, .preferred-detail, .theme-sector, .treemap-cell, .theme-subtheme-group, .theme-subtheme-stocks, .theme-stock-cell) {
+    :where(.huke-terminal, .huke-panel, .huke-subpanel, .huke-metrics, .huke-metric, .huke-card-grid, .huke-feature-card, .huke-discovery, .huke-chart-card, .huke-list, .candidate-card, .chart-workspace, .chart-result-panel, .chart-preview-panel, .chart-result-card, .chart-diagnosis-card, .condition-builder, .condition-group, .preferred-controls, .preferred-filter-group, .preferred-detail, .theme-sector, .treemap-cell, .theme-subtheme-group, .theme-subtheme-stocks, .theme-stock-cell, .industry-flow-panel, .industry-flow-controls, .industry-flow-wrap) {
       min-width: 0;
       max-width: 100%;
     }
@@ -4706,16 +7126,16 @@ HTML = r"""<!doctype html>
     .huke-view { display:none; }
     .huke-view.is-active { display:block; }
     .huke-panel {
-      background:linear-gradient(180deg, rgba(10,17,29,.98), rgba(8,14,24,.94));
+      background:var(--bg1);
       border:1px solid rgba(148,163,184,.26); border-radius:24px; padding:18px;
       box-shadow:0 26px 70px rgba(0,0,0,.34); margin-bottom:18px;
     }
     .huke-section-head { display:flex; justify-content:space-between; gap:14px; align-items:flex-start; margin-bottom:18px; }
     .huke-section-head h2 { margin:0 0 6px; font-size:25px; letter-spacing:-.03em; }
-    .huke-section-head p { margin:0; color:#9ca3af; font-size:13px; line-height:1.45; }
+    .huke-section-head p { margin:0; color:#9ca3af; font-size:var(--fs-sm); line-height:1.45; }
     .huke-chip {
       display:inline-flex; align-items:center; justify-content:center; min-height:26px; padding:4px 11px; border-radius:999px;
-      background:rgba(16,185,129,.14); color:#34d399; font-size:12px; font-weight:900; white-space:nowrap;
+      background:rgba(16,185,129,.14); color:#34d399; font-size:var(--fs-xs); font-weight:900; white-space:nowrap;
     }
     .huke-subpanel { border:1px solid rgba(148,163,184,.18); border-radius:18px; overflow:hidden; background:rgba(2,6,23,.28); }
     .huke-subbar { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:14px 16px; border-bottom:1px solid rgba(148,163,184,.15); }
@@ -4723,15 +7143,23 @@ HTML = r"""<!doctype html>
     .huke-tools { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
     .huke-tools span, .huke-filter {
       display:inline-flex; align-items:center; justify-content:center; width:auto; height:30px; padding:0 12px; border-radius:999px;
-      border:1px solid rgba(148,163,184,.24); background:rgba(15,23,42,.64); color:#cbd5e1; font-size:12px; font-weight:900;
+      border:1px solid rgba(148,163,184,.24); background:rgba(15,23,42,.64); color:#cbd5e1; font-size:var(--fs-xs); font-weight:900;
     }
     .huke-filter.is-active { border-color:#60a5fa; background:rgba(37,99,235,.35); color:#eff6ff; }
+    .theme-picker { display:flex; gap:8px; }
     .theme-control-panel {
       display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:14px;
       padding:14px 16px; border-bottom:1px solid rgba(148,163,184,.15); background:rgba(2,6,23,.18);
     }
-    .theme-control-group { min-width:0; }
-    .theme-control-label { margin:0 0 8px; color:#e5e7eb; font-size:12px; font-weight:1000; }
+    .theme-control-group { min-width:0; border-radius:10px; transition:opacity .14s ease; }
+    .theme-control-group[draggable="true"] .theme-control-label { cursor:grab; user-select:none; }
+    .theme-control-group.is-control-dragging { opacity:.4; }
+    .theme-control-group.is-control-dragover { outline:1px dashed rgba(96,165,250,.7); outline-offset:3px; }
+    .theme-control-handle { display:inline-block; margin-right:6px; color:#64748b; font-weight:400; letter-spacing:-1px; }
+    .theme-control-group[draggable="true"]:hover .theme-control-handle { color:#93c5fd; }
+    .theme-control-buttons .huke-filter[draggable="true"] { cursor:grab; }
+    .theme-control-buttons .huke-filter.is-control-dragging { opacity:.4; }
+    .theme-control-label { margin:0 0 8px; color:#e5e7eb; font-size:var(--fs-xs); font-weight:1000; }
     .theme-control-buttons { display:flex; gap:7px; flex-wrap:wrap; align-items:center; min-width:0; }
     .theme-control-buttons .huke-filter { height:32px; padding:0 13px; }
     .huke-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(142px, 1fr)); gap:8px; padding:14px; }
@@ -4744,23 +7172,28 @@ HTML = r"""<!doctype html>
     .theme-sector:active { cursor:grabbing; }
     .theme-sector.is-theme-dragging { opacity:.38; outline:1px dashed rgba(147,197,253,.85); outline-offset:-3px; }
     .theme-sector.is-theme-pointer-dragging { cursor:grabbing; }
-    .theme-sector.hot { background:linear-gradient(135deg, rgba(190,18,60,.88), rgba(127,29,29,.72)); }
-    .theme-sector.cold { background:linear-gradient(135deg, rgba(37,99,235,.76), rgba(12,74,110,.72)); }
-    .theme-sector.neutral { background:linear-gradient(135deg, rgba(30,41,59,.82), rgba(15,23,42,.94)); }
+    .theme-sector.hot { background:linear-gradient(135deg, rgba(158,44,74,.55), rgba(92,30,42,.68)); }
+    .theme-sector.cold { background:linear-gradient(135deg, rgba(46,84,160,.55), rgba(18,52,86,.68)); }
+    .theme-sector.neutral { background:linear-gradient(135deg, rgba(33,43,60,.66), rgba(15,23,42,.88)); }
     .theme-sector.is-active {
       border-color:rgba(147,197,253,.95); box-shadow:inset 0 0 0 2px rgba(96,165,250,.42), 0 0 0 1px rgba(96,165,250,.24);
     }
-    .theme-sector strong { display:flex; justify-content:space-between; gap:8px; font-size:13px; min-width:0; }
+    .theme-sector.is-quote-pending { opacity:.6; border-style:dashed; }
+    .theme-sector.is-quote-pending .meta { color:#9aa6b8; }
+    .theme-sector.is-quote-pending .theme-bar span { background:#60a5fa; animation:themeQuotePulse 1.1s ease-in-out infinite; }
+    .theme-list-row.is-quote-pending td { color:#9aa6b8; font-style:italic; }
+    @keyframes themeQuotePulse { 0%,100% { opacity:.45; } 50% { opacity:1; } }
+    .theme-sector strong { display:flex; justify-content:space-between; gap:8px; font-size:var(--fs-sm); min-width:0; }
     .theme-sector strong span:first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .theme-sector strong span:last-child { flex:0 0 auto; }
-    .theme-sector .meta { margin-top:8px; color:#e5e7eb; font-size:12px; line-height:1.45; overflow:hidden; text-overflow:ellipsis; }
+    .theme-sector .meta { margin-top:8px; color:#e5e7eb; font-size:var(--fs-xs); line-height:1.45; overflow:hidden; text-overflow:ellipsis; }
     .theme-bar { margin-top:8px; height:6px; border-radius:999px; background:#60a5fa; overflow:hidden; }
     .theme-bar span { display:block; height:100%; background:#fb7185; }
     .theme-list { padding:14px; border-top:1px solid rgba(148,163,184,.15); }
     .theme-list-table { width:100%; border-collapse:collapse; table-layout:fixed; min-width:720px; }
     .theme-list-wrap { overflow:auto; scrollbar-width:thin; }
     .theme-list-table th, .theme-list-table td {
-      padding:11px 10px; border-bottom:1px solid rgba(148,163,184,.13); font-size:12px;
+      padding:11px 10px; border-bottom:1px solid rgba(148,163,184,.13); font-size:var(--fs-xs);
       overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
     }
     .theme-list-table th { color:#93a4b8; text-align:left; background:rgba(2,6,23,.42); }
@@ -4768,115 +7201,260 @@ HTML = r"""<!doctype html>
     .theme-list-row { cursor:pointer; }
     .theme-list-row:hover { background:rgba(96,165,250,.08); }
     .theme-list-row.is-active { background:rgba(37,99,235,.22); color:#eff6ff; }
+    .theme-list-row.is-expanded { background:rgba(96,165,250,.12); }
+    .theme-list-caret { display:inline-block; width:14px; color:#94a3b8; font-size:9px; }
+    .theme-list-row.is-expanded .theme-list-caret { color:#93c5fd; }
+    .theme-list-detail > td { padding:0 0 10px; background:rgba(2,6,23,.4); white-space:normal; overflow:visible; text-align:left; }
+    .theme-list-detail-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:6px; padding:10px 14px; }
+    .theme-list-stock { display:grid; grid-template-columns:1fr auto; grid-template-areas:"name amt" "meta pct"; gap:1px 10px; padding:7px 10px; border:1px solid rgba(148,163,184,.14); border-radius:8px; background:rgba(15,23,42,.5); font-size:var(--fs-xs); }
+    .theme-list-stock-name { grid-area:name; font-weight:800; color:#f1f5f9; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .theme-list-stock-meta { grid-area:meta; color:#94a3b8; font-size:var(--fs-2xs); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .theme-list-stock-amt { grid-area:amt; color:#cbd5e1; text-align:right; white-space:nowrap; }
+    .theme-list-stock-pct { grid-area:pct; text-align:right; font-weight:800; white-space:nowrap; }
+    .theme-list-stock.hot .theme-list-stock-pct { color:#fca5a5; }
+    .theme-list-stock.cold .theme-list-stock-pct { color:#93c5fd; }
+    .theme-list-stock.neutral .theme-list-stock-pct { color:#e2e8f0; }
+    .theme-list-more { padding:6px 14px 0; color:#94a3b8; font-size:var(--fs-2xs); }
+    .theme-list-detail-empty { padding:10px 14px; color:#94a3b8; font-size:var(--fs-xs); }
     .huke-treemap { display:grid; grid-template-columns:repeat(12, 1fr); grid-auto-rows:58px; gap:3px; padding:14px; border-top:1px solid rgba(148,163,184,.15); }
     .treemap-cell {
       grid-column:span var(--span, 2); grid-row:span var(--rowspan, 1); min-height:58px;
       border-radius:8px; padding:8px; overflow:hidden; background:rgba(59,130,246,.64);
-      border:1px solid rgba(255,255,255,.08); color:#e5e7eb; font-size:12px;
+      border:1px solid rgba(255,255,255,.08); color:#e5e7eb; font-size:var(--fs-xs);
       text-align:left; cursor:pointer; box-shadow:none;
     }
     .treemap-cell strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-    .treemap-cell.hot { background:rgba(225,29,72,.78); }
-    .treemap-cell.cold { background:rgba(37,99,235,.72); }
-    .treemap-cell.neutral { background:rgba(51,65,85,.78); }
+    .treemap-cell.hot { background:rgba(158,44,74,.58); }
+    .treemap-cell.cold { background:rgba(46,84,160,.58); }
+    .treemap-cell.neutral { background:rgba(40,52,70,.64); }
     .treemap-cell.is-active { outline:2px solid rgba(147,197,253,.9); outline-offset:-2px; }
-    .theme-detail-meta { color:#9ca3af; font-size:12px; font-weight:800; }
+    .theme-detail-meta { color:#9ca3af; font-size:var(--fs-xs); font-weight:800; }
     .theme-stock-map {
-      display:flex; flex-direction:column; gap:8px; min-width:0;
-      padding:14px; border-top:1px solid rgba(148,163,184,.15); background:rgba(2,6,23,.24);
+      display:flex; flex-direction:column; gap:10px; min-width:0;
+      padding:16px; border-top:1px solid rgba(148,163,184,.14); background:rgba(2,6,23,.30);
     }
     .theme-subtheme-group {
-      width:100%; min-width:0; border:1px solid rgba(148,163,184,.16); border-radius:12px;
-      padding:10px; background:rgba(15,23,42,.34);
+      width:100%; min-width:0; border:1px solid rgba(148,163,184,.13); border-radius:10px;
+      padding:11px; background:rgba(15,23,42,.26);
     }
     .theme-subtheme-head {
       display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:8px;
-      color:#e5e7eb; font-size:12px; font-weight:1000;
+      color:#e5e7eb; font-size:var(--fs-sm); font-weight:900;
     }
     .theme-subtheme-head span:first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-    .theme-subtheme-head span:last-child { flex:0 0 auto; color:#93c5fd; }
+    .theme-subtheme-head span:last-child { flex:0 0 auto; color:#b6c7dd; }
     .theme-subtheme-stocks {
-      display:grid; grid-template-columns:repeat(12, 1fr); grid-auto-rows:72px; gap:4px; min-width:0;
+      display:grid; grid-template-columns:repeat(12, 1fr); grid-auto-rows:var(--theme-cell-height); gap:8px; min-width:0;
     }
     .theme-stock-cell {
-      grid-column:span var(--span, 2); grid-row:span var(--rowspan, 1); min-height:72px;
-      border:1px solid rgba(255,255,255,.09); border-radius:8px; padding:10px;
+      grid-column:span var(--span, 2); grid-row:span var(--rowspan, 1); min-height:var(--theme-cell-height);
+      display:flex; flex-direction:column;
+      border:1px solid rgba(255,255,255,.08); border-radius:12px; padding:13px 15px;
       color:#f8fafc; text-align:left; overflow:hidden; cursor:pointer; box-shadow:none;
-      background:linear-gradient(135deg, rgba(37,99,235,.78), rgba(15,23,42,.92));
+      position:relative; background:linear-gradient(135deg, rgba(36,54,104,.50), rgba(17,24,39,.90));
+      transition:border-color .16s ease, transform .16s ease, box-shadow .16s ease;
     }
-    .theme-stock-cell.hot { background:linear-gradient(135deg, rgba(190,18,60,.9), rgba(127,29,29,.74)); }
-    .theme-stock-cell.cold { background:linear-gradient(135deg, rgba(29,78,216,.86), rgba(12,74,110,.72)); }
-    .theme-stock-cell.neutral { background:linear-gradient(135deg, rgba(51,65,85,.86), rgba(15,23,42,.92)); }
-    .theme-stock-cell strong { display:block; font-size:13px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-    .theme-stock-cell small { display:block; margin-top:4px; color:#cbd5e1; font-size:11px; line-height:1.3; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .theme-stock-cell:hover, .theme-stock-cell:focus-visible {
+      border-color:rgba(248,250,252,.56); transform:translateY(-1px); box-shadow:inset 0 0 0 1px rgba(255,255,255,.10);
+    }
+    .theme-stock-cell.is-chart-selected { border-color:#facc15; box-shadow:inset 0 0 0 1px rgba(250,204,21,.62); }
+    .theme-stock-cell.is-chart-loading::after {
+      content:"차트"; position:absolute; top:8px; right:8px; border:1px solid rgba(250,204,21,.62);
+      border-radius:999px; padding:2px 6px; color:#fef3c7; background:rgba(15,23,42,.56); font-size:10px; font-weight:1000;
+    }
+    .theme-stock-cell.hot { background:linear-gradient(135deg, rgba(150,42,72,.46), rgba(64,26,40,.74)); }
+    .theme-stock-cell.cold { background:linear-gradient(135deg, rgba(42,74,150,.46), rgba(18,40,72,.74)); }
+    .theme-stock-cell.neutral { background:linear-gradient(135deg, rgba(33,43,60,.62), rgba(15,23,42,.88)); }
+    .theme-stock-cell strong { display:block; font-size:var(--fs-lg); line-height:1.26; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .theme-stock-cell small { display:block; margin-top:6px; color:#e3e9f2; font-size:var(--fs-sm); line-height:1.4; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .theme-stock-flow {
+      display:flex; flex-direction:column; gap:2px;
+      margin-top:auto; padding-top:8px; min-width:0; color:#eaf0f8;
+      font-size:var(--fs-2xs); font-weight:500; line-height:1.28; white-space:normal; overflow:hidden; overflow-wrap:anywhere;
+    }
+    .theme-stock-flow-segment { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .theme-stock-flow-divider { display:none; }
+    .theme-stock-flow-segment .flow-label { color:#94a3b8; }
+    .theme-stock-flow-segment.hot .flow-value { color:#f87171; }
+    .theme-stock-flow-segment.cold .flow-value { color:#60a5fa; }
+    .theme-stock-flow-segment.neutral .flow-value { color:#cbd5e1; }
+    .theme-stock-flow.missing .theme-stock-flow-segment { color:#94a3b8; }
+    .theme-stock-inline-chart {
+      grid-column:1 / -1; grid-row:span 3; min-height:380px; align-self:start; overflow:hidden;
+      border:1px solid rgba(96,165,250,.34); border-radius:8px; padding:10px;
+      background:rgba(2,6,23,.86); box-shadow:inset 0 0 0 1px rgba(255,255,255,.04);
+      display:flex; flex-direction:column; gap:8px; position:relative;
+    }
+    .theme-stock-inline-head {
+      display:flex; align-items:center; justify-content:space-between; gap:10px;
+      color:#f8fafc; font-size:var(--fs-sm); font-weight:1000;
+    }
+    .theme-stock-inline-head span:last-child { color:#a7b6cb; font-size:var(--fs-xs); font-weight:900; text-align:right; }
+    .theme-stock-inline-actions {
+      justify-content:flex-start; flex-wrap:wrap; overflow:visible; container-type:normal; --chart-toolbar-height:30px;
+    }
+    .theme-stock-inline-actions .chart-check-row,
+    .theme-stock-inline-actions .chart-period-row,
+    .theme-stock-inline-actions .chart-controls { flex-wrap:wrap; }
+    .theme-stock-inline-body { position:relative; min-height:300px; flex:1 1 auto; background:#000; border-radius:6px; overflow:hidden; }
+    #themeStockInlineChart { display:block; width:100%; height:100%; min-height:300px; background:#000; cursor:crosshair; touch-action:none; }
+    .theme-stock-inline-chart .chart-volume-resize { left:42px; right:62px; }
+    .theme-stock-inline-chart .chart-legend { left:12px; top:10px; }
+    .theme-stock-inline-chart .chart-tooltip { left:12px; top:40px; }
     .huke-metrics { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:10px; margin-bottom:18px; }
     .huke-metric { border:1px solid rgba(148,163,184,.18); border-radius:14px; padding:14px; background:rgba(255,255,255,.04); }
-    .huke-metric .k { color:#9ca3af; font-size:12px; font-weight:900; }
+    .huke-metric .k { color:#9ca3af; font-size:var(--fs-xs); font-weight:900; }
     .huke-metric .v { margin-top:6px; font-size:clamp(16px, 2vw, 22px); font-weight:1000; overflow-wrap:anywhere; line-height:1.12; }
     .huke-rank-wrap { max-height:660px; overflow:auto; scrollbar-width:thin; }
-    .huke-table { width:100%; min-width:820px; border-collapse:collapse; table-layout:fixed; }
-    .huke-table th, .huke-table td { border-bottom:1px solid rgba(148,163,184,.14); padding:13px 12px; font-size:13px; overflow:hidden; text-overflow:ellipsis; }
-    .huke-table th { color:#9ca3af; background:rgba(2,6,23,.42); }
-    .huke-table th:first-child, .huke-table td:first-child { width:52px; }
-    .huke-table th:nth-child(2), .huke-table td:nth-child(2) { width:220px; white-space:normal; }
+    /* 상세 패널: 평소 숨김, 종목 클릭 시 표 오른쪽에 나란히 붙는 사이드 패널(팝업 아님). */
+    .huke-rank-layout { display:flex; gap:14px; align-items:flex-start; }
+    .huke-rank-layout .huke-rank-wrap { flex:1 1 auto; min-width:0; }
+    .flow-detail-panel { display:none; flex:0 0 360px; width:360px; max-height:660px; overflow:auto; scrollbar-width:thin; border:1px solid rgba(148,163,184,.22); border-radius:12px; background:rgba(13,18,28,.85); padding:14px; }
+    .flow-detail-panel.is-open { display:block; }
+    .flow-detail-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:10px; position:sticky; top:-14px; background:linear-gradient(rgba(13,18,28,.98), rgba(13,18,28,.94)); padding-top:4px; z-index:2; }
+    .flow-detail-title h4 { margin:0 0 2px; font-size:var(--fs-base); font-weight:800; }
+    .flow-detail-empty { color:#64748b; font-size:var(--fs-sm); line-height:1.7; text-align:center; padding:34px 8px; }
+    .flow-detail-table { width:100%; min-width:0; table-layout:fixed; border-collapse:collapse; font-size:var(--fs-xs); }  /* min-width:0 — 전역 table{min-width:980px} 무효화(패널 폭에 맞춤) */
+    .flow-detail-table th, .flow-detail-table td { padding:6px 4px; text-align:right; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .flow-detail-table th:nth-child(1), .flow-detail-table td:nth-child(1) { width:64px; }
+    .flow-detail-table td:first-child, .flow-detail-table th:first-child { position:sticky; left:0; background:rgba(13,18,28,.97); }
+    .flow-detail-table th { color:#94a3b8; font-weight:700; border-bottom:1px solid rgba(148,163,184,.2); position:sticky; top:34px; background:rgba(13,18,28,.97); }
+    .flow-detail-table td:first-child, .flow-detail-table th:first-child { text-align:left; color:#cbd5e1; font-weight:600; }
+    .flow-detail-table tbody tr:not(:last-child) td { border-bottom:1px solid rgba(148,163,184,.08); }
+    /* 순위 행 아래 인라인 종목 차트(클릭한 행 바로 밑에 삽입, 홈 차트급 툴바 포함) */
+    .flow-chart-row > td { padding:6px 8px 14px; }
+    .flow-inline-wrap { border:1px solid rgba(148,163,184,.18); border-radius:10px; background:rgba(2,6,23,.4); overflow:hidden; }
+    .flow-inline-toolbar { display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:7px 10px; border-bottom:1px solid rgba(148,163,184,.12); }
+    .flow-inline-group { display:flex; gap:4px; flex-wrap:wrap; }
+    .flow-inline-toolbar .huke-filter { padding:3px 9px; font-size:var(--fs-xs); }
+    .flow-inline-toolbar [data-inline-ma].is-active { color:var(--ma-color); border-color:var(--ma-color); }
+    .flow-inline-legend { margin-left:auto; color:#9aa6b3; font-size:var(--fs-xs); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:52%; }
+    .flow-inline-chart { position:relative; height:340px; }
+    .huke-table { width:100%; min-width:820px; max-width:1320px; border-collapse:collapse; table-layout:fixed; }
+    .huke-table th, .huke-table td { border-bottom:1px solid rgba(148,163,184,.14); padding:11px 8px; font-size:13.5px; overflow:hidden; text-overflow:ellipsis; }
+    .huke-table th { color:#aab6c8; background:rgba(2,6,23,.42); }
+    .huke-table th:first-child, .huke-table td:first-child { width:44px; }
+    .huke-table th:nth-child(2), .huke-table td:nth-child(2) { width:158px; white-space:normal; }
+    /* 고정 컬럼 폭을 내용에 맞게 조임: 앞(현재가/등락률) + 뒤(거래대금~연속일). 가운데 수급 컬럼들이 나머지를 균등 분배. */
+    .huke-table th:nth-child(3), .huke-table td:nth-child(3) { width:116px; }  /* 현재가: "2,186,000원"까지 한 줄 수용 */
+    .huke-table th:nth-child(4), .huke-table td:nth-child(4) { width:74px; }
+    .huke-table th:nth-last-child(5), .huke-table td:nth-last-child(5) { width:84px; }
+    .huke-table th:nth-last-child(4), .huke-table td:nth-last-child(4) { width:92px; }
+    .huke-table th:nth-last-child(3), .huke-table td:nth-last-child(3) { width:92px; }
+    .huke-table th:nth-last-child(2), .huke-table td:nth-last-child(2) { width:76px; }
+    .huke-table th:last-child, .huke-table td:last-child { width:80px; }
     .flow-control-panel {
-      display:flex; align-items:center; gap:8px; flex-wrap:nowrap; min-width:0; overflow:hidden;
+      display:flex; align-items:center; gap:12px; flex-wrap:wrap; min-width:0; overflow:visible;
       padding:10px 14px; border-bottom:1px solid rgba(148,163,184,.15); background:rgba(2,6,23,.18);
     }
-    .flow-control-row { display:flex; gap:6px; align-items:center; margin:0; min-width:0; flex:0 1 auto; overflow:hidden; }
-    .flow-control-row:first-child { flex:1 1 300px; }
-    .flow-control-row:last-of-type { flex:1 1 150px; }
-    .flow-control-row strong { color:#e5e7eb; font-size:12px; font-weight:1000; white-space:nowrap; flex:0 0 auto; }
+    .flow-control-row { display:flex; gap:7px; align-items:center; margin:0; min-width:0; flex:0 0 auto; overflow:visible; }
+    .flow-control-row strong { color:#9aa6b8; font-size:var(--fs-2xs); font-weight:700; letter-spacing:.2px; white-space:nowrap; flex:0 0 auto; }
     .flow-button-row { display:flex; gap:5px; flex-wrap:nowrap; align-items:center; min-width:0; overflow:hidden; }
-    .flow-control-panel .huke-filter { height:28px; min-height:28px; padding:0 8px; font-size:11px; flex:0 1 auto; max-width:74px; }
+    .flow-control-panel .huke-filter { height:28px; min-height:28px; padding:0 8px; font-size:var(--fs-2xs); flex:0 1 auto; max-width:74px; }
+    .flow-dropdown { position:relative; flex:0 0 auto; }
+    .flow-dropdown-trigger { display:inline-flex; align-items:center; gap:6px; max-width:none !important; white-space:nowrap; }
+    .flow-dropdown-trigger::after { content:"\25be"; color:#94a3b8; font-size:10px; }
+    .flow-dropdown.is-open .flow-dropdown-trigger { border-color:rgba(96,165,250,.75); color:#dbeafe; }
+    .flow-dropdown-menu {
+      position:absolute; top:calc(100% + 6px); left:0; z-index:50;
+      display:none; flex-direction:column; gap:4px; min-width:max-content; padding:6px;
+      border:1px solid rgba(148,163,184,.3); border-radius:10px; background:rgba(2,6,23,.98);
+      box-shadow:0 12px 32px rgba(0,0,0,.55);
+    }
+    .flow-dropdown.is-open .flow-dropdown-menu { display:flex; }
+    .flow-dropdown-menu .huke-filter { max-width:none !important; width:100%; justify-content:flex-start; text-align:left; }
+    .flow-dropdown-subhead { padding:6px 8px 2px; margin-top:3px; border-top:1px solid rgba(148,163,184,.18); color:#64748b; font-size:var(--fs-2xs); font-weight:700; }
+    .flow-dropdown-menu .huke-filter.flow-suboption { padding-left:18px; position:relative; }
+    .flow-dropdown-menu .huke-filter.flow-suboption::before { content:"└"; position:absolute; left:7px; color:#64748b; }
     .flow-search {
       width:clamp(130px, 16vw, 220px); min-height:30px; padding:6px 10px; border-radius:9px;
       border:1px solid rgba(148,163,184,.24); background:rgba(255,255,255,.07); color:#f8fafc;
     }
     .flow-note { display:none; }
+    .industry-flow-panel { margin-top:18px; }
+    .industry-flow-controls {
+      display:flex; align-items:center; gap:8px; flex-wrap:nowrap; min-width:0; overflow:hidden;
+      padding:10px 14px; border-bottom:1px solid rgba(148,163,184,.15); background:rgba(2,6,23,.18);
+    }
+    .industry-flow-control-row {
+      display:flex; align-items:center; gap:6px; min-width:0; flex:0 1 auto; overflow:hidden;
+    }
+    .industry-flow-control-row strong {
+      color:#e5e7eb; font-size:var(--fs-xs); font-weight:1000; white-space:nowrap; flex:0 0 auto;
+    }
+    .industry-flow-controls .huke-filter { height:28px; min-height:28px; padding:0 8px; font-size:var(--fs-2xs); flex:0 1 auto; max-width:72px; }
+    .industry-flow-date-row { display:flex; align-items:center; gap:5px; min-width:0; flex:0 1 260px; overflow:hidden; }
+    .industry-flow-date-row input {
+      width:clamp(104px, 10vw, 128px); height:30px; min-height:30px; padding:4px 8px; border-radius:9px;
+      border:1px solid rgba(148,163,184,.24); background:rgba(255,255,255,.07); color:#e5e7eb; font-size:var(--fs-2xs);
+    }
+    .industry-flow-date-row span { color:#9ca3af; font-size:var(--fs-xs); font-weight:900; flex:0 0 auto; }
+    .industry-flow-summary {
+      display:flex; gap:8px; flex-wrap:wrap; align-items:center; padding:10px 14px;
+      border-bottom:1px solid rgba(148,163,184,.12); background:rgba(15,23,42,.34);
+    }
+    .industry-flow-summary span {
+      display:inline-flex; align-items:center; min-height:26px; padding:4px 9px; border-radius:999px;
+      border:1px solid rgba(148,163,184,.18); background:rgba(2,6,23,.45); color:#cbd5e1; font-size:var(--fs-xs); font-weight:900;
+    }
+    .industry-flow-wrap {
+      max-height:520px; overflow:auto; scrollbar-width:thin; background:rgba(2,6,23,.18);
+    }
+    .industry-flow-table { min-width:1260px; table-layout:auto; }
+    .industry-flow-table th, .industry-flow-table td {
+      padding:10px 9px; white-space:nowrap; text-align:right; font-variant-numeric:tabular-nums;
+    }
+    .industry-flow-table th:first-child, .industry-flow-table td:first-child {
+      position:sticky; left:0; z-index:2; width:180px; min-width:180px; text-align:left;
+      background:#08111f; box-shadow:1px 0 0 rgba(148,163,184,.16);
+    }
+    .industry-flow-table th:first-child { z-index:3; background:#0b1424; }
+    .industry-flow-table th:nth-child(2), .industry-flow-table td:nth-child(2) { width:76px; text-align:center; }
+    .industry-flow-name { display:block; max-width:160px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:1000; color:#f8fafc; }
+    .industry-flow-code { display:block; margin-top:3px; color:#9ca3af; font-size:10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .flow-badge {
       display:inline-flex; align-items:center; justify-content:center; margin-top:5px; padding:2px 7px;
       border-radius:7px; border:1px solid rgba(148,163,184,.22); color:#cbd5e1; font-size:10px; font-weight:900;
       background:rgba(15,23,42,.75);
     }
     .huke-stock-name { font-weight:1000; color:#f8fafc; }
-    .huke-code { display:block; color:#9ca3af; font-size:11px; margin-top:3px; }
+    .huke-code { display:block; color:#9ca3af; font-size:var(--fs-2xs); margin-top:3px; }
     .huke-up { color:#fb7185; font-weight:900; }
     .huke-down { color:#60a5fa; font-weight:900; }
     .preferred-controls { padding:14px; border-bottom:1px solid rgba(148,163,184,.15); }
     .preferred-filter-row { display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:12px; align-items:start; }
     .preferred-filter-group { min-width:0; }
-    .preferred-filter-title { margin:0 0 8px; color:#e5e7eb; font-size:12px; font-weight:1000; }
+    .preferred-filter-title { margin:0 0 8px; color:#e5e7eb; font-size:var(--fs-xs); font-weight:1000; }
     .preferred-button-row { display:flex; gap:7px; flex-wrap:wrap; align-items:center; }
     .preferred-filter {
       width:auto; min-width:0; height:30px; padding:0 11px; border-radius:999px; border:1px solid rgba(148,163,184,.25);
-      background:rgba(15,23,42,.62); color:#cbd5e1; font-size:12px; font-weight:900; box-shadow:none;
+      background:rgba(15,23,42,.62); color:#cbd5e1; font-size:var(--fs-xs); font-weight:900; box-shadow:none;
     }
     .preferred-filter.is-active { border-color:#60a5fa; background:rgba(37,99,235,.34); color:#eff6ff; }
     .preferred-search-row { margin-top:14px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
     #preferredSearch {
       width:min(100%, 280px); height:36px; border-radius:9px; background:rgba(15,23,42,.72);
-      border:1px solid rgba(148,163,184,.24); color:#e5e7eb; font-size:13px;
+      border:1px solid rgba(148,163,184,.24); color:#e5e7eb; font-size:var(--fs-sm);
     }
-    .preferred-check { display:inline-flex; align-items:center; gap:8px; color:#cbd5e1; font-size:12px; font-weight:900; }
+    .preferred-check { display:inline-flex; align-items:center; gap:8px; color:#cbd5e1; font-size:var(--fs-xs); font-weight:900; }
     .preferred-check input { width:14px; height:14px; accent-color:#60a5fa; }
-    .preferred-note { margin-top:12px; color:#9ca3af; font-size:12px; line-height:1.45; }
+    .preferred-note { margin-top:12px; color:#9ca3af; font-size:var(--fs-xs); line-height:1.45; }
     .preferred-table-wrap { max-height:650px; overflow:auto; scrollbar-width:thin; }
     .preferred-table { width:100%; min-width:1040px; border-collapse:collapse; table-layout:fixed; }
-    .preferred-table th, .preferred-table td { border-bottom:1px solid rgba(148,163,184,.14); padding:12px 10px; font-size:13px; vertical-align:middle; overflow:hidden; text-overflow:ellipsis; }
+    .preferred-table th, .preferred-table td { border-bottom:1px solid rgba(148,163,184,.14); padding:12px 10px; font-size:var(--fs-sm); vertical-align:middle; overflow:hidden; text-overflow:ellipsis; }
     .preferred-table th { color:#9ca3af; background:rgba(2,6,23,.48); text-align:right; position:sticky; top:0; z-index:2; }
     .preferred-table th:first-child, .preferred-table th:nth-child(2) { text-align:left; }
     .preferred-table td { text-align:right; }
     .preferred-table td:first-child, .preferred-table td:nth-child(2) { text-align:left; }
     .preferred-table tr { cursor:pointer; }
     .preferred-table tr:hover, .preferred-table tr.is-selected { background:rgba(59,130,246,.14); }
-    .preferred-pair strong { display:block; color:#f8fafc; font-size:14px; line-height:1.25; overflow:hidden; text-overflow:ellipsis; }
-    .preferred-pair small { display:block; margin-top:4px; color:#9ca3af; font-size:11px; line-height:1.35; overflow:hidden; text-overflow:ellipsis; }
+    .preferred-pair strong { display:block; color:#f8fafc; font-size:var(--fs-md); line-height:1.25; overflow:hidden; text-overflow:ellipsis; }
+    .preferred-pair small { display:block; margin-top:4px; color:#9ca3af; font-size:var(--fs-2xs); line-height:1.35; overflow:hidden; text-overflow:ellipsis; }
     .preferred-price-main { display:block; color:#f8fafc; font-weight:1000; overflow:hidden; text-overflow:ellipsis; }
-    .preferred-price-sub { display:block; margin-top:4px; color:#9ca3af; font-size:11px; overflow:hidden; text-overflow:ellipsis; }
+    .preferred-price-sub { display:block; margin-top:4px; color:#9ca3af; font-size:var(--fs-2xs); overflow:hidden; text-overflow:ellipsis; }
     .preferred-status-pill {
       display:inline-flex; align-items:center; justify-content:center; min-height:24px; padding:4px 9px; border-radius:999px;
-      background:rgba(148,163,184,.13); color:#cbd5e1; font-size:11px; font-weight:1000; white-space:nowrap;
+      background:rgba(148,163,184,.13); color:#cbd5e1; font-size:var(--fs-2xs); font-weight:1000; white-space:nowrap;
     }
     .preferred-status-pill.expanded { background:rgba(244,63,94,.22); color:#fb7185; }
     .preferred-status-pill.watch { background:rgba(59,130,246,.20); color:#93c5fd; }
@@ -4887,11 +7465,11 @@ HTML = r"""<!doctype html>
       margin-top:12px; padding:14px; border:1px solid rgba(148,163,184,.18); border-radius:16px; background:rgba(15,23,42,.52);
     }
     .preferred-detail h3 { margin:0 0 6px; font-size:16px; }
-    .preferred-detail p { margin:0; color:#cbd5e1; font-size:13px; line-height:1.5; }
+    .preferred-detail p { margin:0; color:#cbd5e1; font-size:var(--fs-sm); line-height:1.5; }
     .preferred-detail-actions { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
     .preferred-action {
       width:auto; height:34px; padding:0 13px; border-radius:999px; border:1px solid rgba(96,165,250,.45);
-      background:rgba(37,99,235,.22); color:#eff6ff; font-size:12px; font-weight:1000; box-shadow:none;
+      background:rgba(37,99,235,.22); color:#eff6ff; font-size:var(--fs-xs); font-weight:1000; box-shadow:none;
     }
     .discovery-control-panel {
       margin-bottom:14px; border:1px solid rgba(148,163,184,.20); border-radius:16px;
@@ -4902,18 +7480,18 @@ HTML = r"""<!doctype html>
       padding:13px 14px; border-bottom:1px solid rgba(148,163,184,.12);
     }
     .discovery-filter-row:last-child { border-bottom:0; }
-    .discovery-filter-row > strong { color:#f8fafc; font-size:13px; }
+    .discovery-filter-row > strong { color:#f8fafc; font-size:var(--fs-sm); }
     .discovery-filter-group { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }
     .discovery-filter, .discovery-action {
       width:auto; min-width:0; height:34px; padding:0 13px; border-radius:999px;
       border:1px solid rgba(148,163,184,.28); background:rgba(255,255,255,.06);
-      color:#e5e7eb; font-size:12px; font-weight:1000; box-shadow:none; white-space:nowrap;
+      color:#e5e7eb; font-size:var(--fs-xs); font-weight:1000; box-shadow:none; white-space:nowrap;
     }
     .discovery-filter.is-active { border-color:#60a5fa; background:rgba(37,99,235,.34); color:#eff6ff; }
     .discovery-action { border-color:rgba(96,165,250,.52); background:rgba(37,99,235,.24); }
     .discovery-search {
       width:100%; height:36px; border-radius:10px; border:1px solid rgba(148,163,184,.24);
-      background:rgba(15,23,42,.76); color:#e5e7eb; font-size:13px;
+      background:rgba(15,23,42,.76); color:#e5e7eb; font-size:var(--fs-sm);
     }
     .discovery-summary-strip {
       display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:10px; margin-bottom:14px;
@@ -4922,7 +7500,7 @@ HTML = r"""<!doctype html>
       min-height:70px; border:1px solid rgba(148,163,184,.18); border-radius:14px;
       padding:12px; background:rgba(15,23,42,.48);
     }
-    .discovery-summary-card span { display:block; color:#9ca3af; font-size:11px; font-weight:900; }
+    .discovery-summary-card span { display:block; color:#9ca3af; font-size:var(--fs-2xs); font-weight:900; }
     .discovery-summary-card strong { display:block; margin-top:7px; color:#f8fafc; font-size:22px; line-height:1; }
     .huke-discovery { display:grid; grid-template-columns:minmax(280px, .95fr) minmax(520px, 1.35fr) minmax(250px, .9fr); gap:12px; align-items:start; }
     .huke-list { max-height:650px; overflow:auto; padding-right:4px; scrollbar-width:thin; }
@@ -4932,7 +7510,7 @@ HTML = r"""<!doctype html>
     }
     .candidate-card.is-active { border-color:#60a5fa; background:rgba(37,99,235,.24); }
     .candidate-card strong { display:block; color:#f8fafc; font-size:15px; line-height:1.25; }
-    .candidate-card small { display:block; margin-top:5px; color:#9ca3af; font-size:11px; line-height:1.35; }
+    .candidate-card small { display:block; margin-top:5px; color:#9ca3af; font-size:var(--fs-2xs); line-height:1.35; }
     .candidate-tags { display:flex; gap:5px; flex-wrap:wrap; margin-top:9px; }
     .candidate-tags span {
       display:inline-flex; align-items:center; min-height:20px; padding:2px 7px; border-radius:999px;
@@ -4943,17 +7521,17 @@ HTML = r"""<!doctype html>
     #hukePreviewChart { width:100%; height:clamp(430px, 37vw, 560px); display:block; background:#000; border-radius:10px; }
     .discovery-chart-meta { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:10px; margin-top:12px; }
     .discovery-mini-card { border:1px solid rgba(148,163,184,.18); border-radius:12px; padding:11px; background:rgba(15,23,42,.52); }
-    .discovery-mini-card strong { display:block; color:#f8fafc; font-size:13px; margin-bottom:5px; }
-    .discovery-mini-card span { color:#cbd5e1; font-size:12px; line-height:1.4; }
-    .discovery-legend { display:flex; gap:12px; flex-wrap:wrap; margin-top:12px; color:#cbd5e1; font-size:12px; }
+    .discovery-mini-card strong { display:block; color:#f8fafc; font-size:var(--fs-sm); margin-bottom:5px; }
+    .discovery-mini-card span { color:#cbd5e1; font-size:var(--fs-xs); line-height:1.4; }
+    .discovery-legend { display:flex; gap:12px; flex-wrap:wrap; margin-top:12px; color:#cbd5e1; font-size:var(--fs-xs); }
     .discovery-legend span { display:inline-flex; align-items:center; gap:6px; }
     .discovery-legend span::before { content:""; width:18px; height:2px; border-radius:999px; background:var(--legend-color, #60a5fa); }
     .discovery-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; }
     .condition-row { display:flex; justify-content:space-between; gap:10px; padding:16px 14px; border-bottom:1px solid rgba(148,163,184,.12); min-width:0; }
     .condition-row:last-child { border-bottom:0; }
-    .condition-row strong { display:block; color:#f8fafc; font-size:14px; }
-    .condition-row small { display:block; color:#9ca3af; margin-top:5px; font-size:12px; line-height:1.35; }
-    .condition-status { border-radius:999px; padding:5px 10px; font-size:12px; font-weight:1000; background:rgba(16,185,129,.15); color:#34d399; flex:0 0 auto; max-width:116px; }
+    .condition-row strong { display:block; color:#f8fafc; font-size:var(--fs-md); }
+    .condition-row small { display:block; color:#9ca3af; margin-top:5px; font-size:var(--fs-xs); line-height:1.35; }
+    .condition-status { border-radius:999px; padding:5px 10px; font-size:var(--fs-xs); font-weight:1000; background:rgba(16,185,129,.15); color:#34d399; flex:0 0 auto; max-width:116px; }
     .condition-status.check { background:rgba(148,163,184,.13); color:#cbd5e1; }
     .condition-status.fail { background:rgba(244,63,94,.16); color:#fb7185; }
     .condition-builder { display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:10px; align-items:stretch; }
@@ -4966,11 +7544,11 @@ HTML = r"""<!doctype html>
     .condition-group:nth-child(3) { border-top-color:rgba(245,158,11,.95); }
     .condition-group:nth-child(4) { border-top-color:rgba(129,140,248,.95); }
     .condition-group:nth-child(5) { border-top-color:rgba(244,63,94,.95); }
-    .condition-group h3 { grid-column:1 / -1; margin:0; font-size:14px; line-height:1.15; }
+    .condition-group h3 { grid-column:1 / -1; margin:0; font-size:var(--fs-md); line-height:1.15; }
     .condition-btn {
       height:30px; width:100%; border-radius:7px; border:1px solid rgba(148,163,184,.24);
       background:linear-gradient(180deg, rgba(255,255,255,.08), rgba(255,255,255,.04));
-      color:#e5e7eb; font-size:12px; font-weight:1000; box-shadow:none; padding:0 8px;
+      color:#e5e7eb; font-size:var(--fs-xs); font-weight:1000; box-shadow:none; padding:0 8px;
     }
     .condition-btn.is-selected { border-color:#34d399; background:rgba(16,185,129,.16); color:#ecfdf5; }
     .chart-condition-panel { padding:0; overflow:hidden; }
@@ -4988,13 +7566,13 @@ HTML = r"""<!doctype html>
       display:grid; grid-template-columns:84px minmax(0, 1fr) minmax(260px, 380px); gap:12px; align-items:center;
       padding:8px 0;
     }
-    .chart-condition-row strong { color:#f8fafc; font-size:13px; }
+    .chart-condition-row strong { color:#f8fafc; font-size:var(--fs-sm); }
     .chart-condition-row .huke-code { text-align:right; }
     .chart-filter-group { display:flex; gap:7px; flex-wrap:wrap; align-items:center; min-width:0; }
     .chart-filter, .chart-range-tab, .chart-action {
       width:auto; min-width:0; height:30px; padding:0 12px; border-radius:999px;
       border:1px solid rgba(148,163,184,.28); background:rgba(255,255,255,.06);
-      color:#e5e7eb; font-size:12px; font-weight:1000; box-shadow:none; white-space:nowrap;
+      color:#e5e7eb; font-size:var(--fs-xs); font-weight:1000; box-shadow:none; white-space:nowrap;
     }
     .chart-filter.is-active, .chart-range-tab.is-active, .chart-action.primary {
       border-color:#60a5fa; background:rgba(37,99,235,.34); color:#eff6ff;
@@ -5006,7 +7584,7 @@ HTML = r"""<!doctype html>
     }
     .chart-selected-strip span {
       display:inline-flex; align-items:center; min-height:26px; padding:4px 10px; border-radius:999px;
-      background:rgba(148,163,184,.13); color:#cbd5e1; font-size:12px; font-weight:900;
+      background:rgba(148,163,184,.13); color:#cbd5e1; font-size:var(--fs-xs); font-weight:900;
     }
     .chart-workspace { display:grid; grid-template-columns:minmax(360px, 40%) minmax(0, 1fr); gap:14px; margin-top:18px; }
     .chart-result-panel, .chart-preview-panel {
@@ -5020,7 +7598,7 @@ HTML = r"""<!doctype html>
     .chart-result-stats { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); border-bottom:1px solid rgba(148,163,184,.14); }
     .chart-result-stat { padding:13px 10px; text-align:center; border-right:1px solid rgba(148,163,184,.12); }
     .chart-result-stat:last-child { border-right:0; }
-    .chart-result-stat span { display:block; color:#9ca3af; font-size:11px; font-weight:900; }
+    .chart-result-stat span { display:block; color:#9ca3af; font-size:var(--fs-2xs); font-weight:900; }
     .chart-result-stat strong { display:block; margin-top:6px; color:#f8fafc; font-size:20px; line-height:1; }
     .chart-result-list { max-height:620px; overflow:auto; padding:12px 14px; scrollbar-width:thin; }
     .chart-result-card {
@@ -5029,22 +7607,22 @@ HTML = r"""<!doctype html>
     }
     .chart-result-card.is-active { border-color:#60a5fa; background:rgba(37,99,235,.28); }
     .chart-result-card strong { display:block; color:#f8fafc; font-size:15px; line-height:1.25; }
-    .chart-result-card small { display:block; margin-top:6px; color:#9ca3af; font-size:11px; line-height:1.35; }
+    .chart-result-card small { display:block; margin-top:6px; color:#9ca3af; font-size:var(--fs-2xs); line-height:1.35; }
     .chart-preview-panel { padding-bottom:14px; }
     .chart-preview-head { align-items:center; }
     .chart-range-tabs { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
     .condition-chart-wrap { padding:18px 20px 0; }
     #conditionPreviewChart { width:100%; height:clamp(420px, 36vw, 540px); display:block; background:#000; border-radius:10px; }
     .chart-preview-legend {
-      display:flex; gap:12px; flex-wrap:wrap; padding:12px 20px 0; color:#cbd5e1; font-size:12px;
+      display:flex; gap:12px; flex-wrap:wrap; padding:12px 20px 0; color:#cbd5e1; font-size:var(--fs-xs);
     }
     .chart-preview-legend span { display:inline-flex; align-items:center; gap:6px; }
     .chart-preview-legend span::before { content:""; width:18px; height:2px; background:var(--legend-color,#60a5fa); border-radius:999px; }
     .chart-preview-actions { display:flex; gap:8px; flex-wrap:wrap; padding:12px 20px 0; }
     .chart-diagnosis-grid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:10px; padding:12px 20px 0; }
     .chart-diagnosis-card { border:1px solid rgba(148,163,184,.18); border-radius:10px; padding:12px; background:rgba(255,255,255,.04); min-height:78px; }
-    .chart-diagnosis-card strong { display:block; margin-bottom:6px; color:#e5e7eb; font-size:12px; }
-    .chart-diagnosis-card span { color:#f8fafc; font-size:13px; line-height:1.45; font-weight:800; }
+    .chart-diagnosis-card strong { display:block; margin-bottom:6px; color:#e5e7eb; font-size:var(--fs-xs); }
+    .chart-diagnosis-card span { color:#f8fafc; font-size:var(--fs-sm); line-height:1.45; font-weight:800; }
     .huke-card-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; }
     .huke-feature-card { border:1px solid rgba(148,163,184,.18); border-radius:16px; padding:16px; background:rgba(255,255,255,.04); min-height:120px; }
     .huke-feature-card h3 { margin:0 0 10px; }
@@ -5080,7 +7658,7 @@ HTML = r"""<!doctype html>
       .form { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
       .form > div:first-child, .form > button { grid-column: 1 / -1; }
       input, select, button { padding: 10px 12px; }
-      .grid, .quick-read-grid, .agent-section-grid, .decision-grid { grid-template-columns: 1fr; }
+      .grid, .agent-section-grid, .decision-grid { grid-template-columns: 1fr; }
       .chart-top { align-items:center; flex-direction:row; }
       .chart-actions { align-items:center; justify-content:flex-end; width:auto; }
       .chart-period-row, .chart-check-row, .chart-controls { justify-content:flex-start; }
@@ -5094,7 +7672,7 @@ HTML = r"""<!doctype html>
       .report-disclosure > summary { padding: 14px 16px; }
       .section-title .hint { text-align: left; }
       .theme-control-panel { grid-template-columns:1fr; gap:10px; }
-      .theme-control-buttons .huke-filter { height:28px; padding:0 10px; font-size:11px; }
+      .theme-control-buttons .huke-filter { height:28px; padding:0 10px; font-size:var(--fs-2xs); }
     }
     @media (max-width: 700px) {
       .chart-top, .market-index-top { padding:10px 8px; gap:6px; }
@@ -5103,14 +7681,14 @@ HTML = r"""<!doctype html>
       .chart-sub, .market-index-title .market-index-status { display:none; }
       .chart-actions, .market-index-controls { gap:4px; justify-content:flex-end; }
       .chart-check-row, .chart-period-row, .chart-controls { gap:4px; flex:0 0 auto; }
-      .chart-check { flex:0 0 auto; padding:0 6px; font-size:11px; }
+      .chart-check { flex:0 0 auto; padding:0 6px; font-size:var(--fs-2xs); }
       .chart-period-picker, .market-index-picker { flex:0 0 auto; width:auto; font-size:0; gap:0; }
       .chart-period-picker select, .market-index-picker select {
-        width:54px; min-width:54px; max-width:54px; padding-left:7px; padding-right:18px; font-size:11px;
+        width:54px; min-width:54px; max-width:54px; padding-left:7px; padding-right:18px; font-size:var(--fs-2xs);
       }
       .chart-ma-menu, .chart-select-menu { flex:0 0 auto; }
-      .chart-ma-button { width:68px; min-width:68px; max-width:68px; padding:0 7px; font-size:11px; }
-      .chart-select-button { width:76px; min-width:76px; max-width:76px; padding:0 7px; font-size:11px; }
+      .chart-ma-button { width:68px; min-width:68px; max-width:68px; padding:0 7px; font-size:var(--fs-2xs); }
+      .chart-select-button { width:76px; min-width:76px; max-width:76px; padding:0 7px; font-size:var(--fs-2xs); }
       .market-index-controls .chart-ma-button { width:68px; min-width:68px; max-width:68px; }
       .market-index-controls .chart-select-button { width:76px; min-width:76px; max-width:76px; }
       .flow-control-panel { gap:3px; padding:8px 6px; }
@@ -5134,6 +7712,8 @@ HTML = r"""<!doctype html>
       .chart-controls { max-height: none; overflow: visible; padding-right: 0; }
     }
   </style>
+  <!-- TradingView Lightweight Charts (오픈소스 캔들 엔진). CDN 차단/오프라인 시 window.LightweightCharts 미정의 → 기존 canvas drawChart로 폴백. -->
+  <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
   <header class="huke-header">
@@ -5141,32 +7721,29 @@ HTML = r"""<!doctype html>
       <div class="huke-logo" aria-hidden="true">KR</div>
       <h1>KR Stock Agent</h1>
     </button>
-    <div class="huke-top-search">
-      <input id="terminalSearch" placeholder="종목명/코드 검색" autocomplete="off" />
-    </div>
-    <nav class="huke-nav" aria-label="KR Stock Agent 기능">
-      <button class="huke-tab is-active" type="button" data-terminal-tab="home">홈</button>
-      <button class="huke-tab" type="button" data-terminal-tab="theme">테마맵</button>
-      <button class="huke-tab" type="button" data-terminal-tab="flow">수급</button>
-      <button class="huke-tab" type="button" data-terminal-tab="preferred">우선주</button>
-      <button class="huke-tab" type="button" data-terminal-tab="discovery">발굴·진단</button>
-      <button class="huke-tab" type="button" data-terminal-tab="forecast">예측판</button>
-      <button class="huke-tab" type="button" data-terminal-tab="model">수학적모델</button>
-      <button class="huke-tab" type="button" data-terminal-tab="report">보고서</button>
-      <button class="huke-tab" type="button" data-terminal-tab="chart">차트분석</button>
-      <button class="huke-tab" type="button" data-terminal-tab="settings">설정</button>
+    <nav id="hukeNav" class="huke-nav" aria-label="KR Stock Agent 기능">
+      <button class="huke-tab is-active" type="button" data-terminal-tab="home" data-terminal-draggable="true">홈</button>
+      <button class="huke-tab" type="button" data-terminal-tab="theme" data-terminal-draggable="true">테마맵</button>
+      <button class="huke-tab" type="button" data-terminal-tab="flow" data-terminal-draggable="true">수급</button>
+      <!-- 우선주 탭 임시 숨김: 괴리율 불량 쌍(예: 소프트센) 처리 보완 전까지 UI 비노출. 뷰/백엔드/JS 코드는 그대로 유지하므로, 구현 후 아래 한 줄만 주석 해제하면 복구됨.
+      <button class="huke-tab" type="button" data-terminal-tab="preferred" data-terminal-draggable="true">우선주</button>
+      -->
+      <button class="huke-tab" type="button" data-terminal-tab="discovery" data-terminal-draggable="true">발굴·진단</button>
+      <!-- 예측판·수학적모델·보고서 탭 임시 숨김: 미구현 상태라 UI 비노출. 뷰/백엔드/JS 코드는 유지하므로, 구현 후 아래 3줄만 주석 해제하면 복구됨.
+      <button class="huke-tab" type="button" data-terminal-tab="forecast" data-terminal-draggable="true">예측판</button>
+      <button class="huke-tab" type="button" data-terminal-tab="model" data-terminal-draggable="true">수학적모델</button>
+      <button class="huke-tab" type="button" data-terminal-tab="report" data-terminal-draggable="true">보고서</button>
+      -->
+      <button class="huke-tab" type="button" data-terminal-tab="chart" data-terminal-draggable="true">차트분석</button>
+      <button class="huke-tab" type="button" data-terminal-tab="settings" data-terminal-draggable="true">설정</button>
     </nav>
   </header>
-  <div id="hukeDbLine" class="huke-db-line">Chart DB 로딩 중</div>
   <main>
     <section id="hukeTerminal" class="huke-terminal hidden">
       <section class="huke-view" data-terminal-view="theme">
         <div class="huke-panel">
           <div class="huke-section-head">
-            <div>
-              <h2>테마맵</h2>
-              <p>KDI 테마맵과 확정 일봉을 결합해 KOSPI 전체 종목의 돈 흐름을 봅니다.</p>
-            </div>
+            <div><h2>테마맵</h2></div>
             <span id="themeBadge" class="huke-chip">838종목</span>
           </div>
           <div class="huke-subpanel">
@@ -5177,39 +7754,62 @@ HTML = r"""<!doctype html>
                 <button id="themeRefreshButton" class="huke-filter" type="button">새로고침</button>
               </div>
             </div>
-            <div class="theme-control-panel" aria-label="테마맵 설정">
-              <div class="theme-control-group">
-                <div class="theme-control-label">보기</div>
-                <div class="theme-control-buttons">
-                  <button class="huke-filter is-active" type="button" data-theme-view="map">맵</button>
-                  <button class="huke-filter" type="button" data-theme-view="list">리스트</button>
-                  <button class="huke-filter" type="button" data-theme-view="both">맵 + 리스트</button>
+            <div class="theme-control-panel" id="themeControlPanel" aria-label="테마맵 설정">
+              <div class="theme-control-group" data-control-key="view">
+                <div class="theme-control-label">화면 방식</div>
+                <div class="flow-dropdown" data-flow-dropdown="theme-view">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter is-active" type="button" data-theme-view="map">박스맵</button>
+                    <button class="huke-filter" type="button" data-theme-view="list">표</button>
+                    <button class="huke-filter" type="button" data-theme-view="both">박스맵 + 표</button>
+                  </div>
                 </div>
               </div>
-              <div class="theme-control-group">
-                <div class="theme-control-label">묶음</div>
-                <div class="theme-control-buttons">
-                  <button class="huke-filter is-active" type="button" data-theme-group="sector">섹터</button>
-                  <button class="huke-filter" type="button" data-theme-group="large">대테마</button>
-                  <button class="huke-filter" type="button" data-theme-group="business">사업테마</button>
+              <div class="theme-control-group" data-control-key="group">
+                <div class="theme-control-label">테마 분류</div>
+                <div class="flow-dropdown" data-flow-dropdown="theme-group">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter is-active" type="button" data-theme-group="sector">대테마</button>
+                    <button class="huke-filter" type="button" data-theme-group="business">세부테마</button>
+                  </div>
                 </div>
               </div>
-              <div class="theme-control-group">
-                <div class="theme-control-label">크기</div>
-                <div class="theme-control-buttons">
-                  <button class="huke-filter is-active" type="button" data-theme-size="amount">거래대금</button>
-                  <button class="huke-filter" type="button" data-theme-size="amount20">20일 거래대금</button>
-                  <button class="huke-filter" type="button" data-theme-size="amountChange">거래대금 증가율</button>
-                  <button class="huke-filter" type="button" data-theme-size="volumeChange">거래량 증가율</button>
+              <div class="theme-control-group" data-control-key="sort">
+                <div class="theme-control-label">배치 기준</div>
+                <div class="flow-dropdown" data-flow-dropdown="theme-sort">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter is-active" type="button" data-theme-sort="hot">최근 핫</button>
+                    <button class="huke-filter" type="button" data-theme-sort="amount">거래대금</button>
+                    <button class="huke-filter" type="button" data-theme-sort="pct">등락률</button>
+                    <button class="huke-filter" type="button" data-theme-sort="count">종목수</button>
+                  </div>
                 </div>
               </div>
-              <div class="theme-control-group">
-                <div class="theme-control-label">색상</div>
-                <div class="theme-control-buttons">
-                  <button class="huke-filter is-active" type="button" data-theme-color="pct">등락률</button>
-                  <button class="huke-filter" type="button" data-theme-color="relative">KOSPI 상대강도</button>
-                  <button class="huke-filter" type="button" data-theme-color="newHigh">신고가 근접도</button>
-                  <button class="huke-filter" type="button" data-theme-color="amountChange">거래대금 증가율</button>
+              <div class="theme-control-group" data-control-key="size">
+                <div class="theme-control-label">박스 크기 기준</div>
+                <div class="flow-dropdown" data-flow-dropdown="theme-size">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter is-active" type="button" data-theme-size="amount">거래대금</button>
+                    <button class="huke-filter" type="button" data-theme-size="amount20">20일 거래대금</button>
+                    <button class="huke-filter" type="button" data-theme-size="amountChange">거래대금 증가율</button>
+                    <button class="huke-filter" type="button" data-theme-size="volumeChange">거래량 증가율</button>
+                  </div>
+                </div>
+              </div>
+              <div class="theme-control-group" data-control-key="color">
+                <div class="theme-control-label">색 기준</div>
+                <div class="flow-dropdown" data-flow-dropdown="theme-color">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter is-active" type="button" data-theme-color="pct">등락률</button>
+                    <button class="huke-filter" type="button" data-theme-color="relative">KOSPI 상대강도</button>
+                    <button class="huke-filter" type="button" data-theme-color="newHigh">신고가 근접도</button>
+                    <button class="huke-filter" type="button" data-theme-color="amountChange">거래대금 증가율</button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -5220,16 +7820,8 @@ HTML = r"""<!doctype html>
                 <h3 id="themeDetailTitle">세부 종목맵</h3>
                 <div id="themeDetailMeta" class="theme-detail-meta">테마를 선택하세요</div>
               </div>
-              <div class="huke-tools"><span>거래대금</span><span>등락률</span><span>현재가</span></div>
             </div>
             <div id="themeStockMap" class="theme-stock-map"></div>
-            <div id="themeSnapshotBlock">
-              <div class="huke-subbar">
-                <h3>snapshot</h3>
-                <div class="huke-tools"><span>상승/강함</span><span>하락/약함</span><span>중립</span></div>
-              </div>
-              <div id="themeTreemap" class="huke-treemap"></div>
-            </div>
           </div>
         </div>
       </section>
@@ -5239,62 +7831,179 @@ HTML = r"""<!doctype html>
           <div class="huke-section-head">
             <div>
               <h2>수급</h2>
-              <p>외국인 순매수와 순매도를 기간별로 정렬해 가격 흐름의 보조 패턴을 관찰합니다.</p>
             </div>
             <span id="flowBadge" class="huke-chip">20D 순매수 · 연속</span>
           </div>
-          <div class="huke-metrics">
-            <div class="huke-metric"><div class="k">표시</div><div id="flowDisplayed" class="v">-</div></div>
-            <div class="huke-metric"><div class="k">외국인 수량</div><div id="flowForeignTotal" class="v">-</div></div>
-            <div class="huke-metric"><div class="k">최근 이탈</div><div id="flowBreaks" class="v">-</div></div>
-            <div class="huke-metric"><div class="k">커버리지</div><div id="flowCoverage" class="v">-</div></div>
-          </div>
           <div class="huke-subpanel">
             <div class="huke-subbar">
-              <h3>외국인 수급 랭킹</h3>
+              <h3 id="flowRankTitle">수급 순위</h3>
               <div class="huke-tools">
-                <span id="flowCacheLabel">캐시 준비 중</span>
+                <span id="flowCacheLabel">데이터 준비 중</span>
               </div>
             </div>
-            <div class="flow-control-panel">
-              <div class="flow-control-row">
+            <div class="flow-control-panel" id="flowControlPanel" aria-label="수급 필터">
+              <div class="flow-control-row" data-flow-control-key="investor">
+                <strong>투자자</strong>
+                <div class="flow-dropdown" data-flow-dropdown="investor">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter" type="button" data-flow-investor="program">프로그램</button>
+                    <button class="huke-filter is-active" type="button" data-flow-investor="foreign">외국인</button>
+                    <button class="huke-filter" type="button" data-flow-investor="institution">기관</button>
+                    <button class="huke-filter" type="button" data-flow-investor="individual">개인</button>
+                    <div class="flow-dropdown-subhead" aria-hidden="true">기관 세부</div>
+                    <button class="huke-filter flow-suboption" type="button" data-flow-investor="pension">연기금</button>
+                    <div class="flow-dropdown-subhead" aria-hidden="true">동시 수급 (매수/매도로 양매수·양매도)</div>
+                    <button class="huke-filter" type="button" data-flow-investor="combo_fi">외국인+기관</button>
+                    <button class="huke-filter" type="button" data-flow-investor="combo_fip">외국인+기관+프로그램</button>
+                  </div>
+                </div>
+              </div>
+              <div class="flow-control-row" data-flow-control-key="period">
                 <strong>기간</strong>
-                <div class="flow-button-row">
-                  <button class="huke-filter" type="button" data-flow-period="1d">1D</button>
-                  <button class="huke-filter" type="button" data-flow-period="5d">5D</button>
-                  <button class="huke-filter is-active" type="button" data-flow-period="20d">20D</button>
-                  <button class="huke-filter" type="button" data-flow-period="60d">60D</button>
-                  <button class="huke-filter" type="button" data-flow-period="120d">120D</button>
-                  <button class="huke-filter" type="button" data-flow-period="250d">250D</button>
+                <div class="flow-dropdown" data-flow-dropdown="period">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter" type="button" data-flow-period="1d">1D</button>
+                    <button class="huke-filter" type="button" data-flow-period="5d">5D</button>
+                    <button class="huke-filter is-active" type="button" data-flow-period="20d">20D</button>
+                    <button class="huke-filter" type="button" data-flow-period="60d">60D</button>
+                    <button class="huke-filter" type="button" data-flow-period="120d">120D</button>
+                  </div>
                 </div>
               </div>
-              <div class="flow-control-row">
-                <strong>방향</strong>
-                <div class="flow-button-row">
-                  <button class="huke-filter" type="button" data-flow-side="all">전체</button>
-                  <button class="huke-filter is-active" type="button" data-flow-side="buy">순매수</button>
-                  <button class="huke-filter" type="button" data-flow-side="sell">순매도</button>
+              <div class="flow-control-row" data-flow-control-key="side">
+                <strong>매수/매도</strong>
+                <div class="flow-dropdown" data-flow-dropdown="side">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter" type="button" data-flow-side="all">전체</button>
+                    <button class="huke-filter is-active" type="button" data-flow-side="buy">순매수</button>
+                    <button class="huke-filter" type="button" data-flow-side="sell">순매도</button>
+                  </div>
                 </div>
               </div>
-              <div class="flow-control-row">
-                <strong>정렬</strong>
-                <div class="flow-button-row">
-                  <button class="huke-filter is-active" type="button" data-flow-sort="streak">연속</button>
-                  <button class="huke-filter" type="button" data-flow-sort="ratio">비율</button>
-                  <button class="huke-filter" type="button" data-flow-sort="quantity">수량</button>
-                  <button class="huke-filter" type="button" data-flow-sort="trend">추세</button>
+              <div class="flow-control-row" data-flow-control-key="basis">
+                <strong>표시 기준</strong>
+                <div class="flow-dropdown" data-flow-dropdown="basis">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter" type="button" data-flow-basis="quantity">수량</button>
+                    <button class="huke-filter is-active" type="button" data-flow-basis="amount">금액</button>
+                  </div>
                 </div>
               </div>
-              <div class="flow-control-row">
+              <div class="flow-control-row" data-flow-control-key="sort">
+                <strong>정렬 기준</strong>
+                <div class="flow-dropdown" data-flow-dropdown="sort">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter" type="button" data-flow-sort="quantity">수량/금액</button>
+                    <button class="huke-filter" type="button" data-flow-sort="streak">연속일</button>
+                    <button class="huke-filter" type="button" data-flow-sort="ratio">수급 비율</button>
+                  </div>
+                </div>
+              </div>
+              <div class="flow-control-row" data-flow-control-key="products">
+                <strong>종류</strong>
+                <button id="flowProductsToggle" class="huke-filter" type="button" data-flow-products-toggle aria-pressed="false">ETF 포함</button>
+              </div>
+              <div class="flow-control-row" data-flow-control-key="theme">
+                <strong>테마</strong>
+                <div class="flow-dropdown" data-flow-dropdown="theme">
+                  <button class="huke-filter flow-dropdown-trigger" type="button" aria-haspopup="listbox" aria-expanded="false">전체</button>
+                  <div class="flow-dropdown-menu" role="listbox">
+                    <button class="huke-filter is-active" type="button" data-flow-theme="">전체</button>
+                  </div>
+                </div>
+              </div>
+              <div class="flow-control-row" data-flow-control-key="search">
                 <strong>종목 검색</strong>
                 <input id="flowSearch" class="flow-search" type="search" placeholder="종목명/코드/테마" autocomplete="off" />
               </div>
-              <p id="flowNote" class="flow-note">수급 rows를 준비 중입니다.</p>
+              <p id="flowNote" class="flow-note">수급 데이터를 준비 중입니다.</p>
             </div>
-            <div class="huke-rank-wrap">
-              <table class="huke-table">
-                <thead><tr><th>순위</th><th>종목</th><th>현재가</th><th>대비</th><th>등락률</th><th>외국인 수량</th><th>최근 추세</th><th>비율</th><th>연속</th></tr></thead>
-                <tbody id="flowRankRows"></tbody>
+            <div class="huke-rank-layout">
+              <div class="huke-rank-wrap">
+                <table class="huke-table">
+                  <thead><tr id="flowHeadRow"><th>순위</th><th>종목</th><th>현재가</th><th>등락률</th><th>외국인</th><th>거래량</th><th>전일 거래량</th><th>수급 비율</th><th>연속일</th></tr></thead>
+                  <tbody id="flowRankRows"></tbody>
+                </table>
+              </div>
+              <aside class="flow-detail-panel" id="flowDetailPanel" aria-live="polite">
+                <div class="flow-detail-head">
+                  <div class="flow-detail-title">
+                    <h4 id="flowDetailName">종목 상세 수급</h4>
+                    <span id="flowDetailSub" class="huke-code">순위에서 종목을 클릭하세요</span>
+                  </div>
+                </div>
+                <div id="flowDetailBody" class="flow-detail-body">
+                  <p class="flow-detail-empty">순위 목록에서 종목을 클릭하면<br>최근 2주 일별 수급이 여기 표시됩니다.</p>
+                </div>
+              </aside>
+            </div>
+          </div>
+          <div class="huke-subpanel industry-flow-panel">
+            <div class="huke-subbar">
+              <div>
+                <h3>시장/업종별 수급</h3>
+                <span id="industryFlowMeta" class="huke-code">업종별 투자자 순매수 조회 대기 중</span>
+              </div>
+              <div class="huke-tools">
+                <span id="industryFlowUnitBadge">금액(억원)</span>
+                <button id="industryFlowRefresh" class="huke-filter" type="button">새로고침</button>
+              </div>
+            </div>
+            <div class="industry-flow-controls">
+              <div class="industry-flow-control-row">
+                <strong>시장</strong>
+                <div class="flow-button-row">
+                  <button class="huke-filter is-active" type="button" data-industry-market="kospi">KOSPI</button>
+                  <button class="huke-filter" type="button" data-industry-market="kosdaq">KOSDAQ</button>
+                  <button class="huke-filter" type="button" data-industry-market="all">전체</button>
+                </div>
+              </div>
+              <div class="industry-flow-control-row">
+                <strong>단위</strong>
+                <div class="flow-button-row">
+                  <button class="huke-filter is-active" type="button" data-industry-unit="amount">금액</button>
+                  <button class="huke-filter" type="button" data-industry-unit="qty">수량</button>
+                </div>
+              </div>
+              <div class="industry-flow-control-row">
+                <strong>거래소</strong>
+                <div class="flow-button-row">
+                  <button class="huke-filter is-active" type="button" data-industry-exchange="unified">통합</button>
+                  <button class="huke-filter" type="button" data-industry-exchange="krx">KRX</button>
+                  <button class="huke-filter" type="button" data-industry-exchange="nxt">NXT</button>
+                </div>
+              </div>
+              <div class="industry-flow-control-row">
+                <strong>기간</strong>
+                <div class="flow-button-row">
+                  <button class="huke-filter is-active" type="button" data-industry-period="1d">당일</button>
+                  <button class="huke-filter" type="button" data-industry-period="5d">5D</button>
+                  <button class="huke-filter" type="button" data-industry-period="20d">20D</button>
+                </div>
+              </div>
+              <div class="industry-flow-date-row">
+                <input id="industryFlowStart" type="date" aria-label="업종 수급 시작일" />
+                <span>~</span>
+                <input id="industryFlowEnd" type="date" aria-label="업종 수급 종료일" />
+                <button class="huke-filter" type="button" data-industry-period="custom">적용</button>
+              </div>
+              <input id="industryFlowSearch" class="flow-search" type="search" placeholder="업종 검색" autocomplete="off" />
+            </div>
+            <div class="industry-flow-summary">
+              <span id="industryFlowSummaryPersonal">개인 -</span>
+              <span id="industryFlowSummaryForeign">외국인 -</span>
+              <span id="industryFlowSummaryInstitution">기관계 -</span>
+              <span id="industryFlowSummaryRows">0개 업종</span>
+            </div>
+            <div class="industry-flow-wrap">
+              <table class="huke-table industry-flow-table">
+                <thead id="industryFlowHead"></thead>
+                <tbody id="industryFlowRows"></tbody>
               </table>
             </div>
           </div>
@@ -5306,19 +8015,18 @@ HTML = r"""<!doctype html>
           <div class="huke-section-head">
             <div>
               <h2>발굴·진단</h2>
-              <p>종목발굴, 보유진단, 관심진단을 한 화면에서 돌리고 차트와 조건별 근거를 같이 봅니다.</p>
             </div>
             <span id="discoveryBadge" class="huke-chip">추세 · 2일째 상승</span>
           </div>
           <div class="discovery-summary-strip">
             <div class="discovery-summary-card"><span>분석 완료</span><strong id="discoveryAnalyzed">0</strong></div>
-            <div class="discovery-summary-card"><span>통과</span><strong id="discoveryPassed">0</strong></div>
-            <div class="discovery-summary-card"><span>최상위</span><strong id="discoveryBest">0</strong></div>
-            <div class="discovery-summary-card"><span>제외</span><strong id="discoveryExcluded">0</strong></div>
+            <div class="discovery-summary-card"><span>조건 통과</span><strong id="discoveryPassed">0</strong></div>
+            <div class="discovery-summary-card"><span>최고 점수</span><strong id="discoveryBest">0</strong></div>
+            <div class="discovery-summary-card"><span>제외된 종목</span><strong id="discoveryExcluded">0</strong></div>
           </div>
           <div class="discovery-control-panel">
             <div class="discovery-filter-row">
-              <strong>모드</strong>
+              <strong>실행 방식</strong>
               <div class="discovery-filter-group">
                 <button class="discovery-filter is-active" type="button" data-discovery-filter="mode" data-discovery-value="scan">종목발굴</button>
                 <button class="discovery-filter" type="button" data-discovery-filter="mode" data-discovery-value="hold">보유진단</button>
@@ -5327,7 +8035,7 @@ HTML = r"""<!doctype html>
               <span class="huke-code">차트 조건으로 새 후보를 찾습니다.</span>
             </div>
             <div class="discovery-filter-row">
-              <strong>프리셋</strong>
+              <strong>전략 유형</strong>
               <div class="discovery-filter-group">
                 <button class="discovery-filter" type="button" data-discovery-filter="preset" data-discovery-value="breakout">돌파</button>
                 <button class="discovery-filter" type="button" data-discovery-filter="preset" data-discovery-value="pullback">눌림</button>
@@ -5338,7 +8046,7 @@ HTML = r"""<!doctype html>
               <span id="discoveryPresetHint" class="huke-code">상대강도 · 추세정렬 · 거래량 확인</span>
             </div>
             <div class="discovery-filter-row">
-              <strong>범위</strong>
+              <strong>검색 범위</strong>
               <div class="discovery-filter-group">
                 <span class="huke-code">시장</span>
                 <button class="discovery-filter is-active" type="button" data-discovery-filter="market" data-discovery-value="all">ALL</button>
@@ -5349,12 +8057,12 @@ HTML = r"""<!doctype html>
                 <button class="discovery-filter" type="button" data-discovery-filter="range" data-discovery-value="1y">1Y</button>
                 <button class="discovery-filter" type="button" data-discovery-filter="range" data-discovery-value="3y">3Y</button>
                 <button class="discovery-filter" type="button" data-discovery-filter="range" data-discovery-value="5y">5Y</button>
-                <span class="huke-code">개수</span>
+                <span class="huke-code">후보 수</span>
                 <button class="discovery-filter" type="button" data-discovery-filter="limit" data-discovery-value="40">40</button>
                 <button class="discovery-filter is-active" type="button" data-discovery-filter="limit" data-discovery-value="100">100</button>
                 <button class="discovery-filter" type="button" data-discovery-filter="limit" data-discovery-value="300">300</button>
                 <button class="discovery-filter" type="button" data-discovery-filter="limit" data-discovery-value="all">전체</button>
-                <span class="huke-code">상승일</span>
+                <span class="huke-code">상승 신호</span>
                 <button class="discovery-filter is-active" type="button" data-discovery-filter="signal" data-discovery-value="all">전체</button>
                 <button class="discovery-filter" type="button" data-discovery-filter="signal" data-discovery-value="first_up">첫 상승</button>
                 <button class="discovery-filter" type="button" data-discovery-filter="signal" data-discovery-value="two_up">2일째</button>
@@ -5365,18 +8073,50 @@ HTML = r"""<!doctype html>
             <div class="discovery-filter-row">
               <strong>검색</strong>
               <div class="discovery-filter-group"><input id="discoverySearch" class="discovery-search" type="search" placeholder="종목명/코드/테마"></div>
-              <span id="discoveryLatest" class="huke-code">캐시 기준</span>
+              <span id="discoveryLatest" class="huke-code">데이터 기준</span>
             </div>
           </div>
           <div class="huke-discovery">
             <div class="huke-subpanel">
-              <div class="huke-subbar"><h3>후보/진단 목록</h3><span id="discoveryCount" class="huke-chip">0개</span></div>
+              <div class="huke-subbar"><h3>후보 목록</h3><span id="discoveryCount" class="huke-chip">0개</span></div>
               <div id="discoveryList" class="huke-list"></div>
             </div>
             <div class="huke-chart-card">
-              <div class="huke-subbar" style="padding:0 0 12px; border:0;">
+              <div class="huke-subbar" style="padding:0 0 10px; border:0; flex-wrap:wrap; gap:8px;">
                 <h3 id="discoveryTitle">-</h3>
                 <span id="discoveryMeta" class="huke-chip">기준</span>
+                <div class="chart-actions" style="flex:1 1 auto;">
+                  <div class="chart-check-row">
+                    <label class="chart-check"><input id="discChartLogScale" type="checkbox" /> 로그축</label>
+                    <label class="chart-check"><input id="discChartCrosshair" type="checkbox" checked /> 마우스값</label>
+                    <label class="chart-check"><input id="discChartVolume" type="checkbox" checked /> 거래량</label>
+                  </div>
+                  <div class="chart-controls">
+                    <div id="discChartMaMenu" class="chart-ma-menu">
+                      <button id="discChartMaMenuButton" class="chart-ma-button" type="button" aria-haspopup="true" aria-expanded="false"><span>이평선</span></button>
+                      <div id="discChartMaOptions" class="chart-ma-options hidden" role="menu">
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartMA3" type="checkbox" /> MA3</label><input id="discChartMAColor3" class="ma-color-input" type="color" value="#fb7185" aria-label="MA3 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartMA5" type="checkbox" checked /> MA5</label><input id="discChartMAColor5" class="ma-color-input" type="color" value="#facc15" aria-label="MA5 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartMA10" type="checkbox" /> MA10</label><input id="discChartMAColor10" class="ma-color-input" type="color" value="#34d399" aria-label="MA10 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartMA20" type="checkbox" checked /> MA20</label><input id="discChartMAColor20" class="ma-color-input" type="color" value="#60a5fa" aria-label="MA20 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartMA50" type="checkbox" /> MA50</label><input id="discChartMAColor50" class="ma-color-input" type="color" value="#f97316" aria-label="MA50 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartMA60" type="checkbox" checked /> MA60</label><input id="discChartMAColor60" class="ma-color-input" type="color" value="#c084fc" aria-label="MA60 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartMA120" type="checkbox" /> MA120</label><input id="discChartMAColor120" class="ma-color-input" type="color" value="#22d3ee" aria-label="MA120 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartMA200" type="checkbox" /> MA200</label><input id="discChartMAColor200" class="ma-color-input" type="color" value="#e879f9" aria-label="MA200 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartMA244" type="checkbox" /> MA244</label><input id="discChartMAColor244" class="ma-color-input" type="color" value="#a3e635" aria-label="MA244 색상" /></div>
+                      </div>
+                    </div>
+                    <div id="discChartIndMenu" class="chart-ma-menu">
+                      <button id="discChartIndMenuButton" class="chart-ma-button" type="button" aria-haspopup="true" aria-expanded="false"><span>지표</span></button>
+                      <div id="discChartIndOptions" class="chart-ma-options hidden" role="menu" aria-label="보조지표">
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartIndBollinger" type="checkbox" /> 볼린저밴드(20,2)</label><input id="discChartIndColorBollinger" class="ma-color-input" type="color" value="#38bdf8" aria-label="볼린저 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartIndRsi" type="checkbox" /> RSI(14)</label><input id="discChartIndColorRsi" class="ma-color-input" type="color" value="#f59e0b" aria-label="RSI 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartIndMacd" type="checkbox" /> MACD(12,26,9)</label><input id="discChartIndColorMacd" class="ma-color-input" type="color" value="#22d3ee" aria-label="MACD 색상" /></div>
+                        <div class="chart-ma-row"><label class="chart-check"><input id="discChartIndStoch" type="checkbox" /> 스토캐스틱(14,3)</label><input id="discChartIndColorStoch" class="ma-color-input" type="color" value="#a78bfa" aria-label="스토캐스틱 색상" /></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
               <canvas id="hukePreviewChart"></canvas>
               <div class="discovery-legend">
@@ -5393,11 +8133,11 @@ HTML = r"""<!doctype html>
               </div>
               <div class="discovery-actions">
                 <button id="discoveryAnalyze" class="discovery-action" type="button">홈에서 분석</button>
-                <button id="discoveryCopyToHome" class="discovery-action" type="button">검색창에 올리기</button>
+                <button id="discoveryCopyToHome" class="discovery-action" type="button">검색창으로 보내기</button>
               </div>
             </div>
             <div class="huke-subpanel">
-              <div class="huke-subbar"><h3>조건별 근거</h3><span id="conditionQuality" class="huke-chip">양호</span></div>
+              <div class="huke-subbar"><h3>조건 통과 근거</h3><span id="conditionQuality" class="huke-chip">양호</span></div>
               <div id="conditionEvidence"></div>
             </div>
           </div>
@@ -5408,13 +8148,12 @@ HTML = r"""<!doctype html>
         <div class="huke-panel chart-condition-panel">
           <div class="huke-section-head">
             <div>
-              <h2>차트 조건 조합</h2>
-              <p>매매 관점, 스캔 기준, 시장, 조건 그룹을 조합해 후보를 다시 추립니다.</p>
+              <h2>차트 조건 검색</h2>
             </div>
             <div class="chart-condition-toggle">
-              <button class="chart-filter is-active" type="button" data-chart-operator="and">AND</button>
-              <button class="chart-filter" type="button" data-chart-operator="or">OR</button>
-              <button class="chart-filter" type="button" data-chart-operator="score">점수</button>
+              <button class="chart-filter is-active" type="button" data-chart-operator="and">모두 충족</button>
+              <button class="chart-filter" type="button" data-chart-operator="or">일부 충족</button>
+              <button class="chart-filter" type="button" data-chart-operator="score">점수순</button>
             </div>
           </div>
           <div class="chart-condition-top">
@@ -5428,12 +8167,12 @@ HTML = r"""<!doctype html>
               <span id="chartConditionHint" class="huke-code">상대강도 3/6/12M · 추세 50/150/200D</span>
             </div>
             <div class="chart-condition-row">
-              <strong>스캔 기준</strong>
+              <strong>검색 기준</strong>
               <div class="chart-filter-group">
-                <span class="huke-code">봉</span>
+                <span class="huke-code">차트 봉</span>
                 <button class="chart-filter is-active" type="button" data-chart-filter="candle" data-chart-value="daily">일봉</button>
                 <button class="chart-filter" type="button" data-chart-filter="candle" data-chart-value="weekly">주봉</button>
-                <span class="huke-code">기준일</span>
+                <span class="huke-code">분석 날짜</span>
                 <button class="chart-filter is-active" type="button" data-chart-filter="basis" data-chart-value="today">오늘</button>
                 <span class="huke-code">시장</span>
                 <button class="chart-filter is-active" type="button" data-chart-filter="market" data-chart-value="kospi">KOSPI</button>
@@ -5444,7 +8183,7 @@ HTML = r"""<!doctype html>
             </div>
             <div id="conditionBuilder" class="condition-builder"></div>
             <div class="chart-selected-strip">
-              <strong>선택됨</strong>
+              <strong>선택한 조건</strong>
               <div id="selectedConditions" class="huke-tools"></div>
             </div>
           </div>
@@ -5452,14 +8191,14 @@ HTML = r"""<!doctype html>
         <div class="chart-workspace">
           <section class="chart-result-panel">
             <div class="chart-result-head">
-              <div><h3>검색 결과</h3><span id="chartResultLabel" class="huke-code">조건 후보</span></div>
+              <div><h3>조건 통과 후보</h3><span id="chartResultLabel" class="huke-code">후보 목록</span></div>
               <span id="chartResultBadge" class="huke-chip">0개</span>
             </div>
             <div class="chart-result-stats">
               <div class="chart-result-stat"><span>분석 완료</span><strong id="chartAnalyzed">0</strong></div>
-              <div class="chart-result-stat"><span>통과</span><strong id="chartPassed">0</strong></div>
-              <div class="chart-result-stat"><span>최상위</span><strong id="chartBest">0</strong></div>
-              <div class="chart-result-stat"><span>제외</span><strong id="chartExcluded">0</strong></div>
+              <div class="chart-result-stat"><span>조건 통과</span><strong id="chartPassed">0</strong></div>
+              <div class="chart-result-stat"><span>최고 점수</span><strong id="chartBest">0</strong></div>
+              <div class="chart-result-stat"><span>제외된 종목</span><strong id="chartExcluded">0</strong></div>
             </div>
             <div id="chartConditionResults" class="chart-result-list"></div>
           </section>
@@ -5480,6 +8219,38 @@ HTML = r"""<!doctype html>
                 <button class="chart-range-tab" type="button" data-chart-filter="range" data-chart-value="20y">20Y</button>
               </div>
             </div>
+            <div class="chart-actions" style="flex:1 1 auto; margin:6px 0 8px;">
+              <div class="chart-check-row">
+                <label class="chart-check"><input id="caChartLogScale" type="checkbox" /> 로그축</label>
+                <label class="chart-check"><input id="caChartCrosshair" type="checkbox" checked /> 마우스값</label>
+                <label class="chart-check"><input id="caChartVolume" type="checkbox" checked /> 거래량</label>
+              </div>
+              <div class="chart-controls">
+                <div id="caChartMaMenu" class="chart-ma-menu">
+                  <button id="caChartMaMenuButton" class="chart-ma-button" type="button" aria-haspopup="true" aria-expanded="false"><span>이평선</span></button>
+                  <div id="caChartMaOptions" class="chart-ma-options hidden" role="menu">
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartMA3" type="checkbox" /> MA3</label><input id="caChartMAColor3" class="ma-color-input" type="color" value="#fb7185" aria-label="MA3 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartMA5" type="checkbox" checked /> MA5</label><input id="caChartMAColor5" class="ma-color-input" type="color" value="#facc15" aria-label="MA5 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartMA10" type="checkbox" /> MA10</label><input id="caChartMAColor10" class="ma-color-input" type="color" value="#34d399" aria-label="MA10 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartMA20" type="checkbox" checked /> MA20</label><input id="caChartMAColor20" class="ma-color-input" type="color" value="#60a5fa" aria-label="MA20 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartMA50" type="checkbox" /> MA50</label><input id="caChartMAColor50" class="ma-color-input" type="color" value="#f97316" aria-label="MA50 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartMA60" type="checkbox" checked /> MA60</label><input id="caChartMAColor60" class="ma-color-input" type="color" value="#c084fc" aria-label="MA60 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartMA120" type="checkbox" /> MA120</label><input id="caChartMAColor120" class="ma-color-input" type="color" value="#22d3ee" aria-label="MA120 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartMA200" type="checkbox" /> MA200</label><input id="caChartMAColor200" class="ma-color-input" type="color" value="#e879f9" aria-label="MA200 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartMA244" type="checkbox" /> MA244</label><input id="caChartMAColor244" class="ma-color-input" type="color" value="#a3e635" aria-label="MA244 색상" /></div>
+                  </div>
+                </div>
+                <div id="caChartIndMenu" class="chart-ma-menu">
+                  <button id="caChartIndMenuButton" class="chart-ma-button" type="button" aria-haspopup="true" aria-expanded="false"><span>지표</span></button>
+                  <div id="caChartIndOptions" class="chart-ma-options hidden" role="menu" aria-label="보조지표">
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartIndBollinger" type="checkbox" /> 볼린저밴드(20,2)</label><input id="caChartIndColorBollinger" class="ma-color-input" type="color" value="#38bdf8" aria-label="볼린저 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartIndRsi" type="checkbox" /> RSI(14)</label><input id="caChartIndColorRsi" class="ma-color-input" type="color" value="#f59e0b" aria-label="RSI 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartIndMacd" type="checkbox" /> MACD(12,26,9)</label><input id="caChartIndColorMacd" class="ma-color-input" type="color" value="#22d3ee" aria-label="MACD 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="caChartIndStoch" type="checkbox" /> 스토캐스틱(14,3)</label><input id="caChartIndColorStoch" class="ma-color-input" type="color" value="#a78bfa" aria-label="스토캐스틱 색상" /></div>
+                  </div>
+                </div>
+              </div>
+            </div>
             <div class="condition-chart-wrap"><canvas id="conditionPreviewChart"></canvas></div>
             <div class="chart-preview-legend">
               <span style="--legend-color:#2dd4bf">종가선</span>
@@ -5487,7 +8258,7 @@ HTML = r"""<!doctype html>
               <span style="--legend-color:#fbbf24">MA20</span>
               <span style="--legend-color:#60a5fa">MA60</span>
               <span style="--legend-color:#a78bfa">MA120</span>
-              <span style="--legend-color:#fb7185">상단/하단 기준 후보</span>
+              <span style="--legend-color:#fb7185">저항/이탈 기준선</span>
             </div>
             <div class="chart-preview-actions">
               <button id="chartMarketCompare" class="chart-action" type="button">시장 비교</button>
@@ -5504,25 +8275,24 @@ HTML = r"""<!doctype html>
       </section>
 
       <section class="huke-view" data-terminal-view="forecast">
-        <div class="huke-panel"><div class="huke-section-head"><div><h2>예측판</h2><p>조건을 통과한 후보의 방향성, 이탈, 재진입 가능성을 요약합니다.</p></div></div><div id="forecastCards" class="huke-card-grid"></div></div>
+        <div class="huke-panel"><div class="huke-section-head"><div><h2>예측판</h2></div></div><div id="forecastCards" class="huke-card-grid"></div></div>
       </section>
       <section class="huke-view" data-terminal-view="model">
-        <div class="huke-panel"><div class="huke-section-head"><div><h2>수학적모델</h2><p>상대강도, 추세, 유동성, 데이터 품질 가중치를 한 화면에 모읍니다.</p></div></div><div id="modelCards" class="huke-card-grid"></div></div>
+        <div class="huke-panel"><div class="huke-section-head"><div><h2>수학적모델</h2></div></div><div id="modelCards" class="huke-card-grid"></div></div>
       </section>
       <section class="huke-view" data-terminal-view="preferred">
         <div class="huke-panel">
           <div class="huke-section-head">
             <div>
               <h2>우선주</h2>
-              <p>보통주와 우선주의 현재 괴리를 과거 평균과 비교해 가격차 확대 여부를 봅니다.</p>
             </div>
             <span id="preferredMarketBadge" class="huke-chip">KOSPI</span>
           </div>
           <div class="huke-metrics">
-            <div class="huke-metric"><div class="k">쌍</div><div id="preferredTotal" class="v">-</div></div>
-            <div class="huke-metric"><div class="k">계산가능</div><div id="preferredCalculable" class="v">-</div></div>
-            <div class="huke-metric"><div class="k">할인확대</div><div id="preferredExpanded" class="v">-</div></div>
-            <div class="huke-metric"><div class="k">데이터부족</div><div id="preferredMissing" class="v">-</div></div>
+            <div class="huke-metric"><div class="k">비교 쌍</div><div id="preferredTotal" class="v">-</div></div>
+            <div class="huke-metric"><div class="k">계산 가능</div><div id="preferredCalculable" class="v">-</div></div>
+            <div class="huke-metric"><div class="k">괴리 확대</div><div id="preferredExpanded" class="v">-</div></div>
+            <div class="huke-metric"><div class="k">자료 부족</div><div id="preferredMissing" class="v">-</div></div>
           </div>
           <div class="huke-subpanel">
             <div class="huke-subbar">
@@ -5543,25 +8313,25 @@ HTML = r"""<!doctype html>
                   </div>
                 </div>
                 <div class="preferred-filter-group">
-                  <div class="preferred-filter-title">정렬</div>
+                  <div class="preferred-filter-title">정렬 기준</div>
                   <div class="preferred-button-row">
-                    <button class="preferred-filter is-active" type="button" data-preferred-filter="sort" data-preferred-value="gap_delta">평균대비</button>
-                    <button class="preferred-filter" type="button" data-preferred-filter="sort" data-preferred-value="current_gap">현재괴리</button>
+                    <button class="preferred-filter is-active" type="button" data-preferred-filter="sort" data-preferred-value="gap_delta">평균 대비</button>
+                    <button class="preferred-filter" type="button" data-preferred-filter="sort" data-preferred-value="current_gap">현재 괴리</button>
                     <button class="preferred-filter" type="button" data-preferred-filter="sort" data-preferred-value="trading_value">거래대금</button>
                     <button class="preferred-filter" type="button" data-preferred-filter="sort" data-preferred-value="name">이름</button>
                   </div>
                 </div>
                 <div class="preferred-filter-group">
-                  <div class="preferred-filter-title">품질</div>
+                  <div class="preferred-filter-title">자료 상태</div>
                   <div class="preferred-button-row">
                     <button class="preferred-filter is-active" type="button" data-preferred-filter="quality" data-preferred-value="all">전체</button>
                     <button class="preferred-filter" type="button" data-preferred-filter="quality" data-preferred-value="good">우량</button>
                     <button class="preferred-filter" type="button" data-preferred-filter="quality" data-preferred-value="watch">주의</button>
-                    <button class="preferred-filter" type="button" data-preferred-filter="quality" data-preferred-value="missing">데이터부족</button>
+                    <button class="preferred-filter" type="button" data-preferred-filter="quality" data-preferred-value="missing">자료 부족</button>
                   </div>
                 </div>
                 <div class="preferred-filter-group">
-                  <div class="preferred-filter-title">확대폭</div>
+                  <div class="preferred-filter-title">괴리 확대폭</div>
                   <div class="preferred-button-row">
                     <button class="preferred-filter is-active" type="button" data-preferred-filter="spread" data-preferred-value="all">전체</button>
                     <button class="preferred-filter" type="button" data-preferred-filter="spread" data-preferred-value="above_avg">평균+</button>
@@ -5580,9 +8350,9 @@ HTML = r"""<!doctype html>
               </div>
               <div class="preferred-search-row">
                 <input id="preferredSearch" placeholder="종목명/코드 검색" autocomplete="off" />
-                <label class="preferred-check"><input id="preferredShowMissing" type="checkbox" checked /> 데이터부족 표시</label>
+                <label class="preferred-check"><input id="preferredShowMissing" type="checkbox" checked /> 자료 부족 항목 표시</label>
               </div>
-              <div class="preferred-note">캐시된 종목 가격과 일별 기준 평균 괴리율을 비교합니다. 거래대금이 낮거나 동일 거래일이 적은 쌍은 상태에 따로 표시합니다.</div>
+              <div class="preferred-note">저장된 종목 가격과 일별 기준 평균 괴리율을 비교합니다. 거래대금이 낮거나 동일 거래일이 적은 쌍은 판정에 따로 표시합니다.</div>
             </div>
             <div class="preferred-table-wrap">
               <table class="preferred-table">
@@ -5596,7 +8366,7 @@ HTML = r"""<!doctype html>
                     <th>과거 평균</th>
                     <th>평균 대비</th>
                     <th>거래대금</th>
-                    <th>상태</th>
+                    <th>판정</th>
                   </tr>
                 </thead>
                 <tbody id="preferredRows"></tbody>
@@ -5607,10 +8377,18 @@ HTML = r"""<!doctype html>
         </div>
       </section>
       <section class="huke-view" data-terminal-view="report">
-        <div class="huke-panel"><div class="huke-section-head"><div><h2>보고서</h2><p>홈에서 실행한 KR Stock Agent 분석 결과를 리포트 관점으로 정리합니다.</p></div><span class="huke-chip">LLM 리서치 연결</span></div></div>
+        <div class="huke-panel"><div class="huke-section-head"><div><h2>보고서</h2></div><span class="huke-chip">LLM 리서치 연결</span></div></div>
       </section>
       <section class="huke-view" data-terminal-view="settings">
-        <div class="huke-panel"><div class="huke-section-head"><div><h2>설정</h2><p>자동 갱신, 화면 구성, 읽기 전용 안전 설정을 관리합니다.</p></div></div><div id="settingsCards" class="huke-card-grid"></div></div>
+        <div class="huke-panel">
+          <div class="huke-section-head"><div><h2>설정</h2></div></div>
+          <div class="huke-section-head"><div><h3>화면 스타일</h3></div></div>
+          <div id="uiThemePicker" class="theme-picker">
+            <button class="huke-filter" type="button" data-ui-theme="graphite">그래파이트</button>
+            <button class="huke-filter" type="button" data-ui-theme="navy">네이비(기존)</button>
+          </div>
+          <div id="settingsCards" class="huke-card-grid"></div>
+        </div>
       </section>
     </section>
 
@@ -5634,7 +8412,7 @@ HTML = r"""<!doctype html>
           </select>
         </div>
         <div>
-          <label for="llmEffort">추론</label>
+          <label for="llmEffort">추론 강도</label>
           <select id="llmEffort">
             <option value="minimal">minimal</option>
             <option value="low" selected>low</option>
@@ -5643,13 +8421,13 @@ HTML = r"""<!doctype html>
           </select>
         </div>
         <div>
-          <label for="cache">캐시</label>
+          <label for="cache">분석 방식</label>
           <select id="cache">
             <option value="false">새로 분석</option>
-            <option value="true">캐시 사용</option>
+            <option value="true">저장된 결과 사용</option>
           </select>
         </div>
-        <button id="run">검색/분석</button>
+        <button id="run">검색 및 분석</button>
       </div>
     </section>
 
@@ -5662,12 +8440,12 @@ HTML = r"""<!doctype html>
             <div class="chart-top">
               <div class="chart-title">
                 <h2>차트</h2>
-                <span id="chartSub" class="chart-sub">Kiwoom chart</span>
+                <span id="chartSub" class="chart-sub">키움 차트</span>
               </div>
               <div class="chart-actions">
                 <div class="chart-check-row" aria-label="차트 체크 설정">
                   <label class="chart-check"><input id="chartLogScale" type="checkbox" /> 로그축</label>
-                  <label class="chart-check"><input id="chartCrosshair" type="checkbox" checked /> 툴팁</label>
+                  <label class="chart-check"><input id="chartCrosshair" type="checkbox" checked /> 마우스값</label>
                   <label class="chart-check"><input id="chartVolume" type="checkbox" checked /> 거래량</label>
                 </div>
                 <div class="chart-period-row">
@@ -5695,9 +8473,18 @@ HTML = r"""<!doctype html>
                       <div class="chart-ma-row"><label class="chart-check"><input id="chartMA244" type="checkbox" /> MA244</label><input id="chartMAColor244" class="ma-color-input" type="color" value="#a3e635" title="MA244 색상" aria-label="MA244 색상" /></div>
                     </div>
                   </div>
+                  <div id="chartIndMenu" class="chart-ma-menu">
+                    <button id="chartIndMenuButton" class="chart-ma-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="chartIndMenuText">지표</span></button>
+                    <div id="chartIndOptions" class="chart-ma-options hidden" role="menu" aria-label="보조지표">
+                      <div class="chart-ma-row"><label class="chart-check"><input id="chartIndBollinger" type="checkbox" /> 볼린저밴드(20,2)</label><input id="chartIndColorBollinger" class="ma-color-input" type="color" value="#38bdf8" title="볼린저 색상" aria-label="볼린저 색상" /></div>
+                      <div class="chart-ma-row"><label class="chart-check"><input id="chartIndRsi" type="checkbox" /> RSI(14)</label><input id="chartIndColorRsi" class="ma-color-input" type="color" value="#f59e0b" title="RSI 색상" aria-label="RSI 색상" /></div>
+                      <div class="chart-ma-row"><label class="chart-check"><input id="chartIndMacd" type="checkbox" /> MACD(12,26,9)</label><input id="chartIndColorMacd" class="ma-color-input" type="color" value="#22d3ee" title="MACD 색상" aria-label="MACD 색상" /></div>
+                      <div class="chart-ma-row"><label class="chart-check"><input id="chartIndStoch" type="checkbox" /> 스토캐스틱(14,3)</label><input id="chartIndColorStoch" class="ma-color-input" type="color" value="#a78bfa" title="스토캐스틱 색상" aria-label="스토캐스틱 색상" /></div>
+                    </div>
+                  </div>
                   <div id="chartVisibleMenu" class="chart-select-menu">
-                    <button id="chartVisibleMenuButton" class="chart-select-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="chartVisibleMenuText">차트 표시</span></button>
-                    <div id="chartVisibleOptions" class="chart-select-options hidden" role="menu" aria-label="차트 표시 개수">
+                    <button id="chartVisibleMenuButton" class="chart-select-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="chartVisibleMenuText">봉 개수</span></button>
+                    <div id="chartVisibleOptions" class="chart-select-options hidden" role="menu" aria-label="차트에 보일 봉 개수">
                       <button class="chart-select-option" type="button" role="menuitemradio" data-visible-count="30">30개</button>
                       <button class="chart-select-option" type="button" role="menuitemradio" data-visible-count="60">60개</button>
                       <button class="chart-select-option" type="button" role="menuitemradio" data-visible-count="120">120개</button>
@@ -5707,7 +8494,7 @@ HTML = r"""<!doctype html>
                       <button class="chart-select-option" type="button" role="menuitemradio" data-visible-count="all">전체</button>
                     </div>
                   </div>
-                  <select id="chartVisible" class="hidden" title="표시 캔들 수" aria-hidden="true" tabindex="-1">
+                  <select id="chartVisible" class="hidden" title="차트에 보일 봉 개수" aria-hidden="true" tabindex="-1">
                     <option value="30">30개</option>
                     <option value="60">60개</option>
                     <option value="120">120개</option>
@@ -5722,6 +8509,8 @@ HTML = r"""<!doctype html>
             </div>
             <div class="chart-wrap">
               <canvas id="priceChart"></canvas>
+              <div id="priceChartLwc"></div>
+              <div id="priceChartLwcLegend" class="price-chart-lwc-legend"></div>
               <div id="chartVolumeResize" class="chart-volume-resize" role="separator" aria-orientation="horizontal" aria-label="거래량 높이 조절" tabindex="0"></div>
               <div id="chartLegend" class="chart-legend"></div>
               <div id="chartTooltip" class="chart-tooltip hidden"></div>
@@ -5735,9 +8524,13 @@ HTML = r"""<!doctype html>
                 <h2>증시 차트</h2>
                 <span id="marketIndexStatus" class="market-index-status">코스피200 · 코스닥150 · 나스닥</span>
               </div>
+              <form id="marketIndexAddForm" class="market-index-add" autocomplete="off">
+                <input id="marketIndexAddInput" type="text" placeholder="이름·티커 입력 (예: 애플, 삼성전자, 코스피)" aria-label="증시 차트 종목·지수 추가" spellcheck="false" />
+                <button type="submit" class="chart-action market-index-add-btn">추가</button>
+              </form>
               <div class="market-index-controls">
                 <label class="chart-check"><input id="marketIndexLogScale" type="checkbox" /> 로그축</label>
-                <label class="chart-check"><input id="marketIndexCrosshair" type="checkbox" checked /> 툴팁</label>
+                <label class="chart-check"><input id="marketIndexCrosshair" type="checkbox" checked /> 마우스값</label>
                 <label class="chart-check"><input id="marketIndexVolume" type="checkbox" checked /> 거래량</label>
                 <label class="market-index-picker" for="marketIndexPeriodSelect">
                   주기
@@ -5775,9 +8568,18 @@ HTML = r"""<!doctype html>
                     <div class="chart-ma-row"><label class="chart-check"><input id="marketIndexMA244" type="checkbox" /> MA244</label><input id="marketIndexMAColor244" class="ma-color-input" type="color" value="#a3e635" title="MA244 색상" aria-label="MA244 색상" /></div>
                   </div>
                 </div>
+                <div id="marketIndexIndMenu" class="chart-ma-menu">
+                  <button id="marketIndexIndMenuButton" class="chart-ma-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="marketIndexIndMenuText">지표</span></button>
+                  <div id="marketIndexIndOptions" class="chart-ma-options hidden" role="menu" aria-label="보조지표">
+                    <div class="chart-ma-row"><label class="chart-check"><input id="marketIndexIndBollinger" type="checkbox" /> 볼린저밴드(20,2)</label><input id="marketIndexIndColorBollinger" class="ma-color-input" type="color" value="#38bdf8" title="볼린저 색상" aria-label="볼린저 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="marketIndexIndRsi" type="checkbox" /> RSI(14)</label><input id="marketIndexIndColorRsi" class="ma-color-input" type="color" value="#f59e0b" title="RSI 색상" aria-label="RSI 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="marketIndexIndMacd" type="checkbox" /> MACD(12,26,9)</label><input id="marketIndexIndColorMacd" class="ma-color-input" type="color" value="#22d3ee" title="MACD 색상" aria-label="MACD 색상" /></div>
+                    <div class="chart-ma-row"><label class="chart-check"><input id="marketIndexIndStoch" type="checkbox" /> 스토캐스틱(14,3)</label><input id="marketIndexIndColorStoch" class="ma-color-input" type="color" value="#a78bfa" title="스토캐스틱 색상" aria-label="스토캐스틱 색상" /></div>
+                  </div>
+                </div>
                 <div id="marketIndexVisibleMenu" class="chart-select-menu">
-                  <button id="marketIndexVisibleMenuButton" class="chart-select-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="marketIndexVisibleMenuText">차트 표시</span></button>
-                  <div id="marketIndexVisibleOptions" class="chart-select-options hidden" role="menu" aria-label="증시 차트 표시 개수">
+                  <button id="marketIndexVisibleMenuButton" class="chart-select-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="marketIndexVisibleMenuText">봉 개수</span></button>
+                  <div id="marketIndexVisibleOptions" class="chart-select-options hidden" role="menu" aria-label="증시 차트에 보일 봉 개수">
                     <button class="chart-select-option" type="button" role="menuitemradio" data-market-visible-count="30">30개</button>
                     <button class="chart-select-option" type="button" role="menuitemradio" data-market-visible-count="60">60개</button>
                     <button class="chart-select-option" type="button" role="menuitemradio" data-market-visible-count="120">120개</button>
@@ -5787,7 +8589,7 @@ HTML = r"""<!doctype html>
                     <button class="chart-select-option" type="button" role="menuitemradio" data-market-visible-count="all">전체</button>
                   </div>
                 </div>
-                <select id="marketIndexVisible" class="hidden" title="증시 표시 캔들 수" aria-hidden="true" tabindex="-1">
+                <select id="marketIndexVisible" class="hidden" title="증시 차트에 보일 봉 개수" aria-hidden="true" tabindex="-1">
                   <option value="30">30개</option>
                   <option value="60">60개</option>
                   <option value="120">120개</option>
@@ -5856,7 +8658,6 @@ HTML = r"""<!doctype html>
           <section class="panel agent-research-panel" data-move-id="agent-research-panel">
             <div class="section-title">
               <h2>에이전트 리서치</h2>
-              <span class="hint">관점별 LLM 분석 결과</span>
             </div>
             <div id="agentSections" class="agent-section-grid movable-zone" data-move-zone="agent-sections"></div>
           </section>
@@ -5864,7 +8665,6 @@ HTML = r"""<!doctype html>
           <section class="panel debate-panel-wrap" data-move-id="debate-panel-wrap">
             <div class="section-title">
               <h2>찬반 토론 / 1차 결론</h2>
-              <span class="hint">상방 · 하방 · 1차 결론</span>
             </div>
             <div id="debatePanel" class="decision-grid movable-zone" data-move-zone="debate-panel"></div>
           </section>
@@ -5872,20 +8672,18 @@ HTML = r"""<!doctype html>
           <section class="panel resizable-box" data-resize-id="strategy-panel" data-move-id="strategy-panel">
             <div class="section-title">
               <h2>매매 기법</h2>
-              <span class="hint">좋음/나쁨은 리포트용 판단이며 매수 지시가 아닙니다.</span>
             </div>
             <div class="table-wrap">
-              <table>
+              <table class="strategy-rules-table">
                 <thead>
                   <tr>
-                    <th>유형</th>
                     <th>기법</th>
                     <th>판정</th>
-                    <th>신뢰도</th>
-                    <th>현재 맞는 근거</th>
-                    <th>부족/리스크</th>
-                    <th>확인할 진입 기준</th>
-                    <th>무효/청산 기준</th>
+                    <th>부합 점수</th>
+                    <th>충족 신호</th>
+                    <th>리스크·다음 확인</th>
+                    <th>진입 조건</th>
+                    <th>청산 조건</th>
                   </tr>
                 </thead>
                 <tbody id="rules"></tbody>
@@ -5894,7 +8692,7 @@ HTML = r"""<!doctype html>
           </section>
 
           <details class="panel report-disclosure resizable-box" data-resize-id="markdown-report-panel" data-move-id="markdown-report-panel">
-            <summary><span>전체 리포트</span><span class="hint">복사용 markdown</span></summary>
+            <summary><span>전체 리포트</span></summary>
             <pre id="markdown"></pre>
           </details>
         </div>
@@ -5911,7 +8709,6 @@ HTML = r"""<!doctype html>
               <div class="stock-price-wrap">
                 <div id="stockPrice" class="stock-price">-</div>
                 <div id="stockChange" class="stock-change">-</div>
-                <div id="stockMeta" class="stock-meta">-</div>
               </div>
             </div>
             <div class="section-title">
@@ -5921,7 +8718,7 @@ HTML = r"""<!doctype html>
             <div class="summary-stack movable-zone" data-move-zone="summary-stack">
               <div id="briefSummary" class="brief-summary hidden resizable-box" data-resize-id="brief-summary" data-move-id="brief-summary">
                 <div class="section-title"><h2>정리</h2></div>
-                <p id="summary"></p>
+                <div id="summary"></div>
               </div>
               <div class="cards summary-cards movable-zone" data-move-zone="summary-cards" data-move-id="summary-cards-group">
                 <div class="card resizable-box resizable-card" data-resize-id="summary-rating-card" data-move-id="summary-rating-card"><div class="k">최종 등급</div><div id="rating" class="v">-</div></div>
@@ -5930,7 +8727,6 @@ HTML = r"""<!doctype html>
               <div class="supply-section" data-move-id="supply-section">
                 <div class="section-title" style="margin-top:0; margin-bottom:8px;">
                   <h2>수급</h2>
-                  <span class="hint">프로그램 · 외국인 · 기관 · 개인</span>
                 </div>
                 <div id="supplyCards" class="supply-grid movable-zone" data-move-zone="supply-cards"></div>
                 <details id="supplyHistoryPanel" class="supply-history">
@@ -5944,21 +8740,18 @@ HTML = r"""<!doctype html>
             </div>
           </section>
 
-          <div class="quick-read-grid movable-zone" data-move-zone="quick-read">
-            <section class="panel resizable-box" data-resize-id="evidence-panel" data-move-id="evidence-panel">
-              <div class="section-title"><h2>핵심 근거</h2></div>
-              <ul id="evidence"></ul>
-            </section>
-            <section class="panel resizable-box" data-resize-id="risks-panel" data-move-id="risks-panel">
-              <div class="section-title"><h2>핵심 리스크</h2></div>
-              <ul id="risks"></ul>
-            </section>
-          </div>
+          <section class="panel resizable-box" data-resize-id="evidence-panel" data-move-id="evidence-panel">
+            <div class="section-title"><h2>핵심 근거</h2></div>
+            <ul id="evidence"></ul>
+          </section>
+          <section class="panel resizable-box" data-resize-id="risks-panel" data-move-id="risks-panel">
+            <div class="section-title"><h2>핵심 리스크</h2></div>
+            <ul id="risks"></ul>
+          </section>
 
           <section class="panel resizable-box" data-resize-id="related-stocks-panel" data-move-id="related-stocks-panel">
             <div class="section-title">
               <h2>관련주 맵</h2>
-              <span class="hint">같은 테마·섹터·뉴스 맥락 후보</span>
             </div>
             <div id="relatedStocks" class="decision-grid movable-zone" data-move-zone="related-stocks"></div>
           </section>
@@ -5966,7 +8759,6 @@ HTML = r"""<!doctype html>
           <section class="panel resizable-box" data-resize-id="trader-scenario-panel" data-move-id="trader-scenario-panel">
             <div class="section-title">
               <h2>조건부 매매 시나리오</h2>
-              <span class="hint">브로커 실행은 별도 레이어</span>
             </div>
             <div id="traderScenario" class="scenario-grid movable-zone" data-move-zone="trader-scenario"></div>
           </section>
@@ -5974,17 +8766,8 @@ HTML = r"""<!doctype html>
           <section class="panel resizable-box" data-resize-id="risk-review-panel" data-move-id="risk-review-panel">
             <div class="section-title">
               <h2>리스크 검토</h2>
-              <span class="hint">공격 · 중립 · 보수 관점</span>
             </div>
             <div id="riskReviews" class="decision-grid movable-zone" data-move-zone="risk-reviews"></div>
-          </section>
-
-          <section class="panel resizable-box" data-resize-id="data-quality-panel" data-move-id="data-quality-panel">
-            <div class="section-title">
-              <h2>데이터 품질 / 실행 기록</h2>
-              <span class="hint">누락 · 경고 · LLM trace</span>
-            </div>
-            <div id="dataQuality" class="scenario-grid movable-zone" data-move-zone="data-quality"></div>
           </section>
         </aside>
       </div>
@@ -5993,6 +8776,15 @@ HTML = r"""<!doctype html>
   </main>
   <script>
     const $ = (id) => document.getElementById(id);
+    function setTerminalSearchValue(value) {
+      const input = $("terminalSearch");
+      if (input) input.value = value || "";
+    }
+    function terminalQueryText() {
+      const input = $("terminalSearch");
+      if (input) return input.value || "";
+      return $("query") ? $("query").value || "" : "";
+    }
     const runBtn = $("run");
     const statusBox = $("status");
     const resultBox = $("result");
@@ -6000,10 +8792,13 @@ HTML = r"""<!doctype html>
       payload: null,
       tab: "home",
       flowSide: "buy",
-      flow: {period: "20d", side: "buy", sort: "streak", search: ""},
+      flow: {period: "20d", side: "buy", sort: "quantity", search: "", investor: "foreign", basis: "amount", includeProducts: false, theme: "", detailCode: "", detailName: "", chartCode: ""},
+      flowPeriodTouched: false,
+      industryFlow: {market: "kospi", unit: "amount", exchange: "unified", period: "1d", start: "", end: "", search: "", payload: null, loading: false},
       activeCandidate: 0,
       selectedTheme: "",
-      themeSort: "amount",
+      themeChart: {code: "", name: "", loading: false, error: "", row: null, chart: null},
+      themeSort: "hot",
       themeView: "map",
       themeGroup: "sector",
       themeSize: "amount",
@@ -6013,22 +8808,59 @@ HTML = r"""<!doctype html>
       chartAnalysis: {style: "mid", candle: "daily", basis: "today", market: "kospi", range: "3m", operator: "and", selectedCode: ""},
       preferred: {market: "all", sort: "gap_delta", quality: "all", spread: "all", value: "all", search: "", showMissing: true, selectedCode: ""}
     };
+    const UI_THEME_KEY = "krStockAgent.uiTheme";
     const themeOrderKey = "krStockAgent.themeOrder";
     const themeSortKey = "krStockAgent.themeSort";
     const themeViewKey = "krStockAgent.themeView";
     const themeGroupKey = "krStockAgent.themeGroup";
     const themeSizeKey = "krStockAgent.themeSize";
     const themeColorKey = "krStockAgent.themeColor";
+    const themeRealtimeIntervalMs = 60000;   // 활성(선택) 테마 등락률/거래대금 갱신 주기 = 60초
+    const themeSweepIntervalMs = 300000;     // 전체 테마 한 바퀴(시세 sweep) + 수급 재조회 = 5분
+    const THEME_QUOTE_READY_RATIO = 0.8; // 박스 숫자를 진짜로 보여주기 위한 최소 시세 커버리지
+    const themeQuoteInFlight = new Set();
+    const themeQuoteHydratedKeys = new Set();
+    let themeRealtimeTimer = null;
+    let themeSweepTimer = null;
+    let themeRealtimeRefreshing = false;
+    let themeSweepRunning = false;
+    let themePrefetchRunning = false;
+    let themePrefetchLastTs = 0;
+    let themeMapReloading = false;
     let themeDragSource = null;
     let themeDragMoved = false;
     let themeDragSuppressClickUntil = 0;
     let themePointerDrag = null;
+    let themeStockChartRequestId = 0;
+    const terminalTabOrderKey = "krStockAgent.terminalTabOrder";
+    let terminalTabDrag = null;
+    let terminalTabDragMoved = false;
+    let terminalTabDragSuppressClickUntil = 0;
     const discoveryPreviewChartCache = new Map();
     const discoveryPreviewChartInFlight = new Set();
+    function applyUiTheme(theme) {
+      const value = theme === "navy" ? "navy" : "graphite";
+      if (value === "navy") document.body.dataset.theme = "navy";
+      else delete document.body.dataset.theme;
+      document.querySelectorAll("[data-ui-theme]").forEach(btn => btn.classList.toggle("is-active", btn.dataset.uiTheme === value));
+      try { localStorage.setItem(UI_THEME_KEY, value); } catch (_) {}
+    }
+    try { applyUiTheme(localStorage.getItem(UI_THEME_KEY)); } catch (_) { applyUiTheme("graphite"); }
+    document.querySelectorAll("[data-ui-theme]").forEach(btn => {
+      btn.addEventListener("click", () => applyUiTheme(btn.dataset.uiTheme));
+    });
+    function normalizeThemeSort(value) {
+      const text = String(value || "").trim();
+      return ["hot", "amount", "pct", "count", "manual"].includes(text) ? text : "hot";
+    }
+    function normalizeThemeGroup(value) {
+      const text = String(value || "").trim();
+      return text === "business" ? "business" : "sector";
+    }
     try {
-      hukeState.themeSort = localStorage.getItem(themeSortKey) || "amount";
+      hukeState.themeSort = normalizeThemeSort(localStorage.getItem(themeSortKey));
       hukeState.themeView = localStorage.getItem(themeViewKey) || "map";
-      hukeState.themeGroup = localStorage.getItem(themeGroupKey) || "sector";
+      hukeState.themeGroup = normalizeThemeGroup(localStorage.getItem(themeGroupKey));
       hukeState.themeSize = localStorage.getItem(themeSizeKey) || "amount";
       hukeState.themeColor = localStorage.getItem(themeColorKey) || "pct";
     } catch (_) {}
@@ -6050,6 +8882,16 @@ HTML = r"""<!doctype html>
       const n = Number(value);
       if (!Number.isFinite(n)) return "-";
       return `${n.toLocaleString("ko-KR", {maximumFractionDigits: 1})}억`;
+    }
+    function hukeMarketCap(value) {
+      // 시가총액(억 단위 입력)을 조/억으로 읽기 쉽게 포맷한다.
+      const n = Number(value);
+      if (!Number.isFinite(n) || n <= 0) return "";
+      if (n >= 10000) {
+        const jo = n / 10000;
+        return `${jo.toLocaleString("ko-KR", {maximumFractionDigits: jo >= 100 ? 0 : 1})}조`;
+      }
+      return `${Math.round(n).toLocaleString("ko-KR")}억`;
     }
     function readThemeOrder() {
       try {
@@ -6089,14 +8931,7 @@ HTML = r"""<!doctype html>
       document.querySelectorAll("[data-theme-color]").forEach(button => {
         button.classList.toggle("is-active", button.dataset.themeColor === hukeState.themeColor);
       });
-    }
-    function themeLargeGroupName(name) {
-      if (["반도체", "AI", "소프트웨어", "보안", "PCB/기판", "디스플레이", "전자부품", "핀테크", "가상자산"].includes(name)) return "기술/성장";
-      if (["자동차", "전력기기", "건설", "방산", "원전", "조선", "철강/금속", "물류/운송", "에너지"].includes(name)) return "산업재/인프라";
-      if (["소비재", "화장품", "게임", "음식료", "엔터/콘텐츠", "리테일테크", "교육"].includes(name)) return "소비/미디어";
-      if (["바이오", "의료기기"].includes(name)) return "헬스케어";
-      if (name === "금융") return "금융";
-      return "기타";
+      updateFlowDropdownLabels();  // 테마 드롭다운 트리거 라벨을 선택값으로 동기화(수급 드롭다운과 공용).
     }
     function themeAmountChange(row) {
       const pct = Number(row.pct) || 0;
@@ -6124,13 +8959,44 @@ HTML = r"""<!doctype html>
       const kospiProxy = 0.35;
       return (Number(row.pct) || 0) - kospiProxy;
     }
+    function themeHotScore(row) {
+      const pct = Number(row.pct) || 0;
+      const amount = Math.max(0, Number(row.amount) || 0);
+      const up = Math.max(0, Number(row.up) || 0);
+      const down = Math.max(0, Number(row.down) || 0);
+      const breadthTotal = up + down;
+      const breadth = breadthTotal > 0 ? ((up - down) / breadthTotal) * 18 : 0;
+      const liquidity = Math.min(38, Math.log10(amount + 1) * 9.5);
+      const momentum = pct * 14;
+      const participation = Math.min(14, Math.sqrt(up) * 2.4);
+      return momentum + liquidity + breadth + participation;
+    }
+    function hasThemeNumber(row, key) {
+      return Number.isFinite(Number(row?.[key]));
+    }
+    function isThemeRowQuoted(row) {
+      // seed/placeholder(하드코딩 pct, quote_status 없음)와 실제 조회된 시세를 구분 — 실시세만 verified.
+      return String(row && row.quote_status) === "verified";
+    }
+    function themeMetricAvailable(row, metric = hukeState.themeSize) {
+      if (["amount", "amount20"].includes(metric)) return hasThemeNumber(row, "amount");
+      if (["amountChange", "volumeChange"].includes(metric)) return hasThemeNumber(row, "amount") && hasThemeNumber(row, "pct");
+      return hasThemeNumber(row, "amount");
+    }
+    function themeColorAvailable(row, metric = hukeState.themeColor) {
+      if (metric === "newHigh") return hasThemeNumber(row, "amount") && hasThemeNumber(row, "pct");
+      if (metric === "amountChange") return hasThemeNumber(row, "amount") && hasThemeNumber(row, "pct");
+      return hasThemeNumber(row, "pct");
+    }
     function themeMetricValue(row, metric = hukeState.themeSize) {
+      if (!themeMetricAvailable(row, metric)) return 0.1;
       if (metric === "amount20") return (Number(row.amount) || 0) * 20;
       if (metric === "amountChange") return Math.max(0.1, themeAmountChange(row) + 25);
       if (metric === "volumeChange") return Math.max(0.1, themeVolumeChange(row) + 25);
       return Math.max(0.1, Number(row.amount) || 0);
     }
     function themeColorValue(row, metric = hukeState.themeColor) {
+      if (!themeColorAvailable(row, metric)) return 0;
       if (metric === "relative") return themeRelativeStrength(row);
       if (metric === "newHigh") return themeNewHighScore(row) - 70;
       if (metric === "amountChange") return themeAmountChange(row);
@@ -6150,16 +9016,28 @@ HTML = r"""<!doctype html>
     }
     function themeColorText(row) {
       const metric = hukeState.themeColor || "pct";
+      if (!themeColorAvailable(row, metric)) {
+        if (metric === "relative") return "상대강도 확인";
+        if (metric === "newHigh") return "신고가 확인";
+        if (metric === "amountChange") return "대금 변화 확인";
+        return "등락률 확인";
+      }
       if (metric === "newHigh") return `${Math.round(themeNewHighScore(row))}점`;
       return hukeFormatPct(themeColorValue(row, metric));
     }
     function themeSizeText(row) {
       const metric = hukeState.themeSize || "amount";
+      if (!themeMetricAvailable(row, metric)) {
+        if (metric === "amountChange") return "대금 변화 확인";
+        if (metric === "volumeChange") return "거래량 확인";
+        return "거래대금 확인";
+      }
       if (metric === "amountChange") return hukeFormatPct(themeAmountChange(row));
       if (metric === "volumeChange") return hukeFormatPct(themeVolumeChange(row));
       return hukeAmount(themeMetricValue(row));
     }
     function themeTone(row) {
+      if (!themeColorAvailable(row)) return "neutral";
       const value = themeColorValue(row);
       if (hukeState.themeColor === "newHigh") {
         if (value >= 10) return "hot";
@@ -6184,38 +9062,66 @@ HTML = r"""<!doctype html>
       const count = usable.reduce((sum, row) => sum + Math.max(0, Number(row.count) || 0), 0) || usable.length;
       const up = usable.reduce((sum, row) => sum + Math.max(0, Number(row.up) || 0), 0);
       const down = usable.reduce((sum, row) => sum + Math.max(0, Number(row.down) || 0), 0);
-      const pctWeight = usable.reduce((sum, row) => sum + ((Number(row.pct) || 0) * Math.max(0.1, Number(row.amount) || 0.1)), 0);
-      const pctBase = usable.reduce((sum, row) => sum + Math.max(0.1, Number(row.amount) || 0.1), 0);
+      const quoteRows = usable.filter(row => hasThemeNumber(row, "pct"));
+      const pctWeight = quoteRows.reduce((sum, row) => sum + ((Number(row.pct) || 0) * Math.max(0.1, Number(row.amount) || 0.1)), 0);
+      const pctBase = quoteRows.reduce((sum, row) => sum + Math.max(0.1, Number(row.amount) || 0.1), 0);
       const leader = [...usable].sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0))[0]?.leader || name;
-      return {name, count, amount: Math.round(amount * 10) / 10, pct: pctBase > 0 ? pctWeight / pctBase : 0, leader, up, down, ...extra};
+      return {name, count, amount: Math.round(amount * 10) / 10, pct: pctBase > 0 ? pctWeight / pctBase : null, leader, up, down, ...extra};
     }
     function stocksForThemeKey(themeMap, key) {
       const rows = ((themeMap.theme_stocks || {})[key] || []);
       return rows.map(row => ({...row, _themeSourceName: key}));
     }
+    function themeQuoteCoverage(stockRows) {
+      // 박스 거래대금/등락률/상승하락은 종목 시세 합산이라, 시세가 충분히 안 들어오면
+      // 가짜(서버 placeholder)거나 과소(부분합) 숫자가 된다. 커버리지로 게이팅한다.
+      const quotable = (stockRows || []).filter(row => /^\d{6}$/.test(String(row.code || "")) && row.quote_status !== "unavailable");
+      const live = quotable.filter(isThemeRowQuoted);
+      const quoteTotal = quotable.length;
+      const quoteLive = live.length;
+      // 시세 API는 테마당 최대 48종목만 조회하므로 분모를 48로 캡(큰 테마가 영원히 '조회중' 되는 것 방지).
+      const target = Math.min(quoteTotal, 48);
+      const ready = quoteTotal === 0
+        ? true
+        : (target >= 5 ? quoteLive >= Math.ceil(target * THEME_QUOTE_READY_RATIO) : quoteLive >= target);
+      return {quoteLive, quoteTotal, quotePending: quoteTotal > 0 && !ready};
+    }
     function rowFromStockGroup(name, stockRows, extra = {}) {
-      const amount = stockRows.reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
-      const pctWeight = stockRows.reduce((sum, row) => sum + ((Number(row.pct) || 0) * Math.max(0.1, Number(row.amount) || 0.1)), 0);
-      const pctBase = stockRows.reduce((sum, row) => sum + Math.max(0.1, Number(row.amount) || 0.1), 0);
-      const up = stockRows.filter(row => (Number(row.pct) || 0) >= 0).length;
-      const leader = [...stockRows].sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0))[0]?.name || name;
-      return {name, count: stockRows.length, amount: Math.round(amount * 10) / 10, pct: pctBase > 0 ? pctWeight / pctBase : 0, leader, up, down: Math.max(0, stockRows.length - up), ...extra};
+      // 상승/하락·등락률·거래대금은 "실제 조회된 시세(verified)"만으로 계산한다(seed로 빨강/파랑 띄우지 않음).
+      const quoteRows = stockRows.filter(row => isThemeRowQuoted(row) && hasThemeNumber(row, "pct"));
+      const amount = quoteRows.reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
+      const pctWeight = quoteRows.reduce((sum, row) => sum + ((Number(row.pct) || 0) * Math.max(0.1, Number(row.amount) || 0.1)), 0);
+      const pctBase = quoteRows.reduce((sum, row) => sum + Math.max(0.1, Number(row.amount) || 0.1), 0);
+      const up = quoteRows.filter(row => Number(row.pct) >= 0).length;
+      const down = quoteRows.filter(row => Number(row.pct) < 0).length;
+      const leader = ([...quoteRows].sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0))[0]
+        || [...stockRows].sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0))[0] || {}).name || name;
+      const coverage = themeQuoteCoverage(stockRows);
+      return {name, count: stockRows.length, amount: Math.round(amount * 10) / 10, pct: pctBase > 0 ? pctWeight / pctBase : null, leader, up, down, ...coverage, ...extra};
+    }
+    function themeLiveSectorRow(row, themeMap) {
+      const rows = stocksForThemeKey(themeMap, row.name);
+      const coverage = themeQuoteCoverage(rows);
+      const liveRows = rows.filter(isThemeRowQuoted);
+      if (!liveRows.length) return {...row, ...coverage};
+      const aggregate = rowFromStockGroup(row.name, liveRows, {
+        memberThemes: [row.name],
+        groupKind: "sector",
+        subtheme_count: row.subtheme_count,
+      });
+      return {
+        ...row,
+        amount: aggregate.amount,
+        pct: aggregate.pct,
+        leader: aggregate.leader || row.leader,
+        up: aggregate.up,
+        down: aggregate.down,
+        live_rows: liveRows.length,
+        ...coverage,
+      };
     }
     function themeDisplaySectors(themeMap) {
-      const base = (Array.isArray(themeMap?.sectors) ? themeMap.sectors : []).map(row => ({...row, memberThemes: [row.name], groupKind: "sector"}));
-      if ((hukeState.themeGroup || "sector") === "large") {
-        const groups = new Map();
-        base.forEach(row => {
-          const name = themeLargeGroupName(row.name);
-          if (!groups.has(name)) groups.set(name, []);
-          groups.get(name).push(row);
-        });
-        return Array.from(groups.entries()).map(([name, rows]) => themeAggregateRow(name, rows, {
-          memberThemes: rows.map(row => row.name),
-          groupKind: "large",
-          subtheme_count: rows.reduce((sum, row) => sum + (Number(row.subtheme_count) || 0), 0)
-        }));
-      }
+      const base = (Array.isArray(themeMap?.sectors) ? themeMap.sectors : []).map(row => themeLiveSectorRow({...row, memberThemes: [row.name], groupKind: "sector"}, themeMap));
       if ((hukeState.themeGroup || "sector") === "business") {
         const themeStocks = themeMap?.theme_stocks || {};
         const baseNames = new Set(base.map(row => row.name));
@@ -6235,7 +9141,10 @@ HTML = r"""<!doctype html>
     }
     function orderedThemeSectors(sectors) {
       const rows = [...sectors];
-      const sort = hukeState.themeSort || "amount";
+      const sort = normalizeThemeSort(hukeState.themeSort);
+      if (sort === "hot") {
+        return rows.sort((a, b) => themeHotScore(b) - themeHotScore(a) || (Number(b.amount) || 0) - (Number(a.amount) || 0));
+      }
       if (sort === "pct") {
         return rows.sort((a, b) => (Number(b.pct) || 0) - (Number(a.pct) || 0));
       }
@@ -6256,7 +9165,7 @@ HTML = r"""<!doctype html>
       return rows.sort((a, b) => themeMetricValue(b) - themeMetricValue(a));
     }
     function setThemeSort(sort, render = true) {
-      hukeState.themeSort = sort || "amount";
+      hukeState.themeSort = normalizeThemeSort(sort);
       writeThemeSort(hukeState.themeSort);
       updateThemeSortButtons();
       if (render) renderThemeMap(hukeState.payload?.theme_map || {});
@@ -6264,12 +9173,11 @@ HTML = r"""<!doctype html>
     function setThemeDisplay(key, value) {
       if (key === "view") hukeState.themeView = ["map", "list", "both"].includes(value) ? value : "map";
       if (key === "group") {
-        hukeState.themeGroup = ["sector", "large", "business"].includes(value) ? value : "sector";
+        hukeState.themeGroup = normalizeThemeGroup(value);
         hukeState.selectedTheme = "";
       }
       if (key === "size") {
         hukeState.themeSize = ["amount", "amount20", "amountChange", "volumeChange"].includes(value) ? value : "amount";
-        hukeState.themeSort = "amount";
       }
       if (key === "color") hukeState.themeColor = ["pct", "relative", "newHigh", "amountChange"].includes(value) ? value : "pct";
       writeThemeDisplayState();
@@ -6333,29 +9241,126 @@ HTML = r"""<!doctype html>
       document.querySelectorAll("[data-terminal-tab]").forEach(button => button.classList.toggle("is-active", button.dataset.terminalTab === hukeState.tab));
       document.querySelectorAll("[data-terminal-view]").forEach(view => view.classList.toggle("is-active", view.dataset.terminalView === hukeState.tab));
       $("hukeTerminal").classList.toggle("hidden", hukeState.tab === "home");
+      if (hukeState.tab === "theme" && hukeState.payload) {
+        renderThemeMap(hukeState.payload.theme_map || {});
+        ensureThemeRealtimeTimer();
+        refreshThemeRealtime({forceFresh: true});
+        prefetchDisplayedThemeQuotes();
+      }
       if (hukeState.tab === "chart" && hukeState.payload) renderConditionBuilder(hukeState.payload.chart_conditions);
       if (hukeState.tab === "discovery" && hukeState.payload) renderDiscovery();
       if (hukeState.tab === "preferred" && hukeState.payload) renderPreferredShares();
-      if (hukeState.tab === "flow" && hukeState.payload) renderFlowRows();
+      if (hukeState.tab === "flow" && hukeState.payload) {
+        renderFlowRows();
+        loadIndustryFlow();
+      }
       if (hukeState.tab === "home") {
         window.scrollTo({top: 0, behavior: "smooth"});
       }
     }
-    function renderHukeDbLine(data) {
-      const liveText = data.live_status === "ready"
-        ? "수급 랭킹 연결"
-        : data.live_status === "refreshing"
-          ? "수급 랭킹 갱신 중"
-          : "기본 데이터";
-      $("hukeDbLine").innerHTML = [
-        `데이터 ${hukeFormatNumber(data.db_rows)} rows`,
-        `보유 ${hukeFormatNumber(data.db_stock_count)}종목`,
-        `테마 ${hukeFormatNumber(data.theme_group_count)}개`,
-        liveText,
-        `기준 ${escapeHtml(data.daily_date)}`,
-        `수집 ${escapeHtml(String(data.collected_at || "").slice(0, 19).replace("T", " "))}`
-      ].map(escapeHtml).join(" · ");
+    function terminalTabButtons() {
+      const nav = $("hukeNav");
+      return nav ? Array.from(nav.querySelectorAll(".huke-tab[data-terminal-tab]")) : [];
     }
+    function readTerminalTabOrder() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(terminalTabOrderKey) || "[]");
+        return Array.isArray(parsed) ? parsed.filter(Boolean).map(String) : [];
+      } catch (_) {
+        return [];
+      }
+    }
+    function writeTerminalTabOrder(order) {
+      try { localStorage.setItem(terminalTabOrderKey, JSON.stringify(order)); } catch (_) {}
+    }
+    function applyTerminalTabOrder() {
+      const nav = $("hukeNav");
+      if (!nav) return;
+      const buttons = terminalTabButtons();
+      const byTab = new Map(buttons.map(button => [button.dataset.terminalTab || "", button]));
+      const inserted = new Set();
+      readTerminalTabOrder().forEach(tab => {
+        const button = byTab.get(tab);
+        if (!button || inserted.has(tab)) return;
+        nav.appendChild(button);
+        inserted.add(tab);
+      });
+      buttons.forEach(button => {
+        const tab = button.dataset.terminalTab || "";
+        if (!inserted.has(tab)) nav.appendChild(button);
+      });
+    }
+    function saveTerminalTabOrder() {
+      const order = terminalTabButtons()
+        .map(button => button.dataset.terminalTab || "")
+        .filter(Boolean);
+      if (order.length) writeTerminalTabOrder(order);
+    }
+    function shouldInsertTerminalTabBefore(event, target) {
+      const rect = target.getBoundingClientRect();
+      if (event.clientY < rect.top + rect.height * 0.35) return true;
+      if (event.clientY > rect.top + rect.height * 0.65) return false;
+      return event.clientX < rect.left + rect.width / 2;
+    }
+    function findTerminalTabTarget(clientX, clientY, source) {
+      const buttons = terminalTabButtons().filter(button => button !== source);
+      let nearest = null;
+      let nearestDistance = Number.POSITIVE_INFINITY;
+      for (const button of buttons) {
+        const rect = button.getBoundingClientRect();
+        if (clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom) {
+          return button;
+        }
+        const dx = clientX - (rect.left + rect.width / 2);
+        const dy = clientY - (rect.top + rect.height / 2);
+        const distance = dx * dx + dy * dy;
+        if (distance < nearestDistance) {
+          nearest = button;
+          nearestDistance = distance;
+        }
+      }
+      return nearest;
+    }
+    function updateTerminalTabDrag(event) {
+      if (!terminalTabDrag || event.pointerId !== terminalTabDrag.pointerId) return;
+      const nav = $("hukeNav");
+      const {source, startX, startY} = terminalTabDrag;
+      const dx = event.clientX - startX;
+      const dy = event.clientY - startY;
+      if (!terminalTabDrag.active) {
+        if (Math.hypot(dx, dy) < 8) return;
+        terminalTabDrag.active = true;
+        terminalTabDragMoved = false;
+        source.classList.add("is-terminal-tab-dragging");
+        source.setAttribute("aria-grabbed", "true");
+        if (nav) nav.classList.add("is-tab-reordering");
+      }
+      event.preventDefault();
+      const target = findTerminalTabTarget(event.clientX, event.clientY, source);
+      if (!target || !nav || target.parentElement !== nav) return;
+      const next = shouldInsertTerminalTabBefore(event, target) ? target : target.nextSibling;
+      if (next === source || next === source.nextSibling) return;
+      nav.insertBefore(source, next);
+      terminalTabDragMoved = true;
+    }
+    function finishTerminalTabDrag(event, cancelled = false) {
+      if (!terminalTabDrag || event.pointerId !== terminalTabDrag.pointerId) return;
+      const {source, pointerId, active} = terminalTabDrag;
+      try {
+        if (source.hasPointerCapture?.(pointerId)) source.releasePointerCapture(pointerId);
+      } catch (_) {}
+      source.classList.remove("is-terminal-tab-dragging");
+      source.removeAttribute("aria-grabbed");
+      $("hukeNav")?.classList.remove("is-tab-reordering");
+      if (active) {
+        terminalTabDragSuppressClickUntil = Date.now() + 260;
+        if (!cancelled && terminalTabDragMoved) saveTerminalTabOrder();
+        if (event?.preventDefault) event.preventDefault();
+      }
+      terminalTabDrag = null;
+      terminalTabDragMoved = false;
+    }
+    function renderHukeDbLine(_data) {}
     function renderThemeMap(themeMap) {
       const sectors = orderedThemeSectors(themeDisplaySectors(themeMap));
       const firstTheme = sectors[0]?.name || "";
@@ -6365,55 +9370,114 @@ HTML = r"""<!doctype html>
         hukeState.selectedTheme = fallback || "";
       }
       $("themeBadge").textContent = `${hukeFormatNumber(themeMap?.summary?.stocks || 0)}종목`;
-      $("themeRealtime").textContent = `실시간 ${String((hukeState.payload || {}).collected_at || "").slice(0, 19).replace("T", " ")} · ${hukeFormatNumber(sectors.length)}개`;
+      const selectedQuoteRows = themeRowsForSelection(themeMap, hukeState.selectedTheme, sectors);
+      const verifiedQuoteRows = selectedQuoteRows.filter(row => row.quote_status === "verified");
+      const latestCollectedTime = verifiedQuoteRows
+        .map(row => row.quote_collected_at || "")
+        .filter(Boolean)
+        .sort()
+        .pop();
+      const latestQuoteTime = verifiedQuoteRows
+        .map(row => row.quote_time || row.quote_date || "")
+        .filter(Boolean)
+        .sort()
+        .pop();
+      const collectedText = latestCollectedTime ? `갱신 ${String(latestCollectedTime).slice(0, 19).replace("T", " ")}` : "";
+      const quoteText = latestQuoteTime ? `시세 ${String(latestQuoteTime).slice(0, 19).replace("T", " ")}` : "";
+      const timeText = [collectedText, quoteText].filter(Boolean).join(" · ");
+      $("themeRealtime").textContent = timeText
+        ? `${hukeState.selectedTheme} ${timeText} · ${hukeFormatNumber(verifiedQuoteRows.length)}/${hukeFormatNumber(selectedQuoteRows.length)}종목`
+        : `세부맵 선택 시 실시간 조회 · ${hukeFormatNumber(sectors.length)}개`;
       updateThemeSortButtons();
       const view = hukeState.themeView || "map";
       $("themeSectorGrid").classList.toggle("hidden", view === "list");
       $("themeList").classList.toggle("hidden", view === "map");
-      $("themeSnapshotBlock").classList.toggle("hidden", view === "list");
       $("themeSectorGrid").innerHTML = sectors.map(row => {
+        const active = row.name === hukeState.selectedTheme ? "is-active" : "";
+        if (row.quotePending) {
+          // 시세가 충분히 안 들어왔으면 가짜/과소 숫자 대신 조회 진행도를 보여준다.
+          const live = Math.max(0, Number(row.quoteLive) || 0);
+          const total = Math.max(live, Number(row.quoteTotal) || 0);
+          const prog = total > 0 ? Math.max(4, Math.min(100, (live / total) * 100)) : 0;
+          return `<button class="theme-sector neutral is-quote-pending ${active}" type="button" data-theme-draggable="true" data-theme-name="${escapeHtml(row.name)}" style="${themeCardVars(row, sectors)}">
+            <strong><span>${escapeHtml(row.name)}</span><span>${hukeFormatNumber(row.count)}</span></strong>
+            <div class="meta">시세 조회중<br>${hukeFormatNumber(live)}/${hukeFormatNumber(total)}종목</div>
+            <div class="meta">대표 ${escapeHtml(row.leader)}</div>
+            <div class="theme-bar"><span style="width:${prog}%"></span></div>
+            <div class="meta">집계 대기 중</div>
+          </button>`;
+        }
         const tone = themeTone(row);
         const upCount = Math.max(0, Number(row.up) || 0);
         const downCount = Math.max(0, Number(row.down) || 0);
         const breadthTotal = upCount + downCount;
         const up = breadthTotal > 0 ? Math.max(0, Math.min(100, (upCount / breadthTotal) * 100)) : 0;
-        const active = row.name === hukeState.selectedTheme ? "is-active" : "";
         return `<button class="theme-sector ${tone} ${active}" type="button" data-theme-draggable="true" data-theme-name="${escapeHtml(row.name)}" style="${themeCardVars(row, sectors)}">
           <strong><span>${escapeHtml(row.name)}</span><span>${hukeFormatNumber(row.count)}</span></strong>
           <div class="meta">${themeMetricLabel()} ${themeSizeText(row)}<br>${themeColorLabel()} ${themeColorText(row)}</div>
-          <div class="meta">대장 ${escapeHtml(row.leader)}</div>
+          <div class="meta">대표 ${escapeHtml(row.leader)}</div>
           <div class="theme-bar"><span style="width:${up}%"></span></div>
           <div class="meta">상승 ${hukeFormatNumber(upCount)} · 하락 ${hukeFormatNumber(downCount)}</div>
         </button>`;
       }).join("");
       renderThemeList(sectors);
-      const treemap = sectors.slice(0, 36);
-      const maxTreemapValue = Math.max(1, ...treemap.map(row => themeMetricValue(row)));
-      $("themeTreemap").innerHTML = treemap.map((row, idx) => {
-        const ratio = Math.max(0, Math.min(1, themeMetricValue(row) / maxTreemapValue));
-        const span = ratio > 0.62 ? 5 : ratio > 0.34 ? 3 : 2;
-        const rowspan = ratio > 0.62 ? 2 : 1;
-        const tone = themeTone(row);
-        const active = row.name === hukeState.selectedTheme ? "is-active" : "";
-        return `<button class="treemap-cell ${tone} ${active}" type="button" data-theme-name="${escapeHtml(row.name)}" style="--span:${span};--rowspan:${rowspan}">
-          <strong>${escapeHtml(row.name)}</strong><br>${escapeHtml(row.leader)}<br>${themeColorText(row)}
-        </button>`;
-      }).join("");
       renderHukeThemeStocks(themeMap, sectors);
+      ensureThemePrefetch(sectors);
+    }
+    function themeListStockDetailHtml(sectors, name) {
+      const themeMap = hukeState.payload?.theme_map || {};
+      const rows = themeRowsForSelection(themeMap, name, sectors);
+      if (!rows.length) {
+        return `<tr class="theme-list-detail"><td colspan="6"><div class="theme-list-detail-empty">종목 데이터가 없습니다.</div></td></tr>`;
+      }
+      const MAX = 60;
+      const cells = rows.slice(0, MAX).map(stock => {
+        const hasPct = hasThemeNumber(stock, "pct");
+        const pctValue = Number(stock.pct);
+        const tone = !hasPct ? "neutral" : (pctValue > 0.3 ? "hot" : pctValue < -0.3 ? "cold" : "neutral");
+        const pct = hasPct ? hukeFormatPct(pctValue) : "-";
+        const amt = hasThemeNumber(stock, "amount") ? hukeAmount(Number(stock.amount)) : "-";
+        const price = Number(stock.price) > 0 ? `${hukeFormatNumber(Number(stock.price))}원` : "-";
+        const cap = hukeMarketCap(stock.marketCap);
+        return `<div class="theme-list-stock ${tone}">
+          <span class="theme-list-stock-name">${escapeHtml(stock.name || "")}</span>
+          <span class="theme-list-stock-meta">${price}${cap ? ` · 시총 ${cap}` : ""}</span>
+          <span class="theme-list-stock-amt">${amt}</span>
+          <span class="theme-list-stock-pct">${pct}</span>
+        </div>`;
+      }).join("");
+      const more = rows.length > MAX ? `<div class="theme-list-more">외 ${hukeFormatNumber(rows.length - MAX)}개</div>` : "";
+      return `<tr class="theme-list-detail"><td colspan="6"><div class="theme-list-detail-grid">${cells}</div>${more}</td></tr>`;
     }
     function renderThemeList(sectors) {
+      const expandedSet = hukeState.themeListExpanded instanceof Set ? hukeState.themeListExpanded : new Set();
       $("themeList").innerHTML = `<div class="theme-list-wrap"><table class="theme-list-table">
-        <thead><tr><th>테마</th><th>대장</th><th>종목</th><th>${escapeHtml(themeMetricLabel())}</th><th>${escapeHtml(themeColorLabel())}</th><th>상승/하락</th></tr></thead>
+        <thead><tr><th>테마</th><th>대표</th><th>종목</th><th>${escapeHtml(themeMetricLabel())}</th><th>${escapeHtml(themeColorLabel())}</th><th>상승/하락</th></tr></thead>
         <tbody>${sectors.map(row => {
           const active = row.name === hukeState.selectedTheme ? "is-active" : "";
-          return `<tr class="theme-list-row ${active}" data-theme-name="${escapeHtml(row.name)}">
-            <td>${escapeHtml(row.name)}</td>
+          const expanded = expandedSet.has(row.name);
+          const expandedClass = expanded ? " is-expanded" : "";
+          const caret = `<span class="theme-list-caret">${expanded ? "▼" : "▶"}</span>`;
+          const detail = expanded ? themeListStockDetailHtml(sectors, row.name) : "";
+          if (row.quotePending) {
+            const live = Math.max(0, Number(row.quoteLive) || 0);
+            const total = Math.max(live, Number(row.quoteTotal) || 0);
+            const pendingText = `조회중 ${hukeFormatNumber(live)}/${hukeFormatNumber(total)}`;
+            return `<tr class="theme-list-row is-quote-pending ${active}${expandedClass}" data-theme-name="${escapeHtml(row.name)}">
+              <td>${caret}${escapeHtml(row.name)}</td>
+              <td>${escapeHtml(row.leader || "-")}</td>
+              <td>${hukeFormatNumber(row.count)}</td>
+              <td colspan="3">${pendingText}</td>
+            </tr>${detail}`;
+          }
+          return `<tr class="theme-list-row ${active}${expandedClass}" data-theme-name="${escapeHtml(row.name)}">
+            <td>${caret}${escapeHtml(row.name)}</td>
             <td>${escapeHtml(row.leader || "-")}</td>
             <td>${hukeFormatNumber(row.count)}</td>
             <td>${themeSizeText(row)}</td>
             <td>${themeColorText(row)}</td>
             <td>${hukeFormatNumber(row.up || 0)} / ${hukeFormatNumber(row.down || 0)}</td>
-          </tr>`;
+          </tr>${detail}`;
         }).join("")}</tbody>
       </table></div>`;
     }
@@ -6433,88 +9497,1174 @@ HTML = r"""<!doctype html>
       });
       return rows.sort((a, b) => themeMetricValue(b) - themeMetricValue(a));
     }
+    function themeRowsNeedQuote(rows) {
+      return (rows || []).some(row => {
+        const code = String(row?.code || "");
+        if (!/^\d{6}$/.test(code)) return false;
+        if (row.quote_status === "unavailable") return false;
+        return row.quote_status !== "verified" || !hasThemeNumber(row, "price") || !hasThemeNumber(row, "pct") || !hasThemeNumber(row, "amount");
+      });
+    }
+    function themeQuotePatch(row) {
+      const patch = {};
+      ["name", "price", "pct", "amount", "volume", "marketCap", "quote_status", "quote_source", "quote_date", "quote_time", "quote_market_status", "quote_delay_time", "quote_delay_name", "quote_amount_estimated", "quote_collected_at"].forEach(key => {
+        if (row?.[key] !== undefined && row?.[key] !== null && row?.[key] !== "") patch[key] = row[key];
+      });
+      return patch;
+    }
+    function mergeThemeQuoteRows(themeMap, themeName, rows) {
+      const themeStocks = themeMap?.theme_stocks || {};
+      if (!themeName || !Array.isArray(rows)) return;
+      const quoteByCode = new Map();
+      rows.forEach(row => {
+        const code = String(row?.code || "").trim();
+        if (/^\d{6}$/.test(code)) quoteByCode.set(code, themeQuotePatch(row));
+      });
+      themeStocks[themeName] = rows;
+      if (!quoteByCode.size) return;
+      Object.keys(themeStocks).forEach(key => {
+        themeStocks[key] = (themeStocks[key] || []).map(row => {
+          const code = String(row?.code || "").trim();
+          const patch = quoteByCode.get(code);
+          return patch ? {...row, ...patch} : row;
+        });
+      });
+    }
+    async function refreshThemeQuoteRows(themeName, options = {}) {
+      const themeMap = hukeState.payload?.theme_map || {};
+      const themeStocks = themeMap.theme_stocks || {};
+      const rows = themeStocks[themeName] || [];
+      const forceFresh = Boolean(options.forceFresh);
+      const renderAfterFetch = options.render !== false;
+      if (!themeName || !rows.length || (!forceFresh && !themeRowsNeedQuote(rows)) || themeQuoteInFlight.has(themeName)) return;
+      themeQuoteInFlight.add(themeName);
+      try {
+        const params = new URLSearchParams({theme: themeName});
+        if (forceFresh) params.set("refresh", "1");
+        const res = await fetch(`/api/theme-quotes?${params.toString()}`);
+        const data = await res.json();
+        if (!res.ok || !Array.isArray(data.rows)) return;
+        const latestThemeMap = hukeState.payload?.theme_map || themeMap;
+        mergeThemeQuoteRows(latestThemeMap, themeName, data.rows);
+        if (renderAfterFetch && hukeState.tab === "theme") {
+          renderThemeMap(latestThemeMap);
+        }
+      } catch (_) {
+      } finally {
+        themeQuoteInFlight.delete(themeName);
+      }
+    }
+    async function refreshThemeQuoteBatch(themeNames, options = {}) {
+      const themeMap = hukeState.payload?.theme_map || {};
+      const themeStocks = themeMap.theme_stocks || {};
+      const forceFresh = Boolean(options.forceFresh);
+      const renderAfterFetch = options.render !== false;
+      const names = [];
+      (themeNames || []).forEach(name => {
+        const key = String(name || "").trim();
+        const rows = themeStocks[key] || [];
+        if (!key || !rows.length || themeQuoteInFlight.has(key)) return;
+        if (!forceFresh && !themeRowsNeedQuote(rows)) return;
+        if (!names.includes(key)) names.push(key);
+      });
+      if (!names.length) return;
+      names.forEach(name => themeQuoteInFlight.add(name));
+      try {
+        const params = new URLSearchParams({themes: names.join(",")});
+        if (forceFresh) params.set("refresh", "1");
+        const res = await fetch(`/api/theme-quotes/batch?${params.toString()}`);
+        const data = await res.json();
+        if (!res.ok || !Array.isArray(data.themes)) return;
+        const latestThemeMap = hukeState.payload?.theme_map || themeMap;
+        data.themes.forEach(item => {
+          if (item?.theme && Array.isArray(item.rows)) mergeThemeQuoteRows(latestThemeMap, item.theme, item.rows);
+        });
+        if (renderAfterFetch && hukeState.tab === "theme") renderThemeMap(latestThemeMap);
+      } catch (_) {
+      } finally {
+        names.forEach(name => themeQuoteInFlight.delete(name));
+      }
+    }
+    function selectedThemeQuoteKeys(themeMap, selected, sector) {
+      if (!themeMap?.theme_stocks || !selected) return [];
+      const keys = Array.isArray(sector?.memberThemes) && sector.memberThemes.length ? sector.memberThemes : [selected];
+      return keys
+        .map(key => String(key || "").trim())
+        .filter((key, index, list) => key && list.indexOf(key) === index && (themeMap.theme_stocks[key] || []).length);
+    }
+    function refreshSelectedThemeQuotes(themeMap, selected, sector, options = {}) {
+      const keys = selectedThemeQuoteKeys(themeMap, selected, sector);
+      if (!keys.length) return Promise.resolve();
+      return refreshThemeQuoteBatch(keys, options);
+    }
+    function hydrateSelectedThemeQuotes(themeMap, selected, sector, rows) {
+      if (!themeRowsNeedQuote(rows)) return false;
+      const keys = selectedThemeQuoteKeys(themeMap, selected, sector);
+      if (!keys.length) return false;
+      const hydrationKey = `${selected}::${keys.join("|")}`;
+      if (themeQuoteHydratedKeys.has(hydrationKey)) {
+        return keys.some(key => themeQuoteInFlight.has(key));
+      }
+      themeQuoteHydratedKeys.add(hydrationKey);
+      // 최초 진입은 캐시(토스 시총 5분·네이버 90초)를 활용해 빠르게 — 신선도는 주기적 realtime 폴링이 담당.
+      refreshSelectedThemeQuotes(themeMap, selected, sector, {forceFresh: false, render: false}).finally(() => {
+        if (hukeState.selectedTheme === selected) {
+          const latestThemeMap = hukeState.payload?.theme_map || themeMap;
+          renderThemeMap(latestThemeMap);
+        }
+      });
+      return true;
+    }
+    function activeThemeSelection() {
+      const themeMap = hukeState.payload?.theme_map || {};
+      const sectors = orderedThemeSectors(themeDisplaySectors(themeMap));
+      const selected = hukeState.selectedTheme || themeMap.selected_theme || sectors[0]?.name || "";
+      const sector = sectors.find(row => row.name === selected) || {};
+      return {themeMap, selected, sector};
+    }
+    async function refreshThemeRealtime(options = {}) {
+      // 등락률/거래대금: 활성(선택) 테마만 60초마다 갱신. 전체 sweep은 refreshThemeSweep(5분)이 담당.
+      const {themeMap, selected, sector} = activeThemeSelection();
+      if (hukeState.tab !== "theme" || !themeMap?.theme_stocks || document.hidden || themeMapReloading) return;
+      if (themeRealtimeRefreshing || !selected) return;
+      const keys = selectedThemeQuoteKeys(themeMap, selected, sector);
+      if (!keys.length) return;
+      themeRealtimeRefreshing = true;
+      try {
+        await refreshThemeQuoteBatch(keys, {forceFresh: true});
+      } finally {
+        themeRealtimeRefreshing = false;
+      }
+    }
+    async function refreshThemeSweep() {
+      // 5분 주기: 전체 테마 등락률/거래대금 한 바퀴 + 활성 테마 수급(투자자 흐름) 재조회.
+      const {themeMap, selected} = activeThemeSelection();
+      if (hukeState.tab !== "theme" || !themeMap?.theme_stocks || document.hidden || themeMapReloading) return;
+      if (themeSweepRunning) return;
+      themeSweepRunning = true;
+      try {
+        await refreshDisplayedThemeQuotes(themeMap, {forceFresh: true});
+        themeSupplyLoadedTheme = "";  // 수급 캐시 무효화 후 현재 테마 재조회
+        if (selected) await maybeLoadThemeSupply(selected);
+        if (hukeState.tab === "theme" && hukeState.payload) renderThemeMap(hukeState.payload.theme_map || themeMap);
+      } finally {
+        themeSweepRunning = false;
+      }
+    }
+    function displayedThemeQuoteKeys(themeMap = hukeState.payload?.theme_map || {}) {
+      if (!themeMap?.theme_stocks) return [];
+      const sectors = orderedThemeSectors(themeDisplaySectors(themeMap));
+      const keys = [];
+      const push = key => {
+        const clean = String(key || "").trim();
+        if (!clean || keys.includes(clean)) return;
+        if ((themeMap.theme_stocks[clean] || []).length) keys.push(clean);
+      };
+      sectors.forEach(row => {
+        const memberThemes = Array.isArray(row.memberThemes) && row.memberThemes.length ? row.memberThemes : [row.name];
+        memberThemes.forEach(push);
+      });
+      return keys;
+    }
+    async function refreshDisplayedThemeQuotes(themeMap = hukeState.payload?.theme_map || {}, options = {}) {
+      const keys = displayedThemeQuoteKeys(themeMap);
+      const chunkSize = Math.max(1, Math.min(16, Number(options.chunkSize) || 16));
+      for (let idx = 0; idx < keys.length; idx += chunkSize) {
+        await refreshThemeQuoteBatch(keys.slice(idx, idx + chunkSize), {forceFresh: Boolean(options.forceFresh), render: false});
+      }
+    }
+    function themeKeyNeedsQuotes(themeMap, key) {
+      return themeQuoteCoverage(stocksForThemeKey(themeMap, key)).quotePending;
+    }
+    async function prefetchDisplayedThemeQuotes() {
+      // 탭 진입/렌더 시 전 테마 시세를 작은 청크로 당겨와 박스를 "조회중→완료"로 채운다.
+      // 아직 안 채워진(pending) 테마는 라운드를 돌며 재시도 → 서버 일시 장애 후에도 자가복구.
+      const tm = hukeState.payload?.theme_map || {};
+      if (hukeState.tab !== "theme" || !tm.theme_stocks || themePrefetchRunning) return;
+      themePrefetchRunning = true;
+      themePrefetchLastTs = Date.now();
+      try {
+        const chunkSize = 6;
+        for (let round = 0; round < 3; round += 1) {
+          const themeMap = hukeState.payload?.theme_map || {};
+          const allKeys = displayedThemeQuoteKeys(themeMap);
+          const keys = round === 0 ? allKeys : allKeys.filter(key => themeKeyNeedsQuotes(themeMap, key));
+          if (!keys.length) break;
+          for (let idx = 0; idx < keys.length; idx += chunkSize) {
+            if (hukeState.tab !== "theme") return;
+            await refreshThemeQuoteBatch(keys.slice(idx, idx + chunkSize), {forceFresh: round > 0, render: true});
+          }
+        }
+      } finally {
+        themePrefetchRunning = false;
+      }
+    }
+    function ensureThemePrefetch(sectors) {
+      // 렌더 후 아직 "조회중"인 박스가 남아있으면 prefetch를 재시도(쿨다운 10초)해 자가복구한다.
+      if (hukeState.tab !== "theme" || themePrefetchRunning) return;
+      if (Date.now() - themePrefetchLastTs < 10000) return;
+      if ((sectors || []).some(row => row && row.quotePending)) prefetchDisplayedThemeQuotes();
+    }
+    function renderThemeMapLoading(message) {
+      const text = escapeHtml(message || "테마 실시간 시세 조회 중입니다.");
+      $("themeSectorGrid").classList.remove("hidden");
+      $("themeSectorGrid").innerHTML = `<div class="empty-note">${text}</div>`;
+      $("themeList").classList.add("hidden");
+      $("themeList").innerHTML = "";
+      $("themeDetailTitle").textContent = "세부 종목맵";
+      $("themeDetailMeta").textContent = text;
+      $("themeStockMap").innerHTML = `<div class="empty-note">${text}</div>`;
+    }
+    async function reloadThemeMapWithQuotes(options = {}) {
+      if (themeMapReloading) return;
+      const button = $("themeRefreshButton");
+      const previousText = button?.textContent || "새로고침";
+      themeMapReloading = true;
+      themeRealtimeRefreshing = true;
+      if (button) {
+          button.disabled = true;
+          button.textContent = "조회중";
+        }
+      $("themeRealtime").textContent = "테마 실시간 시세 조회 중...";
+      renderThemeMapLoading("테마 실시간 시세 조회 중입니다.");
+      try {
+        const data = await loadHukeTerminal({forceFresh: Boolean(options.forceFresh), render: false});
+        const themeMap = data?.theme_map || hukeState.payload?.theme_map || {};
+        await refreshDisplayedThemeQuotes(themeMap, {forceFresh: Boolean(options.forceFresh)});
+        renderThemeMap(hukeState.payload?.theme_map || themeMap);
+        ensureThemeRealtimeTimer();
+      } finally {
+        themeRealtimeRefreshing = false;
+        themeMapReloading = false;
+        if (button) {
+          button.disabled = false;
+          button.textContent = previousText;
+        }
+      }
+    }
+    function ensureThemeRealtimeTimer() {
+      // 등락률/거래대금(활성 테마) 60초, 전체 sweep+수급 5분 — 두 주기 분리.
+      if (!themeRealtimeTimer) themeRealtimeTimer = setInterval(refreshThemeRealtime, themeRealtimeIntervalMs);
+      if (!themeSweepTimer) themeSweepTimer = setInterval(refreshThemeSweep, themeSweepIntervalMs);
+    }
+    const themeFlowInvestors = [
+      ["program", "프로그램"],
+      ["foreign", "외국인"],
+      ["institution", "기관"],
+      ["individual", "개인"],
+    ];
+    function themeStockCodeKey(value) {
+      return String(value || "").trim().toUpperCase().replace(/^A/, "");
+    }
+    function themeStockFlowAmountText(value) {
+      if (value === null || value === undefined || value === "") return "금액 확인";
+      const n = Number(value);
+      if (!Number.isFinite(n)) return "금액 확인";
+      return `${n > 0 ? "+" : ""}${n.toLocaleString("ko-KR", {maximumFractionDigits: 1})}억`;
+    }
+    function themeStockFlowText(item) {
+      const qtyText = item.qty === null ? "-주" : hukeFormatSigned(item.qty, "주");
+      const amountText = themeStockFlowAmountText(item.amount);
+      return `${item.fullLabel} ${qtyText}(${amountText})`;
+    }
+    function themeStockFlowCompactText(item) {
+      const n = Number(item.amount);
+      if (Number.isFinite(n)) return `${item.fullLabel} ${n > 0 ? "+" : ""}${n.toLocaleString("ko-KR", {maximumFractionDigits: 0})}억`;
+      if (item.qty !== null && item.qty !== undefined) return `${item.fullLabel} ${hukeFormatSigned(item.qty, "주")}`;
+      return `${item.fullLabel} -`;
+    }
+    function themeFlowQtyCompact(value) {
+      // 큰 수량은 만/억주로 압축해 셀에 맞게 짧게 표시한다.
+      if (value === null || value === undefined || !Number.isFinite(Number(value))) return "";
+      const n = Number(value);
+      const sign = n > 0 ? "+" : n < 0 ? "-" : "";
+      const a = Math.abs(n);
+      if (a >= 1e8) return `${sign}${(a / 1e8).toLocaleString("ko-KR", {maximumFractionDigits: 1})}억주`;
+      if (a >= 1e4) return `${sign}${Math.round(a / 1e4).toLocaleString("ko-KR")}만주`;
+      return `${sign}${Math.round(a).toLocaleString("ko-KR")}주`;
+    }
+    function themeStockFlowQtyAmountText(item) {
+      // "수량주(금액억)" 값만 반환(라벨 제외 — 라벨/값을 별도 스팬으로 색 분리).
+      const qtyText = themeFlowQtyCompact(item.qty);
+      const n = Number(item.amount);
+      const amtText = Number.isFinite(n) ? `${n > 0 ? "+" : ""}${n.toLocaleString("ko-KR", {maximumFractionDigits: 0})}억` : "";
+      if (qtyText && amtText) return `${qtyText}(${amtText})`;
+      if (qtyText) return qtyText;
+      if (amtText) return amtText;
+      return "-";
+    }
+    let themeSupplyByCode = new Map();
+    let themeSupplyLoadedTheme = "";
+    let themeSupplyInFlightTheme = "";
+    async function maybeLoadThemeSupply(theme) {
+      const name = String(theme || "").trim();
+      if (!name || name === themeSupplyLoadedTheme || name === themeSupplyInFlightTheme) return;
+      themeSupplyInFlightTheme = name;
+      try {
+        const res = await fetch(`/api/theme-supply?theme=${encodeURIComponent(name)}&ts=${Date.now()}`);
+        const data = await res.json();
+        if (res.ok && !data.error && Array.isArray(data.rows)) {
+          data.rows.forEach(row => {
+            const code = themeStockCodeKey(row?.code);
+            if (code) themeSupplyByCode.set(code, row);
+          });
+          themeSupplyLoadedTheme = name;
+          if (hukeState.tab === "theme" && hukeState.payload) renderHukeThemeStocks(hukeState.payload.theme_map || {});
+        }
+      } catch (_) {
+      } finally {
+        themeSupplyInFlightTheme = "";
+      }
+    }
+    function themeFlowRowByCodeMap() {
+      const map = new Map();
+      flowRowsRaw().forEach(row => {
+        const code = themeStockCodeKey(row?.code);
+        if (code && row?.flow_exact && !map.has(code)) map.set(code, row);
+      });
+      // 종목별 실제 수급(/api/theme-supply)이 있으면 랭킹 조인보다 우선 적용
+      themeSupplyByCode.forEach((row, code) => { if (row && row.flow_exact) map.set(code, row); });
+      return map;
+    }
+    function themeStockFlowHtml(row, flowByCode, period) {
+      const flowRow = flowByCode.get(themeStockCodeKey(row?.code));
+      if (!flowRow?.flow_exact) {
+        const title = `${String(period || "20d").toUpperCase()} 수급 · 실제 수급 데이터 없음`;
+        return `<div class="theme-stock-flow missing" title="${escapeHtml(title)}"><span class="theme-stock-flow-segment neutral">수급 확인 필요</span></div>`;
+      }
+      const metric = flowRow ? flowPeriodMetric(flowRow, period) : null;
+      const items = themeFlowInvestors.map(([key, fullLabel]) => {
+        const qty = metric ? flowMetricQuantity(metric, key) : null;
+        const amount = metric ? flowMetricAmountEok(metric, flowRow, key) : null;
+        const tone = qty === null ? "neutral" : qty > 0 ? "hot" : qty < 0 ? "cold" : "neutral";
+        return {fullLabel, qty, amount, tone};
+      });
+      // 프로그램·외국인·기관·개인 4개를 항상 같은 순서로 모두 노출(상세 수치는 hover 툴팁)
+      const title = `${String(period || "20d").toUpperCase()} 수급 · ${items.map(themeStockFlowText).join(" · ")}`;
+      return `<div class="theme-stock-flow" title="${escapeHtml(title)}">${items.map(item => (
+        `<span class="theme-stock-flow-segment ${escapeHtml(item.tone)}"><span class="flow-label">${escapeHtml(item.fullLabel)}</span> <span class="flow-value">${escapeHtml(themeStockFlowQtyAmountText(item))}</span></span>`
+      )).join("")}</div>`;
+    }
     function renderHukeThemeStocks(themeMap = {}, displaySectors = null) {
       const sectors = Array.isArray(displaySectors) ? displaySectors : themeDisplaySectors(themeMap);
       const selected = hukeState.selectedTheme || themeMap?.selected_theme || sectors[0]?.name || "";
+      maybeLoadThemeSupply(selected);
       const sector = sectors.find(row => row.name === selected) || {};
       const rows = themeRowsForSelection(themeMap, selected, sectors);
-      const subthemeName = row => {
-        const raw = String(row?.subtheme || "").trim();
-        const source = String(row?._themeSourceName || "").trim();
-        if ((sector.groupKind === "large" || sector.groupKind === "business") && source && source !== selected) return source;
-        if (!raw || raw === selected) return "대표/주요";
-        return raw.startsWith(`${selected}/`) ? raw.slice(selected.length + 1) : raw;
+      const flowByCode = themeFlowRowByCodeMap();
+      const flowPeriod = hukeState.flow?.period || "20d";
+      // 개잡주 자동 필터: 시가총액 하한(억) 미만 종목은 세부맵에서 숨긴다.
+      // 시총이 확인된 종목만 시총으로 판단하고, 시총 미확인 시 거래대금 하한으로 보조 판단한다.
+      // 둘 다 미확인(미로딩)이면 유지해 시세 조회 후 다시 판단한다.
+      const MIN_THEME_MARKETCAP_EOK = 1000; // 시총 1,000억 미만 = 개잡주(소형주 꼬리)
+      const MIN_THEME_AMOUNT_EOK = 10;      // 시총 미확인 시 거래대금 보조 컷
+      const visibleRows = rows.filter(row => {
+        const cap = Number(row.marketCap);
+        if (Number.isFinite(cap) && cap > 0) return cap >= MIN_THEME_MARKETCAP_EOK;
+        const amt = Number(row.amount);
+        return !Number.isFinite(amt) || amt <= 0 || amt >= MIN_THEME_AMOUNT_EOK;
+      });
+      const quoteLoading = rows.length && hydrateSelectedThemeQuotes(themeMap, selected, sector, rows);
+      // 세부맵은 세부테마(subtheme)별 그룹으로 나눠 보여준다. 각 그룹/그룹 내부는 거래대금 내림차순이라
+      // 주도주가 좌상단에 온다. 빈 subtheme·테마명과 동일한 subtheme·1종목뿐인 그룹은 '미분류'로 모아,
+      // 예전처럼 신뢰할 수 없는 라벨('대표/주요' 등)이 헤더로 노출되지 않게 한다.
+      const sortedRows = visibleRows.slice().sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0));
+      const themeLabelFromSubtheme = (subtheme) => {
+        const raw = String(subtheme || "").trim();
+        if (!raw || raw === selected) return "";
+        const prefix = `${selected}/`;
+        return raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
       };
-      const groups = [];
-      const groupByName = new Map();
-      rows.forEach(row => {
-        const label = subthemeName(row);
-        if (!groupByName.has(label)) {
-          const next = {label, rows: [], amount: 0, up: 0, down: 0};
-          groupByName.set(label, next);
-          groups.push(next);
-        }
-        const group = groupByName.get(label);
+      const UNCLASSIFIED_LABEL = "미분류";
+      const makeGroup = (label) => ({label, rows: [], amount: 0, up: 0, down: 0});
+      const addRowToGroup = (group, row) => {
         group.rows.push(row);
         group.amount += Number(row.amount) || 0;
-        if (Number(row.pct) >= 0) group.up += 1;
-        else group.down += 1;
+        if (hasThemeNumber(row, "pct")) { if (Number(row.pct) >= 0) group.up += 1; else group.down += 1; }
+      };
+      // 라벨별로 종목을 모은다(정규화 후 빈 라벨은 곧장 미분류로).
+      const groupByLabel = new Map();
+      const unclassified = makeGroup(UNCLASSIFIED_LABEL);
+      sortedRows.forEach(row => {
+        const label = themeLabelFromSubtheme(row.subtheme);
+        if (!label) { addRowToGroup(unclassified, row); return; }
+        if (!groupByLabel.has(label)) groupByLabel.set(label, makeGroup(label));
+        addRowToGroup(groupByLabel.get(label), row);
       });
-      groups.sort((a, b) => b.amount - a.amount || b.rows.length - a.rows.length);
+      // 정규화 후 1종목뿐인 그룹은 미분류로 병합한다.
+      const labeledGroups = [];
+      groupByLabel.forEach(group => {
+        if (group.rows.length <= 1) { group.rows.forEach(row => addRowToGroup(unclassified, row)); return; }
+        labeledGroups.push(group);
+      });
+      // 미분류 제외 그룹은 거래대금 합 내림차순, 미분류는 항상 마지막.
+      labeledGroups.sort((a, b) => (b.amount || 0) - (a.amount || 0));
+      const groups = labeledGroups.slice();
+      if (unclassified.rows.length) groups.push(unclassified);
+      // 최종 그룹이 1개 이하이면 라벨 없는 단일 목록으로 폴백(주도주가 좌상단).
+      let displayGroups;
+      let multiGroup;
+      if (groups.length <= 1) {
+        const single = makeGroup("");
+        sortedRows.forEach(row => addRowToGroup(single, row));
+        displayGroups = [single];
+        multiGroup = false;
+      } else {
+        displayGroups = groups;
+        multiGroup = true;
+      }
       $("themeDetailTitle").textContent = selected ? `${selected} 세부 종목맵` : "세부 종목맵";
       $("themeDetailMeta").textContent = selected
-        ? `${hukeFormatNumber(sector.count || rows.length)}종목 · 세부테마 ${hukeFormatNumber(groups.length)}개 · 대장 ${sector.leader || rows[0]?.name || "-"} · ${themeColorLabel()} ${themeColorText(sector)}`
+        ? `${hukeFormatNumber(sector.count || rows.length)}종목 · ${multiGroup ? `세부테마 ${hukeFormatNumber(displayGroups.length)}개 · ` : ""}대표 ${sector.leader || rows[0]?.name || "-"} · ${themeColorLabel()} ${themeColorText(sector)}`
         : "테마를 선택하세요";
-      $("themeStockMap").innerHTML = groups.length ? groups.map(group => {
-        const maxGroupValue = Math.max(1, ...group.rows.map(row => themeMetricValue(row)));
+      if (quoteLoading) {
+        $("themeStockMap").innerHTML = `<div class="empty-note">시세 조회 중입니다.</div>`;
+        return;
+      }
+      $("themeStockMap").innerHTML = displayGroups.length && visibleRows.length ? displayGroups.map(group => {
+        const groupAmountText = group.amount > 0 ? hukeAmount(group.amount) : "거래대금 확인";
+        const groupBreadthText = group.up + group.down > 0 ? `${hukeFormatNumber(group.up)}/${hukeFormatNumber(group.down)}` : "등락 확인";
         const cells = group.rows.map((row, idx) => {
-          const ratio = Math.max(0, Math.min(1, themeMetricValue(row) / maxGroupValue));
-          const span = ratio > 0.58 ? 4 : ratio > 0.28 ? 3 : 2;
-          const rowspan = ratio > 0.58 ? 2 : 1;
+          // 셀 크기를 통일해 정렬을 맞춘다. 거래대금 내림차순으로 이미 정렬돼 있어
+          // 크기로 강조하지 않아도 주도주가 좌상단에 온다(빈 공간/홀 없이 격자 정렬).
+          const span = 2;
+          const rowspan = 1;
           const tone = themeTone(row);
           const code = String(row.code || "");
+          const cleanCode = themeStockCodeKey(code);
+          const chartState = hukeState.themeChart || {};
+          const chartOpen = cleanCode && cleanCode === themeStockCodeKey(chartState.code);
+          const chartClass = chartOpen ? ` is-chart-selected${chartState.loading ? " is-chart-loading" : ""}` : "";
           const priceValue = Number(row.price);
           const price = Number.isFinite(priceValue) && priceValue > 0 ? `${hukeFormatNumber(priceValue)}원` : "현재가 확인";
-          const detail = `${code || "대표"} · ${price}`;
-          return `<button class="theme-stock-cell ${tone}" type="button" data-stock-code="${escapeHtml(code)}" data-stock-name="${escapeHtml(row.name)}" style="--span:${span};--rowspan:${rowspan}">
+          const capText = hukeMarketCap(row.marketCap);
+          const detail = capText ? `${price} · 시총 ${capText}` : price;
+          const flowHtml = themeStockFlowHtml(row, flowByCode, flowPeriod);
+          const cellHtml = `<button class="theme-stock-cell ${tone}${chartClass}" type="button" data-stock-code="${escapeHtml(code)}" data-stock-name="${escapeHtml(row.name)}" style="--span:${span};--rowspan:${rowspan}">
             <strong>${escapeHtml(row.name)}</strong>
             <small>${escapeHtml(detail)}</small>
             <small>${themeSizeText(row)} · ${themeColorText(row)}</small>
+            ${flowHtml}
           </button>`;
+          return chartOpen ? `${cellHtml}${themeStockInlineChartHtml(chartState, row)}` : cellHtml;
         }).join("");
+        const headHtml = group.label
+          ? `<div class="theme-subtheme-head"><span>${escapeHtml(group.label)}</span><span>${hukeFormatNumber(group.rows.length)}종목 · ${groupAmountText} · ${groupBreadthText}</span></div>`
+          : "";
         return `<section class="theme-subtheme-group">
-          <div class="theme-subtheme-head">
-            <span>${escapeHtml(group.label)}</span>
-            <span>${hukeFormatNumber(group.rows.length)}종목 · ${hukeAmount(group.amount)} · ${hukeFormatNumber(group.up)}/${hukeFormatNumber(group.down)}</span>
-          </div>
+          ${headHtml}
           <div class="theme-subtheme-stocks">${cells}</div>
         </section>`;
       }).join("") : `<div class="empty-note">선택한 테마의 종목 데이터가 없습니다.</div>`;
+      renderThemeStockInlineChart();
+    }
+    function normalizeChartVisibleCount(value, fallback = "300") {
+      const text = String(value || "");
+      return ["30", "60", "120", "240", "300", "600", "all"].includes(text) ? text : fallback;
+    }
+    function themeChartPeriodValue() {
+      const value = String(hukeState.themeChart?.period || "daily");
+      return periodOrder.includes(value) ? value : "daily";
+    }
+    function themeChartMinuteScopeValue() {
+      const value = String(hukeState.themeChart?.minuteScope || selectedMinuteScope || "5");
+      return minuteScopes.includes(value) ? value : "5";
+    }
+    function themeChartDailyScopeValue() {
+      const value = String(hukeState.themeChart?.dailyScope || selectedDailyScope || "1");
+      return dailyScopes.includes(value) ? value : "1";
+    }
+    function themeChartScopeValue(period = themeChartPeriodValue()) {
+      return period === "daily" ? themeChartDailyScopeValue() : themeChartMinuteScopeValue();
+    }
+    function themeChartVisibleCountForFetch() {
+      return normalizeChartVisibleCount(themeChartSettings.visibleCount, "300");
+    }
+    function themeChartRangeValue() {
+      return themeChartVisibleCountForFetch() === "all" ? "20y" : "6m";
+    }
+    function themeChartPeriodLabel() {
+      const period = themeChartPeriodValue();
+      if (period === "minute") return `${themeChartMinuteScopeValue()}분봉`;
+      if (period === "daily") return `${themeChartDailyScopeValue()}일봉`;
+      return `${periodLabels[period] || "일"}봉`;
+    }
+    function themeChartCheckedAttr(value) {
+      return value ? " checked" : "";
+    }
+    function themeChartScopeOptionsHtml(period = themeChartPeriodValue()) {
+      const options = chartScopeOptions[period] || [];
+      const current = themeChartScopeValue(period);
+      return options.map(option => `<option value="${escapeHtml(option.scope)}" ${option.scope === current ? "selected" : ""}>${escapeHtml(option.label)}</option>`).join("");
+    }
+    function themeChartMaRowsHtml() {
+      return maWindows.map(windowSize => `<div class="chart-ma-row"><label class="chart-check"><input id="themeChartMA${windowSize}" type="checkbox"${themeChartCheckedAttr(themeChartSettings[`ma${windowSize}`])} /> MA${windowSize}</label><input id="themeChartMAColor${windowSize}" class="ma-color-input" type="color" value="${escapeHtml(maColor(windowSize))}" title="MA${windowSize} 색상" aria-label="MA${windowSize} 색상" /></div>`).join("");
+    }
+    function themeChartIndRowsHtml() {
+      const colors = themeChartSettings.indColors || {};
+      return [
+        ["Bollinger", "볼린저밴드(20,2)", colors.bollinger || "#38bdf8", themeChartSettings.bollinger],
+        ["Rsi", "RSI(14)", colors.rsi || "#f59e0b", themeChartSettings.rsi],
+        ["Macd", "MACD(12,26,9)", colors.macd || "#22d3ee", themeChartSettings.macd],
+        ["Stoch", "스토캐스틱(14,3)", colors.stoch || "#a78bfa", themeChartSettings.stoch],
+      ].map(([key, label, color, on]) => `<div class="chart-ma-row"><label class="chart-check"><input id="themeChartInd${key}" type="checkbox"${themeChartCheckedAttr(on)} /> ${label}</label><input id="themeChartIndColor${key}" class="ma-color-input" type="color" value="${escapeHtml(color)}" title="${label} 색상" aria-label="${label} 색상" /></div>`).join("");
+    }
+    function themeChartVisibleOptionsHtml() {
+      return [
+        ["30", "30개"],
+        ["60", "60개"],
+        ["120", "120개"],
+        ["240", "240개"],
+        ["300", "300개"],
+        ["600", "600개"],
+        ["all", "전체"]
+      ].map(([value, label]) => `<button class="chart-select-option" type="button" role="menuitemradio" data-theme-visible-count="${value}">${label}</button>`).join("");
+    }
+    function themeStockInlineChartHtml(state, row) {
+      const code = themeStockCodeKey(state?.code || row?.code || "");
+      const name = String(state?.name || row?.name || code || "선택 종목").trim();
+      const status = state?.loading ? "차트 조회 중" : (state?.error || state?.label || themeChartPeriodLabel());
+      const period = themeChartPeriodValue();
+      return `<div id="themeStockInlineChartPanel" class="theme-stock-inline-chart resizable-box" data-resize-id="theme-stock-inline-chart" data-resize-min="420" data-resize-lock-width="1" data-theme-stock-chart-code="${escapeHtml(code)}">
+        <div class="theme-stock-inline-head">
+          <span>${escapeHtml(name)}${code ? ` · ${escapeHtml(code)}` : ""}</span>
+          <span id="themeStockInlineChartStatus">${escapeHtml(status)}</span>
+        </div>
+        <div class="chart-actions theme-stock-inline-actions" aria-label="세부 종목 차트 설정">
+          <div class="chart-check-row" aria-label="차트 체크 설정">
+            <label class="chart-check"><input id="themeChartLogScale" type="checkbox"${themeChartCheckedAttr(themeChartSettings.logScale)} /> 로그축</label>
+            <label class="chart-check"><input id="themeChartCrosshair" type="checkbox"${themeChartCheckedAttr(themeChartSettings.crosshair)} /> 마우스값</label>
+            <label class="chart-check"><input id="themeChartVolume" type="checkbox"${themeChartCheckedAttr(themeChartSettings.volume)} /> 거래량</label>
+          </div>
+          <div class="chart-period-row">
+            <label class="chart-period-picker" for="themeChartPeriodSelect">
+              주기
+              <select id="themeChartPeriodSelect">${chartPeriodOptions.map(option => `<option value="${escapeHtml(option.period)}" ${option.period === period ? "selected" : ""}>${escapeHtml(option.label)}</option>`).join("")}</select>
+            </label>
+            <label id="themeChartScopePicker" class="chart-period-picker ${chartScopeOptions[period] ? "" : "hidden"}" for="themeChartScopeSelect">
+              간격
+              <select id="themeChartScopeSelect">${themeChartScopeOptionsHtml(period)}</select>
+            </label>
+          </div>
+          <div class="chart-controls" aria-label="차트 보조 설정">
+            <div id="themeChartMaMenu" class="chart-ma-menu">
+              <button id="themeChartMaMenuButton" class="chart-ma-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="themeChartMaMenuText">이평선</span></button>
+              <div id="themeChartMaOptions" class="chart-ma-options hidden" role="menu">${themeChartMaRowsHtml()}</div>
+            </div>
+            <div id="themeChartIndMenu" class="chart-ma-menu">
+              <button id="themeChartIndMenuButton" class="chart-ma-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="themeChartIndMenuText">지표</span></button>
+              <div id="themeChartIndOptions" class="chart-ma-options hidden" role="menu" aria-label="보조지표">${themeChartIndRowsHtml()}</div>
+            </div>
+            <div id="themeChartVisibleMenu" class="chart-select-menu">
+              <button id="themeChartVisibleMenuButton" class="chart-select-button" type="button" aria-haspopup="true" aria-expanded="false"><span id="themeChartVisibleMenuText">봉 개수</span></button>
+              <div id="themeChartVisibleOptions" class="chart-select-options hidden" role="menu" aria-label="세부 종목 차트에 보일 봉 개수">${themeChartVisibleOptionsHtml()}</div>
+            </div>
+            <select id="themeChartVisible" class="hidden" title="세부 종목 차트에 보일 봉 개수" aria-hidden="true" tabindex="-1">
+              <option value="30">30개</option>
+              <option value="60">60개</option>
+              <option value="120">120개</option>
+              <option value="240">240개</option>
+              <option value="300">300개</option>
+              <option value="600">600개</option>
+              <option value="all">전체</option>
+            </select>
+            <button id="themeChartReset" class="chart-reset" type="button">초기화</button>
+          </div>
+        </div>
+        <div class="theme-stock-inline-body">
+          <canvas id="themeStockInlineChart"></canvas>
+          <div id="themeStockInlineVolumeResize" class="chart-volume-resize" role="separator" aria-orientation="horizontal" aria-label="거래량 높이 조절" tabindex="0"></div>
+          <div id="themeStockInlineLegend" class="chart-legend"></div>
+          <div id="themeStockInlineTooltip" class="chart-tooltip hidden"></div>
+          <div id="themeStockInlineEmpty" class="chart-empty hidden">차트 데이터 대기 중</div>
+        </div>
+      </div>`;
+    }
+    function updateThemeStockInlineChartGridSpan() {
+      const panel = $("themeStockInlineChartPanel");
+      if (!panel || !panel.parentElement) return;
+      const parentStyles = getComputedStyle(panel.parentElement);
+      const rowHeight = parseFloat(parentStyles.gridAutoRows || "166") || 166;
+      const rowGap = parseFloat(parentStyles.rowGap || parentStyles.gap || "5") || 5;
+      const height = panel.getBoundingClientRect().height;
+      const span = Math.max(3, Math.ceil((height + rowGap) / Math.max(1, rowHeight + rowGap)));
+      panel.style.gridRow = `span ${span}`;
+      panel.style.gridColumn = "1 / -1";
+    }
+    function updateThemeChartVisibleMenuText() {
+      const text = $("themeChartVisibleMenuText");
+      if (text) text.textContent = "봉 개수";
+      document.querySelectorAll("[data-theme-visible-count]").forEach(button => {
+        const selected = button.dataset.themeVisibleCount === themeChartSettings.visibleCount;
+        button.classList.toggle("is-selected", selected);
+        button.setAttribute("aria-checked", String(selected));
+      });
+      const select = $("themeChartVisible");
+      if (select) select.value = themeChartSettings.visibleCount;
+    }
+    function updateThemeChartMaMenuText() {
+      const text = $("themeChartMaMenuText");
+      if (text) text.textContent = "이평선";
+    }
+    function setThemeChartMaMenuOpen(open) {
+      const menu = $("themeChartMaOptions");
+      const button = $("themeChartMaMenuButton");
+      if (!menu || !button) return;
+      menu.classList.toggle("hidden", !open);
+      button.setAttribute("aria-expanded", String(open));
+      if (open) placeFloatingMenu(menu, button);
+    }
+    function setThemeChartVisibleMenuOpen(open) {
+      const menu = $("themeChartVisibleOptions");
+      const button = $("themeChartVisibleMenuButton");
+      if (!menu || !button) return;
+      menu.classList.toggle("hidden", !open);
+      button.setAttribute("aria-expanded", String(open));
+      if (open) placeFloatingMenu(menu, button, "right");
+    }
+    function setThemeChartIndMenuOpen(open) {
+      const menu = $("themeChartIndOptions");
+      const button = $("themeChartIndMenuButton");
+      if (!menu || !button) return;
+      menu.classList.toggle("hidden", !open);
+      button.setAttribute("aria-expanded", String(open));
+      if (open) placeFloatingMenu(menu, button);
+    }
+    function syncThemeChartControls() {
+      const period = themeChartPeriodValue();
+      const periodSelect = $("themeChartPeriodSelect");
+      if (periodSelect) periodSelect.value = period;
+      const scopePicker = $("themeChartScopePicker");
+      const scopeSelect = $("themeChartScopeSelect");
+      const scopeOptions = chartScopeOptions[period] || [];
+      if (scopePicker) scopePicker.classList.toggle("hidden", !scopeOptions.length);
+      if (scopeSelect) {
+        scopeSelect.innerHTML = themeChartScopeOptionsHtml(period);
+        if (scopeOptions.length) scopeSelect.value = themeChartScopeValue(period);
+      }
+      maWindows.forEach(windowSize => {
+        const input = $(`themeChartMA${windowSize}`);
+        if (input) input.checked = Boolean(themeChartSettings[`ma${windowSize}`]);
+      });
+      const volume = $("themeChartVolume");
+      const crosshair = $("themeChartCrosshair");
+      const logScale = $("themeChartLogScale");
+      if (volume) volume.checked = Boolean(themeChartSettings.volume);
+      if (crosshair) crosshair.checked = Boolean(themeChartSettings.crosshair);
+      if (logScale) logScale.checked = Boolean(themeChartSettings.logScale);
+      updateThemeChartMaMenuText();
+      updateThemeChartVisibleMenuText();
+      syncAllMaColorInputs();
+    }
+    function readThemeChartSettings() {
+      maWindows.forEach(windowSize => {
+        const input = $(`themeChartMA${windowSize}`);
+        if (input) themeChartSettings[`ma${windowSize}`] = input.checked;
+      });
+      const volume = $("themeChartVolume");
+      const crosshair = $("themeChartCrosshair");
+      const logScale = $("themeChartLogScale");
+      const visible = $("themeChartVisible");
+      if (volume) themeChartSettings.volume = volume.checked;
+      if (crosshair) themeChartSettings.crosshair = crosshair.checked;
+      if (logScale) themeChartSettings.logScale = logScale.checked;
+      if (visible) themeChartSettings.visibleCount = normalizeChartVisibleCount(visible.value, "300");
+      const indMap = {Bollinger: "bollinger", Rsi: "rsi", Macd: "macd", Stoch: "stoch"};
+      themeChartSettings.indColors = themeChartSettings.indColors || {};
+      Object.keys(indMap).forEach(key => {
+        const cb = $(`themeChartInd${key}`);
+        if (cb) themeChartSettings[indMap[key]] = cb.checked;
+        const col = $(`themeChartIndColor${key}`);
+        if (col) themeChartSettings.indColors[indMap[key]] = col.value;
+      });
+      updateThemeChartMaMenuText();
+      updateThemeChartVisibleMenuText();
+    }
+    function hideThemeChartTooltip() {
+      const tooltip = $("themeStockInlineTooltip");
+      if (tooltip) tooltip.classList.add("hidden");
+    }
+    function renderThemeStockInlineChart() {
+      const state = hukeState.themeChart || {};
+      const canvas = $("themeStockInlineChart");
+      if (!canvas) return;
+      const panel = $("themeStockInlineChartPanel");
+      if (panel) installResizableBox(panel);
+      syncThemeChartControls();
+      if (state.row?.chart?.candles?.length) {
+        themeChartDrawState = drawHukePreviewChart(state.row, "themeStockInlineChart", themeChartRangeValue(), themeChartPeriodValue(), {
+          settings: themeChartSettings,
+          visibleCount: themeChartSettings.visibleCount,
+          volumeRatio: themeChartVolumeRatio,
+          volumeResizeId: "themeStockInlineVolumeResize",
+          legendId: "themeStockInlineLegend",
+          tooltipId: "themeStockInlineTooltip",
+          emptyId: "themeStockInlineEmpty"
+        });
+        updateThemeStockInlineChartGridSpan();
+        return;
+      }
+      themeChartDrawState = null;
+      updatePreviewLegend("themeStockInlineLegend", []);
+      updatePreviewVolumeResizeHandle("themeStockInlineVolumeResize", null, themeChartSettings);
+      setPreviewEmpty("themeStockInlineEmpty", state.loading ? "차트 조회 중" : (state.error || "차트 데이터 없음"), true);
+      const {ctx, W, H} = setupCanvasPixels(canvas);
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#9ca3af";
+      ctx.font = "13px ui-sans-serif, system-ui";
+      ctx.fillText(state.loading ? "차트 조회 중" : (state.error || "차트 데이터 없음"), 18, 28);
+      updateThemeStockInlineChartGridSpan();
+    }
+    function setThemeStockChartLoading(button, code, name) {
+      const cleanCode = themeStockCodeKey(code);
+      const cleanName = String(name || "").trim();
+      if (cleanCode || cleanName) {
+        $("query").value = cleanCode || cleanName;
+        setTerminalSearchValue(cleanCode || cleanName);
+      }
+      hukeState.themeChart = {
+        ...(hukeState.themeChart || {}),
+        code: cleanCode,
+        name: cleanName,
+        loading: true,
+        error: "",
+        row: null,
+        chart: null,
+        period: themeChartPeriodValue(),
+        minuteScope: themeChartMinuteScopeValue(),
+        dailyScope: themeChartDailyScopeValue()
+      };
+      renderHukeThemeStocks(hukeState.payload?.theme_map || {});
+      renderThemeStockInlineChart();
+      setTimeout(() => $("themeStockInlineChartPanel")?.scrollIntoView({block: "nearest", behavior: "smooth"}), 40);
+    }
+    async function fetchThemeStockChartForState() {
+      const state = hukeState.themeChart || {};
+      const code = themeStockCodeKey(state.code || "");
+      const name = String(state.name || "").trim();
+      if (!code) {
+        renderThemeStockInlineChart();
+        return;
+      }
+      const requestId = ++themeStockChartRequestId;
+      const period = themeChartPeriodValue();
+      const minuteScope = themeChartMinuteScopeValue();
+      const dailyScope = themeChartDailyScopeValue();
+      const venue = chartVenueValue();
+      const visibleCount = themeChartVisibleCountForFetch();
+      hukeState.themeChart = {...state, code, name, loading: true, error: "", period, minuteScope, dailyScope};
+      renderHukeThemeStocks(hukeState.payload?.theme_map || {});
+      renderThemeStockInlineChart();
+      try {
+        const res = await fetch(`/api/chart?symbol=${encodeURIComponent(code)}&minute_scope=${encodeURIComponent(minuteScope)}&daily_scope=${encodeURIComponent(dailyScope)}&chart_venue=${encodeURIComponent(venue)}&period=${encodeURIComponent(period)}&visible_count=${encodeURIComponent(visibleCount)}&ts=${Date.now()}`);
+        const data = await res.json();
+        if (requestId !== themeStockChartRequestId) return;
+        if (!res.ok || data.error) throw new Error(data.error || "차트 조회 실패");
+        const chart = data.chart || {};
+        const row = rowWithLivePreviewChart({code, name, chart: {}}, chart, themeChartRangeValue(), period);
+        const item = chart.periods?.[period] || chart.periods?.daily || chart.periods?.weekly || chart.periods?.minute || {};
+        const label = item.label ? `${item.label} · ${item.candles?.length || 0}봉` : themeChartPeriodLabel();
+        hukeState.themeChart = {code, name, loading: false, error: "", row, chart, label, period, minuteScope, dailyScope};
+        renderHukeThemeStocks(hukeState.payload?.theme_map || {});
+        renderThemeStockInlineChart();
+      } catch (err) {
+        if (requestId !== themeStockChartRequestId) return;
+        hukeState.themeChart = {code, name, loading: false, error: "차트 조회 실패", row: null, chart: null, period, minuteScope, dailyScope};
+        renderHukeThemeStocks(hukeState.payload?.theme_map || {});
+        renderThemeStockInlineChart();
+        console.warn("theme stock chart failed", err);
+      }
+    }
+    function closeThemeStockChart() {
+      themeStockChartRequestId++;  // 진행 중인 차트 요청 무효화
+      hukeState.themeChart = {code: "", name: "", loading: false, error: "", row: null, chart: null};
+      hideThemeChartTooltip();
+      renderHukeThemeStocks(hukeState.payload?.theme_map || {});
+      renderThemeStockInlineChart();
+    }
+    async function showThemeStockChart(button) {
+      const code = themeStockCodeKey(button?.dataset?.stockCode || "");
+      const name = String(button?.dataset?.stockName || "").trim();
+      if (!code) {
+        if (name) setTerminalSearchValue(name);
+        return;
+      }
+      // 같은 종목을 다시 누르면 차트를 닫는다(토글)
+      if (themeStockCodeKey(hukeState.themeChart?.code || "") === code) {
+        closeThemeStockChart();
+        return;
+      }
+      setThemeStockChartLoading(button, code, name);
+      await fetchThemeStockChartForState();
+    }
+    function selectThemeChartPeriod(value) {
+      const next = periodOrder.includes(String(value || "")) ? String(value || "") : "daily";
+      hukeState.themeChart = {...(hukeState.themeChart || {}), period: next};
+      hideThemeChartTooltip();
+      fetchThemeStockChartForState();
+      scheduleSaveUiState();
+    }
+    function selectThemeChartScope(value) {
+      const period = themeChartPeriodValue();
+      const scope = String(value || "");
+      if (period === "daily") {
+        hukeState.themeChart = {...(hukeState.themeChart || {}), dailyScope: dailyScopes.includes(scope) ? scope : "1"};
+      } else {
+        hukeState.themeChart = {...(hukeState.themeChart || {}), minuteScope: minuteScopes.includes(scope) ? scope : "5"};
+      }
+      hideThemeChartTooltip();
+      fetchThemeStockChartForState();
+      scheduleSaveUiState();
+    }
+    function selectThemeChartVisible(value) {
+      const next = normalizeChartVisibleCount(value, "300");
+      const select = $("themeChartVisible");
+      if (select) select.value = next;
+      themeChartSettings.visibleCount = next;
+      setThemeChartVisibleMenuOpen(false);
+      hideThemeChartTooltip();
+      fetchThemeStockChartForState();
+      scheduleSaveUiState();
+    }
+    function resetThemeChartSettings() {
+      const next = createDefaultChartSettings("300");
+      Object.keys(themeChartSettings).forEach(key => delete themeChartSettings[key]);
+      Object.assign(themeChartSettings, next);
+      themeChartVolumeRatio = 0.22;
+      hideThemeChartTooltip();
+      syncThemeChartControls();
+      fetchThemeStockChartForState();
+      scheduleSaveUiState();
+    }
+    function setThemeChartVolumeHeight(H, pad, height) {
+      const min = Math.min(Math.max(42, H * 0.12), Math.max(42, H - pad.top - pad.bottom - 110));
+      const max = Math.max(42, H - pad.top - pad.bottom - 110);
+      const next = Math.max(min, Math.min(max, height));
+      themeChartVolumeRatio = next / Math.max(1, H);
+      scheduleSaveUiState();
+    }
+    function beginThemeChartVolumeResize(event) {
+      if (event.button !== 0 || !themeChartDrawState || !themeChartSettings.volume) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const handle = $("themeStockInlineVolumeResize");
+      if (handle) handle.classList.add("is-dragging");
+      themeChartVolumeResizeDrag = {pointerId: event.pointerId};
+      try { event.target.setPointerCapture(event.pointerId); } catch (_) {}
+    }
+    function updateThemeChartVolumeResize(event) {
+      if (!themeChartVolumeResizeDrag || !themeChartDrawState) return;
+      event.preventDefault();
+      const canvas = $("themeStockInlineChart");
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const handleY = event.clientY - rect.top;
+      const nextVolH = themeChartDrawState.H - themeChartDrawState.pad.bottom - 4 - handleY;
+      setThemeChartVolumeHeight(themeChartDrawState.H, themeChartDrawState.pad, nextVolH);
+      renderThemeStockInlineChart();
+    }
+    function endThemeChartVolumeResize() {
+      if (!themeChartVolumeResizeDrag) return;
+      themeChartVolumeResizeDrag = null;
+      const handle = $("themeStockInlineVolumeResize");
+      if (handle) handle.classList.remove("is-dragging");
+    }
+    function updateThemeChartCrosshair(event) {
+      if (!themeChartSettings.crosshair || !themeChartDrawState) return;
+      const canvas = $("themeStockInlineChart");
+      const tooltip = $("themeStockInlineTooltip");
+      if (!canvas || !tooltip) return;
+      renderThemeStockInlineChart();
+      const state = themeChartDrawState;
+      if (!state || !state.candles?.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const idx = Math.max(0, Math.min(state.candles.length - 1, Math.round((x - state.pad.left - state.step / 2) / Math.max(1, state.step))));
+      const candle = state.candles[idx];
+      if (!candle) return;
+      const cx = state.mapX(idx);
+      const closeY = state.mapY(candle.close);
+      const {ctx, scaleX, scaleY} = setupCanvasPixels(canvas);
+      ctx.save();
+      ctx.strokeStyle = "rgba(248,250,252,.58)";
+      ctx.lineWidth = crispSize(1, Math.max(scaleX, scaleY));
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(crispPixel(cx, scaleX), state.priceTop);
+      ctx.lineTo(crispPixel(cx, scaleX), state.volBottom);
+      ctx.moveTo(state.pad.left, crispPixel(closeY, scaleY));
+      ctx.lineTo(state.W - state.pad.right, crispPixel(closeY, scaleY));
+      ctx.stroke();
+      ctx.restore();
+      tooltip.innerHTML = `<strong>${escapeHtml(candle.label || "")}</strong><div>시 ${formatNumber(candle.open)} · 고 ${formatNumber(candle.high)} · 저 ${formatNumber(candle.low)} · 종 ${formatNumber(candle.close)}</div><div>거래량 ${formatVolume(candle.volume)}</div>`;
+      tooltip.style.left = `${Math.max(8, Math.min(state.W - 238, cx + 12))}px`;
+      tooltip.style.top = `${Math.max(8, Math.min(state.H - 92, state.priceTop + 26))}px`;
+      tooltip.classList.remove("hidden");
+    }
+    function leaveThemeStockInlineChart() {
+      hideThemeChartTooltip();
+      renderThemeStockInlineChart();
+    }
+    function zoomThemeChartWheel(event) {
+      if (!event.target || event.target.id !== "themeStockInlineChart") return;
+      event.preventDefault();
+      const values = ["30", "60", "120", "240", "300", "600", "all"];
+      const current = normalizeChartVisibleCount(themeChartSettings.visibleCount, "300");
+      const index = Math.max(0, values.indexOf(current));
+      const nextIndex = event.deltaY < 0 ? Math.max(0, index - 1) : Math.min(values.length - 1, index + 1);
+      if (nextIndex !== index) selectThemeChartVisible(values[nextIndex]);
+    }
+    const flowInvestorMeta = {
+      program: {label: "프로그램"},
+      foreign: {label: "외국인"},
+      institution: {label: "기관"},
+      individual: {label: "개인"},
+      pension: {label: "연기금"},
+      combo_fi: {label: "외국인+기관"},
+      combo_fip: {label: "외국인+기관+프로그램"}
+    };
+    // 동시 수급(combo): 매수=양매수(전원 순매수), 매도=양매도(전원 순매도). 표시값은 멤버 합산.
+    const FLOW_COMBO_MEMBERS = {
+      combo_fi: ["foreign", "institution"],
+      combo_fip: ["foreign", "institution", "program"]
+    };
+    function flowComboMembers(investor = activeFlowInvestor()) {
+      return FLOW_COMBO_MEMBERS[investor] || null;
+    }
+    function flowComboMemberBasisValues(metric, row, members, basis = activeFlowBasis()) {
+      // 각 멤버의 표시기준 값 배열. 하나라도 데이터 없으면 null(동반 판정 불가 → 제외).
+      const vals = members.map(m => flowMetricBasisValue(metric, row, m, basis));
+      return vals.some(v => v === null || v === undefined) ? null : vals;
+    }
+    function flowSupplyColumns(investor = activeFlowInvestor()) {
+      // 수급 컬럼: 콤보면 [합계 + 각 멤버], 단일이면 5주체(외국인/기관/개인/연기금/프로그램) 비교(합계 없음).
+      const members = flowComboMembers(investor);
+      if (members) {
+        return [{key: investor, label: flowInvestorMeta[investor].label + " 합계"}]
+          .concat(members.map(m => ({key: m, label: flowInvestorMeta[m].label})));
+      }
+      return ["foreign", "institution", "individual", "pension", "program"].map(k => ({key: k, label: flowInvestorMeta[k].label}));
+    }
+    function activeFlowInvestor() {
+      const value = hukeState.flow?.investor || "foreign";
+      return flowInvestorMeta[value] ? value : "foreign";
+    }
+    function activeFlowBasis() {
+      return hukeState.flow?.basis === "amount" ? "amount" : "quantity";
     }
     function flowPeriodMetric(row, key = hukeState.flow.period) {
       return (row.periods && row.periods[key]) || {
         foreign: row.foreign,
+        program: row.program,
+        institution: row.institution,
+        individual: row.individual,
         trend: row.trend,
+        amounts: row.amounts,
+        amount_unit: row.amount_unit,
         ratio: row.ratio,
         streak: row.streak,
         recent_exit: false
       };
     }
+    function flowHasNumber(value) {
+      if (value === null || value === undefined || value === "") return false;
+      return Number.isFinite(Number(value));
+    }
+    function flowMetricQuantity(metric, investor = activeFlowInvestor()) {
+      const members = flowComboMembers(investor);
+      if (members) {  // 동반 수급: 멤버 수량 합산(하나라도 없으면 null).
+        let sum = 0;
+        for (const m of members) { const v = flowMetricQuantity(metric, m); if (v === null) return null; sum += v; }
+        return sum;
+      }
+      if (!metric || !flowHasNumber(metric[investor])) return null;
+      return Number(metric[investor]);
+    }
+    function flowMetricAmountEok(metric, row, investor = activeFlowInvestor()) {
+      const members = flowComboMembers(investor);
+      if (members) {  // 동반 수급: 멤버 금액(억) 합산(하나라도 없으면 null).
+        let sum = 0;
+        for (const m of members) { const v = flowMetricAmountEok(metric, row, m); if (v === null) return null; sum += v; }
+        return sum;
+      }
+      const amounts = metric?.amounts || {};
+      if (Object.prototype.hasOwnProperty.call(amounts, investor)) {
+        if (!flowHasNumber(amounts[investor])) return null;
+        const unit = metric?.amount_unit || row?.amount_unit || "million_krw";
+        return unit === "million_krw" ? Number(amounts[investor]) / 100 : Number(amounts[investor]) / 100000000;
+      }
+      const qty = flowMetricQuantity(metric, investor);
+      if (qty === null) return null;
+      const price = Number(row?.price);
+      if (!Number.isFinite(price) || price <= 0) return null;
+      return qty * price / 100000000;
+    }
+    function flowMetricBasisValue(metric, row, investor = activeFlowInvestor(), basis = activeFlowBasis()) {
+      return basis === "amount" ? flowMetricAmountEok(metric, row, investor) : flowMetricQuantity(metric, investor);
+    }
+    function flowFormatBasisValue(value, basis = activeFlowBasis()) {
+      if (value === null || value === undefined || value === "") return "-";
+      const n = Number(value);
+      if (!Number.isFinite(n)) return "-";
+      if (basis === "amount") {
+        return `${n > 0 ? "+" : ""}${n.toLocaleString("ko-KR", {maximumFractionDigits: 1})}억`;
+      }
+      return hukeFormatSigned(n);
+    }
+    function flowMetricRatio(metric, investor = activeFlowInvestor()) {
+      const members = flowComboMembers(investor);
+      if (members) {  // 동반 수급: 멤버 수급비율 합산(같은 거래대금 분모라 합이 곧 합산 비율).
+        let sum = 0, any = false;
+        for (const m of members) { const v = flowMetricRatio(metric, m); if (v !== null) { sum += v; any = true; } }
+        return any ? sum : null;
+      }
+      const ratios = metric?.ratios || {};
+      const value = ratios[investor] ?? metric?.[`${investor}_ratio`] ?? (investor === "foreign" ? metric?.ratio : null);
+      return flowHasNumber(value) ? Number(value) : null;
+    }
+    function flowMetricStreak(metric, investor = activeFlowInvestor()) {
+      const members = flowComboMembers(investor);
+      if (members) {  // 동반 연속일: 멤버 전원이 같은 방향이면 부호×min(연속일), 엇갈리면 0.
+        const vals = members.map(m => flowMetricStreak(metric, m));
+        if (vals.every(v => v > 0)) return Math.min(...vals.map(Math.abs));
+        if (vals.every(v => v < 0)) return -Math.min(...vals.map(Math.abs));
+        return 0;
+      }
+      const streaks = metric?.streaks || {};
+      const value = streaks[investor] ?? metric?.[`${investor}_streak`] ?? (investor === "foreign" ? metric?.streak : null);
+      return Number(value) || 0;
+    }
+    function flowMetricRecentExit(metric, investor = activeFlowInvestor()) {
+      const exits = metric?.recent_exits || {};
+      return Boolean(exits[investor] ?? metric?.[`${investor}_recent_exit`] ?? (investor === "foreign" ? metric?.recent_exit : false));
+    }
+    let _flowThemeRowsCache = {key: "", rows: []};
     function flowRowsRaw() {
       const flow = hukeState.payload?.flow || {};
-      if (Array.isArray(flow.rows)) return flow.rows;
-      return [...(flow.buy || []), ...(flow.sell || [])];
+      const base = Array.isArray(flow.rows) ? flow.rows : [...(flow.buy || []), ...(flow.sell || [])];
+      const theme = hukeState.flow?.theme;
+      if (!theme) return base;  // "전체" = 랭크스캔 수급 순위 그대로
+      // 테마 선택: 그 테마 세부 종목으로 행 구성. 랭크스캔에 이미 있으면 그 행(수급 로드됨) 재사용,
+      // 없는 멤버는 테마맵에서 채워넣고 maybeLoadFlowPeriods가 ka10059 수급을 지연 로드한다.
+      // 같은 렌더 사이클 안에서 동일 객체를 돌려줘야 오버레이(수급 지연 로드)가 유지된다 → 메모이즈.
+      const key = `${theme}|${base.length}|${flow.summary?.latest || ""}`;
+      if (_flowThemeRowsCache.key === key) return _flowThemeRowsCache.rows;
+      const byCode = new Map(base.map(r => [String(r.code || "").trim(), r]));
+      const members = (hukeState.payload?.theme_map?.theme_stocks?.[theme]) || [];
+      const rows = [];
+      const seen = new Set();
+      members.forEach(m => {
+        const code = String(m.code || "").trim();
+        if (!code || seen.has(code)) return;
+        seen.add(code);
+        rows.push(byCode.get(code) || {code, name: m.name || code, theme, subtheme: m.subtheme || "", price: m.price, pct: m.pct, change: 0});
+      });
+      _flowThemeRowsCache = {key, rows};
+      return rows;
+    }
+    let flowPeriodInFlight = false;
+    const flowPeriodCacheByCode = {};  // code -> {periods, price, pct, program:bool}
+    function applyFlowPeriodOverlay(rows) {
+      // 캐시된 ka10059 오버레이를 (새로고침으로 갈아끼워진) 행에도 매번 다시 입힌다.
+      (rows || []).forEach(row => {
+        const entry = flowPeriodCacheByCode[String(row.code || "").trim().toUpperCase()];
+        if (!entry) return;
+        if (entry.periods) mergeFlowPeriods(row, entry.periods);
+        if (Number.isFinite(Number(entry.price)) && Number(entry.price) > 0) row.price = Number(entry.price);
+        if (entry.pct !== null && entry.pct !== undefined && Number.isFinite(Number(entry.pct))) row.pct = Number(entry.pct);
+      });
+    }
+    function mergeFlowPeriods(row, fetchedPeriods) {
+      // ka10059 기반 진짜 기간값(외국인/기관/개인/연기금)으로 교체. 프로그램은 program=1로 받아왔을 때만 채워짐.
+      const orig = row.periods || {};
+      const merged = {};
+      Object.keys(fetchedPeriods).forEach(p => {
+        const f = Object.assign({}, fetchedPeriods[p]);
+        const o = orig[p] || {};
+        f.amounts = Object.assign({}, f.amounts || {});
+        f.ratios = Object.assign({}, f.ratios || {});
+        f.streaks = Object.assign({}, f.streaks || {});
+        // 프로그램 1D는 ka90013 미로딩 시 rank-scan 원본값으로 폴백.
+        if (p === "1d") {
+          if (f.program === null || f.program === undefined) f.program = o.program ?? row.program ?? null;
+          if (f.amounts.program === null || f.amounts.program === undefined) f.amounts.program = (o.amounts || {}).program ?? null;
+        }
+        merged[p] = f;
+      });
+      row.periods = merged;
+    }
+    async function maybeLoadFlowPeriods() {
+      if (hukeState.tab !== "flow" || flowPeriodInFlight) return;
+      const rows = flowRowsRaw();
+      const codes = [];
+      rows.forEach(row => {
+        const c = String(row.code || "").trim().toUpperCase();
+        // 6자리 숫자(일반주) + 영숫자 단축코드(ETF/ETN, 예: 0197X0) 모두 기간 데이터 조회.
+        if (/^[0-9A-Z]{6}$/.test(c) && !codes.includes(c)) codes.push(c);
+      });
+      if (!codes.length) return;
+      // 프로그램 투자자(또는 프로그램 포함 동시수급)를 볼 때만 ka90013까지 조회(비용 큼).
+      // 표에 프로그램 컬럼이 있으면(단일=항상, 콤보=프로그램 포함 시) ka90013까지 로드.
+      const needProgram = flowSupplyColumns().some(c => c.key === "program" || (flowComboMembers(c.key) || []).includes("program"));
+      // 표시기준(수량/금액)에 맞는 콜만 받아 속도 2배. 기준이 바뀌면 해당 종목만 재조회.
+      const basis = activeFlowBasis();
+      // 아직 캐시 안 된(또는 기준/프로그램 데이터가 바뀐) 종목만 조회한다.
+      const pending = codes.filter(c => {
+        const e = flowPeriodCacheByCode[c];
+        return !e || e.basis !== basis || (needProgram && !e.program);
+      }).slice(0, 40);
+      if (!pending.length) return;  // 전부 캐시됨 → applyFlowPeriodOverlay(렌더 시)로 충분
+      flowPeriodInFlight = true;
+      try {
+        // 상위(보이는) 종목부터 작은 청크로 받아 즉시 렌더 → 체감 속도 향상(전체를 한 번에 기다리지 않음).
+        const CHUNK = 8;
+        for (let i = 0; i < pending.length; i += CHUNK) {
+          const chunk = pending.slice(i, i + CHUNK);
+          const url = `/api/flow-periods?codes=${encodeURIComponent(chunk.join(","))}&basis=${encodeURIComponent(basis)}` + (needProgram ? "&program=1" : "");
+          const res = await fetch(url);
+          const data = await res.json();
+          if (res.ok && data && data.rows) {
+            chunk.forEach(c => {
+              const entry = data.rows[c];
+              if (entry) flowPeriodCacheByCode[c] = {periods: entry.periods, price: entry.price, pct: entry.pct, program: Boolean(data.program_loaded), basis};
+            });
+            applyFlowPeriodOverlay(flowRowsRaw());
+            if (hukeState.tab === "flow") renderFlowRows();
+          }
+        }
+      } catch (_) {
+      } finally {
+        flowPeriodInFlight = false;
+      }
+      // 한 패스(최대 40종목) 후에도 남은 종목이 있으면 이어서 로드(테마 전 종목 나열 등 대상이 많을 때).
+      if (hukeState.tab === "flow") setTimeout(maybeLoadFlowPeriods, 80);
     }
     function filteredFlowRows() {
       const state = hukeState.flow;
       const period = state.period || "20d";
       const side = state.side || hukeState.flowSide || "buy";
+      const investor = activeFlowInvestor();
+      const basis = activeFlowBasis();
       const text = String(state.search || "").trim().toLowerCase();
+      const comboMembers = flowComboMembers(investor);
       const rows = flowRowsRaw().filter(row => {
         const metric = flowPeriodMetric(row, period);
-        const qty = Number(metric.foreign) || 0;
-        if (side === "buy" && qty < 0) return false;
-        if (side === "sell" && qty >= 0) return false;
+        if (comboMembers) {
+          // 동시 수급: 멤버 전원이 같은 방향이어야 통과. 매수=전원 순매수(양매수), 매도=전원 순매도(양매도).
+          const vals = flowComboMemberBasisValues(metric, row, comboMembers, basis);
+          if (!vals) return false;
+          if (side === "buy" && !vals.every(v => v > 0)) return false;
+          if (side === "sell" && !vals.every(v => v < 0)) return false;
+          if (side === "all" && !(vals.every(v => v > 0) || vals.every(v => v < 0))) return false;
+        } else {
+          const value = flowMetricBasisValue(metric, row, investor, basis);
+          // 전체(all) 모드에선 아직 수급이 로드 안 된 종목도 표시(값 "-", 로드되면 채워짐) — 테마 전 종목 나열용.
+          if (value === null) return side === "all";
+          if (side === "buy" && value < 0) return false;
+          if (side === "sell" && value >= 0) return false;
+        }
         if (text) {
           const haystack = [row.name, row.code, row.theme, row.subtheme, row.badge].join(" ").toLowerCase();
           if (!haystack.includes(text)) return false;
@@ -6522,66 +10672,461 @@ HTML = r"""<!doctype html>
         return true;
       });
       const sort = state.sort || "streak";
+      const directional = (a, b, getter) => {
+        const va = Number(getter(a)) || 0;
+        const vb = Number(getter(b)) || 0;
+        if (side === "sell") return va - vb;
+        if (side === "buy") return vb - va;
+        return Math.abs(vb) - Math.abs(va);
+      };
       rows.sort((a, b) => {
         const ma = flowPeriodMetric(a, period);
         const mb = flowPeriodMetric(b, period);
-        if (sort === "ratio") return Math.abs(Number(mb.ratio) || 0) - Math.abs(Number(ma.ratio) || 0);
-        if (sort === "quantity") return Math.abs(Number(mb.foreign) || 0) - Math.abs(Number(ma.foreign) || 0);
-        if (sort === "trend") return Math.abs(Number(mb.trend) || 0) - Math.abs(Number(ma.trend) || 0);
-        return Math.abs(Number(mb.streak) || 0) - Math.abs(Number(ma.streak) || 0) || Math.abs(Number(mb.foreign) || 0) - Math.abs(Number(ma.foreign) || 0);
+        if (sort === "ratio") return directional(a, b, row => flowMetricRatio(flowPeriodMetric(row, period), investor));
+        if (sort === "quantity") return directional(a, b, row => flowMetricBasisValue(flowPeriodMetric(row, period), row, investor, basis));
+        const streakDiff = directional(a, b, row => flowMetricStreak(flowPeriodMetric(row, period), investor));
+        return streakDiff || directional(a, b, row => flowMetricBasisValue(flowPeriodMetric(row, period), row, investor, basis));
       });
       return rows;
     }
+    function populateFlowThemeMenu() {
+      // 테마 드롭다운 옵션 = "전체" + base 테마(sectors). 데이터 로드 후 1회 채운다.
+      const menu = document.querySelector('[data-flow-dropdown="theme"] .flow-dropdown-menu');
+      if (!menu) return;
+      const sectors = (hukeState.payload?.theme_map?.sectors || []).map(s => String(s.name || "")).filter(Boolean);
+      if (!sectors.length || menu.dataset.filled === String(sectors.length)) return;
+      menu.dataset.filled = String(sectors.length);
+      menu.innerHTML = [`<button class="huke-filter" type="button" data-flow-theme="">전체</button>`]
+        .concat(sectors.map(name => `<button class="huke-filter" type="button" data-flow-theme="${escapeHtml(name)}">${escapeHtml(name)}</button>`)).join("");
+    }
     function updateFlowControls() {
       const state = hukeState.flow;
+      populateFlowThemeMenu();
+      document.querySelectorAll("[data-flow-theme]").forEach(button => button.classList.toggle("is-active", (button.dataset.flowTheme || "") === (state.theme || "")));
       document.querySelectorAll("[data-flow-period]").forEach(button => button.classList.toggle("is-active", button.dataset.flowPeriod === state.period));
       document.querySelectorAll("[data-flow-side]").forEach(button => button.classList.toggle("is-active", button.dataset.flowSide === state.side));
       document.querySelectorAll("[data-flow-sort]").forEach(button => button.classList.toggle("is-active", button.dataset.flowSort === state.sort));
+      // 값 정렬(quantity) 옵션 라벨은 표시기준을 그대로 따라간다 → 금액순/수량순. 표시기준과 헷갈리지 않게.
+      document.querySelectorAll('[data-flow-sort="quantity"]').forEach(button => {
+        button.textContent = activeFlowBasis() === "amount" ? "금액순" : "수량순";
+      });
+      document.querySelectorAll("[data-flow-investor]").forEach(button => button.classList.toggle("is-active", button.dataset.flowInvestor === activeFlowInvestor()));
+      document.querySelectorAll("[data-flow-basis]").forEach(button => button.classList.toggle("is-active", button.dataset.flowBasis === activeFlowBasis()));
+      document.querySelectorAll("[data-flow-products-toggle]").forEach(button => {
+        const on = Boolean(state.includeProducts);
+        button.classList.toggle("is-active", on);
+        button.setAttribute("aria-pressed", on ? "true" : "false");
+        button.textContent = on ? "ETF 포함 ✓" : "ETF 포함";
+      });
       if ($("flowSearch") && $("flowSearch").value !== state.search) $("flowSearch").value = state.search || "";
+      updateFlowDropdownLabels();
+    }
+    function updateFlowDropdownLabels() {
+      document.querySelectorAll(".flow-dropdown").forEach(dropdown => {
+        const trigger = dropdown.querySelector(".flow-dropdown-trigger");
+        const active = dropdown.querySelector(".flow-dropdown-menu .huke-filter.is-active") || dropdown.querySelector(".flow-dropdown-menu .huke-filter");
+        if (trigger && active) trigger.textContent = active.textContent;
+      });
     }
     function renderFlowRows() {
       const data = hukeState.payload || {};
       const flow = data.flow || {};
       const state = hukeState.flow;
       updateFlowControls();
+      applyFlowPeriodOverlay(flowRowsRaw());  // 새로고침으로 갈린 base 행에 캐시된 ka10059 오버레이 재적용
+      maybeLoadFlowPeriods();
       const rows = filteredFlowRows();
       const period = state.period || "20d";
-      const sideLabel = state.side === "sell" ? "순매도" : state.side === "all" ? "전체" : "순매수";
-      const sortLabel = state.sort === "ratio" ? "비율" : state.sort === "quantity" ? "수량" : state.sort === "trend" ? "추세" : "연속";
-      $("flowBadge").textContent = `${period.toUpperCase()} ${sideLabel} · ${sortLabel}`;
-      $("flowCacheLabel").textContent = `기준 ${escapeHtml((flow.summary || {}).latest || "-")} · ${hukeFormatNumber(flowRowsRaw().length)}종목`;
-      $("flowNote").textContent = `${period.toUpperCase()} 기준 ${hukeFormatNumber(flowRowsRaw().length)}종목 중 ${hukeFormatNumber(rows.length)}건 표시. 필터 변경은 서버 재조회 없이 즉시 적용됩니다.`;
+      const investor = activeFlowInvestor();
+      const basis = activeFlowBasis();
+      const investorLabel = flowInvestorMeta[investor].label;
+      const sideLabel = flowComboMembers(investor)
+        ? (state.side === "sell" ? "양매도" : state.side === "all" ? "동반" : "양매수")
+        : (state.side === "sell" ? "순매도" : state.side === "all" ? "전체" : "순매수");
+      // 값(quantity) 정렬은 표시값을 그대로 따르므로 칩에 따로 안 적는다. 다른 축(연속일/비율/흐름)일 때만 "· OO순" 추가.
+      const sortExtra = state.sort === "ratio" ? " · 수급비율순" : state.sort === "streak" ? " · 연속일순" : "";
+      $("flowBadge").textContent = `${period.toUpperCase()} ${investorLabel} ${sideLabel} · ${basis === "amount" ? "금액(억)" : "수량(주)"}${sortExtra}`;
+      $("flowRankTitle").textContent = state.theme ? `${investorLabel} 수급 · ${state.theme}` : `${investorLabel} 수급 순위`;
+      // 수급 컬럼을 선택 투자자에 맞춰 동적 재구성(단일=1개, 콤보=합계+각 멤버).
+      const supplyCols = flowSupplyColumns(investor);
+      // 헤더는 주체명만(외국인/기관/…). 금액/수량 구분은 상단 배지·거래대금 열로 충분해 접미사 생략.
+      if ($("flowHeadRow")) $("flowHeadRow").innerHTML =
+        `<th>순위</th><th>종목</th><th>현재가</th><th>등락률</th>`
+        + supplyCols.map(c => `<th>${escapeHtml(c.label)}</th>`).join("")
+        + `<th>거래대금</th><th>거래량</th><th>전일 거래량</th><th>수급 비율</th><th>연속일</th>`;
+      $("flowCacheLabel").textContent = state.theme
+        ? `${escapeHtml(state.theme)} 세부 종목 · ${hukeFormatNumber(flowRowsRaw().length)}종목`
+        : `데이터 기준 ${escapeHtml((flow.summary || {}).latest || "-")} · ${hukeFormatNumber(flowRowsRaw().length)}종목`;
+      $("flowNote").textContent = "";
       $("flowRankRows").innerHTML = rows.length ? rows.map((row, idx) => {
         const metric = flowPeriodMetric(row, period);
-        const qty = Number(metric.foreign) || 0;
-        const trend = Number(metric.trend) || 0;
-        const ratio = Number(metric.ratio);
-        const streak = Number(metric.streak) || 0;
+        const qty = flowMetricQuantity(metric, investor);
+        const ratio = flowMetricRatio(metric, investor);
+        const streak = flowMetricStreak(metric, investor);
+        const volume = metric && flowHasNumber(metric.volume) ? Number(metric.volume) : null;
+        const prevVolume = metric && flowHasNumber(metric.prev_volume) ? Number(metric.prev_volume) : null;
+        const tradeValue = metric && flowHasNumber(metric.trade_value) ? Number(metric.trade_value) : null;  // 백만원 → 억 = /100
         const up = Number(row.pct) >= 0;
         const priceValue = Number(row.price);
         const priceText = Number.isFinite(priceValue) && priceValue > 0 ? `${hukeFormatNumber(priceValue)}원` : "현재가 확인";
-        const changeValue = Number(row.change);
-        const changeText = Number.isFinite(changeValue) && Number.isFinite(priceValue) && priceValue > 0 ? hukeFormatSigned(changeValue, "원") : "-";
-        const streakText = `${streak >= 0 ? "매수" : "매도"} ${Math.abs(streak)}일`;
-        const tag = metric.recent_exit ? "최근 이탈" : (row.badge || (qty >= 0 ? "순매수" : "순매도"));
+        const isCombo = Boolean(flowComboMembers(investor));
+        const streakText = streak ? (isCombo ? `동반 ${Math.abs(streak)}일` : `${streak >= 0 ? "매수" : "매도"} ${Math.abs(streak)}일`) : "-";
+        // 수급 셀도 헤더와 같은 동적 컬럼(합계+각 멤버 또는 단일).
+        const supplyTds = supplyCols.map(c => {
+          const v = flowMetricBasisValue(metric, row, c.key, basis);
+          const cls = v === null ? "" : v >= 0 ? "huke-up" : "huke-down";
+          return `<td class="${cls}">${flowFormatBasisValue(v, basis)}</td>`;
+        }).join("");
+        const ratioClass = qty === null ? "" : qty >= 0 ? "huke-up" : "huke-down";
+        const streakClass = streak === 0 ? "" : streak >= 0 ? "huke-up" : "huke-down";
         return `<tr data-stock-code="${escapeHtml(row.code)}" data-stock-name="${escapeHtml(row.name)}">
           <td>${idx + 1}</td>
-          <td><span class="huke-stock-name">${escapeHtml(row.name)}</span><span class="huke-code">${escapeHtml(row.code)} · ${escapeHtml(row.theme || "")}${row.subtheme ? ` · ${escapeHtml(row.subtheme)}` : ""}</span><span class="flow-badge">${escapeHtml(tag)}</span></td>
+          <td><span class="huke-stock-name">${escapeHtml(row.name)}</span><span class="huke-code">${escapeHtml(row.theme || "")}${row.subtheme ? ` · ${escapeHtml(row.subtheme)}` : ""}</span></td>
           <td>${priceText}</td>
-          <td class="${up ? "huke-up" : "huke-down"}">${changeText}</td>
           <td class="${up ? "huke-up" : "huke-down"}">${hukeFormatPct(row.pct)}</td>
-          <td class="${qty >= 0 ? "huke-up" : "huke-down"}">${hukeFormatSigned(qty)}</td>
-          <td class="${trend >= 0 ? "huke-up" : "huke-down"}">${hukeFormatSigned(trend)}</td>
-          <td class="${qty >= 0 ? "huke-up" : "huke-down"}">${Number.isFinite(ratio) ? `${ratio > 0 ? "+" : ""}${ratio.toFixed(2)}%` : "-"}</td>
-          <td class="${streak >= 0 ? "huke-up" : "huke-down"}">${escapeHtml(streakText)}</td>
+          ${supplyTds}
+          <td>${tradeValue === null ? "-" : `${Math.round(tradeValue / 100).toLocaleString("ko-KR")}억`}</td>
+          <td>${volume === null ? "-" : hukeFormatNumber(volume)}</td>
+          <td>${prevVolume === null ? "-" : hukeFormatNumber(prevVolume)}</td>
+          <td class="${ratioClass}">${Number.isFinite(ratio) ? `${ratio > 0 ? "+" : ""}${ratio.toFixed(2)}%` : "-"}</td>
+          <td class="${streakClass}">${escapeHtml(streakText)}</td>
         </tr>`;
-      }).join("") : `<tr><td colspan="9" class="empty-note">조건에 맞는 수급 랭킹 데이터가 없습니다.</td></tr>`;
-      const allRows = flowRowsRaw();
-      const totalQty = rows.reduce((sum, row) => sum + (Number(flowPeriodMetric(row, period).foreign) || 0), 0);
-      $("flowDisplayed").textContent = hukeFormatNumber(rows.length);
-      $("flowForeignTotal").textContent = hukeFormatSigned(totalQty);
-      $("flowBreaks").textContent = hukeFormatNumber(allRows.filter(row => flowPeriodMetric(row, period).recent_exit).length);
-      $("flowCoverage").textContent = (flow.summary && flow.summary.coverage) || `${hukeFormatNumber(allRows.length)} / ${hukeFormatNumber(allRows.length)}`;
+      }).join("") : `<tr><td colspan="${9 + supplyCols.length}" class="empty-note">조건에 맞는 수급 데이터가 없습니다.</td></tr>`;
+      insertFlowChartRow();  // 재렌더로 지워진 인라인 차트 행 복원(chartCode 유지 시)
+    }
+    // 오른쪽 상세 패널: 순위에서 종목 클릭 → 최근 2주(10영업일) 일별 5주체 수급.
+    const flowDetailCache = {};  // `${code}:${basis}` → /api/flow-daily 응답(표시기준 전환 시 재조회 없이 재활용)
+    function flowDetailDate(ymd) {
+      const s = String(ymd || "").replace(/\D/g, "");
+      return s.length === 8 ? `${s.slice(4, 6)}/${s.slice(6, 8)}` : (ymd || "-");
+    }
+    function flowDetailCell(value, basis) {
+      // 좁은 패널용 콤팩트 표기(단위는 부제에 명시). amount=백만원→억(정수), quantity=주(1만↑는 '만' 축약).
+      if (value === null || value === undefined) return {text: "-", cls: ""};
+      const v = basis === "amount" ? Number(value) / 100 : Number(value);
+      if (!Number.isFinite(v)) return {text: "-", cls: ""};
+      const cls = v > 0 ? "huke-up" : v < 0 ? "huke-down" : "";
+      const sign = v > 0 ? "+" : v < 0 ? "-" : "";
+      const a = Math.abs(v);
+      const text = (basis === "quantity" && a >= 10000)
+        ? `${sign}${Math.round(a / 10000).toLocaleString("ko-KR")}만`
+        : `${sign}${Math.round(a).toLocaleString("ko-KR")}`;
+      return {text, cls};
+    }
+    function renderFlowDetail(data, name) {
+      const basis = data.basis || activeFlowBasis();
+      const unitTxt = basis === "amount" ? "금액(억)" : "수량(주)";
+      $("flowDetailName").textContent = name || hukeState.flow.detailName || data.code;
+      $("flowDetailSub").textContent = `${escapeHtml(data.code)} · 최근 2주 일별 수급 · ${unitTxt}`;
+      const rows = data.rows || [];
+      if (!rows.length) { $("flowDetailBody").innerHTML = `<p class="flow-detail-empty">표시할 일별 수급이 없습니다.</p>`; return; }
+      const body = rows.map(r => {
+        const cells = ["foreign", "institution", "pension", "program"].map(k => {
+          const f = flowDetailCell(r[k], basis);
+          return `<td class="${f.cls}">${f.text}</td>`;
+        }).join("");
+        return `<tr><td>${flowDetailDate(r.date)}</td>${cells}</tr>`;
+      }).join("");
+      $("flowDetailBody").innerHTML = `<table class="flow-detail-table"><thead><tr>`
+        + `<th>날짜</th><th>외국인</th><th>기관</th><th>연기금</th><th>프로그램</th>`
+        + `</tr></thead><tbody>${body}</tbody></table>`;
+    }
+    async function loadFlowDetail(code, name) {
+      if (!code) return;
+      const state = hukeState.flow;
+      state.detailCode = code;
+      state.detailName = name || code;
+      const panel = $("flowDetailPanel");
+      if (panel) panel.classList.add("is-open");
+      const basis = activeFlowBasis();
+      $("flowDetailName").textContent = name || code;
+      $("flowDetailSub").textContent = `${escapeHtml(code)} · 최근 2주 일별 수급`;
+      const cacheKey = `${code}:${basis}`;
+      if (flowDetailCache[cacheKey]) { renderFlowDetail(flowDetailCache[cacheKey], name); return; }
+      $("flowDetailBody").innerHTML = `<p class="flow-detail-empty">불러오는 중…</p>`;
+      try {
+        const res = await fetch(`/api/flow-daily?code=${encodeURIComponent(code)}&days=10&basis=${encodeURIComponent(basis)}`);
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || "조회 실패");
+        flowDetailCache[cacheKey] = data;
+        if (state.detailCode === code && activeFlowBasis() === basis) renderFlowDetail(data, name);  // 마지막 선택만 반영(레이스 방지)
+      } catch (err) {
+        if (state.detailCode === code) $("flowDetailBody").innerHTML = `<p class="flow-detail-empty">수급을 불러오지 못했습니다.<br>${escapeHtml(String((err && err.message) || err))}</p>`;
+      }
+    }
+    function refreshFlowDetailIfOpen() {
+      const state = hukeState.flow;
+      if (state.detailCode) loadFlowDetail(state.detailCode, state.detailName);
+    }
+    // 인라인 종목 차트: 순위에서 클릭한 행 바로 아래에 홈 차트급 기능(기간/MA/볼린저/레전드)으로 삽입(같은 행 재클릭 = 접기).
+    const flowChartCache = {};  // `${code}:${period}` → 원본 candles
+    const flowInlineOpts = {period: "daily", ma: {ma5: true, ma20: true, ma60: true, ma120: true}, bollinger: false};
+    const FLOW_INLINE_MA = [["ma5", "MA5", "#f59e0b"], ["ma20", "MA20", "#22c55e"], ["ma60", "MA60", "#38bdf8"], ["ma120", "MA120", "#a78bfa"]];
+    const FLOW_INLINE_PERIODS = [["minute", "분"], ["daily", "일"], ["weekly", "주"], ["monthly", "월"]];
+    const FLOW_INLINE_VISIBLE = {minute: 120, daily: 120, weekly: 80, monthly: 60};
+    let flowInlineLwc = null;   // {chart, code} — 재생성/제거 전 dispose용
+    function disposeFlowInlineChart() {
+      if (flowInlineLwc && flowInlineLwc.chart) { try { flowInlineLwc.chart.remove(); } catch (err) {} }
+      flowInlineLwc = null;
+      document.querySelectorAll("#flowRankRows .flow-chart-row").forEach(row => row.remove());
+    }
+    function flowInlineTime(t, minute) {
+      const s = String(t || "");
+      if (!minute) return s.length >= 8 ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}` : s;
+      // 분봉 'YYYYMMDDHHMMSS'(KST) → UNIX 초(LWC intraday 형식)
+      return Math.floor(Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8), +s.slice(8, 10), +s.slice(10, 12), +s.slice(12, 14) || 0) / 1000) - 9 * 3600;
+    }
+    function insertFlowChartRow() {
+      disposeFlowInlineChart();
+      const code = hukeState.flow.chartCode;
+      if (!code) return;
+      const anchor = document.querySelector(`#flowRankRows tr[data-stock-code="${code}"]`);
+      if (!anchor) return;  // 필터/정렬로 행이 사라지면 다시 나타날 때 재삽입됨(renderFlowRows 말미 호출)
+      const tr = document.createElement("tr");
+      tr.className = "flow-chart-row";
+      const periodBtns = FLOW_INLINE_PERIODS.map(([v, label]) =>
+        `<button class="huke-filter${flowInlineOpts.period === v ? " is-active" : ""}" type="button" data-inline-period="${v}">${label}</button>`).join("");
+      const maBtns = FLOW_INLINE_MA.map(([key, label, color]) =>
+        `<button class="huke-filter${flowInlineOpts.ma[key] ? " is-active" : ""}" type="button" data-inline-ma="${key}" style="--ma-color:${color}">${label}</button>`).join("");
+      const bbBtn = `<button class="huke-filter${flowInlineOpts.bollinger ? " is-active" : ""}" type="button" data-inline-bb>BB(20,2)</button>`;
+      tr.innerHTML = `<td colspan="${9 + flowSupplyColumns().length}"><div class="flow-inline-wrap">
+        <div class="flow-inline-toolbar">
+          <div class="flow-inline-group">${periodBtns}</div>
+          <div class="flow-inline-group">${maBtns}${bbBtn}</div>
+          <span class="flow-inline-legend">-</span>
+        </div>
+        <div class="flow-inline-chart"><p class="flow-detail-empty">차트 불러오는 중…</p></div>
+      </div></td>`;
+      anchor.after(tr);
+      // 툴바: 기간/MA/볼린저 토글 → 옵션 갱신 후 행 재구성(캐시 히트 시 즉시 리렌더)
+      tr.querySelector(".flow-inline-toolbar").addEventListener("click", event => {
+        const pBtn = event.target.closest("[data-inline-period]");
+        const maBtn = event.target.closest("[data-inline-ma]");
+        const bb = event.target.closest("[data-inline-bb]");
+        if (pBtn) flowInlineOpts.period = pBtn.dataset.inlinePeriod;
+        else if (maBtn) flowInlineOpts.ma[maBtn.dataset.inlineMa] = !flowInlineOpts.ma[maBtn.dataset.inlineMa];
+        else if (bb) flowInlineOpts.bollinger = !flowInlineOpts.bollinger;
+        else return;
+        insertFlowChartRow();
+      });
+      const box = tr.querySelector(".flow-inline-chart");
+      const legendEl = tr.querySelector(".flow-inline-legend");
+      const period = flowInlineOpts.period;
+      const cacheKey = `${code}:${period}`;
+      if (flowChartCache[cacheKey]) { renderFlowInlineChart(box, legendEl, code, flowChartCache[cacheKey]); return; }
+      fetch(`/api/chart?symbol=${encodeURIComponent(code)}&period=${encodeURIComponent(period)}&daily_scope=1&minute_scope=5&visible_count=${FLOW_INLINE_VISIBLE[period] || 120}&ts=${Date.now()}`)
+        .then(res => res.json())
+        .then(data => {
+          const candles = ((((data || {}).chart || {}).periods || {})[period] || {}).candles || [];
+          if (!candles.length) throw new Error("차트 데이터 없음");
+          flowChartCache[cacheKey] = candles;
+          if (hukeState.flow.chartCode === code && flowInlineOpts.period === period && box.isConnected) renderFlowInlineChart(box, legendEl, code, candles);
+        })
+        .catch(err => { if (box.isConnected) box.innerHTML = `<p class="flow-detail-empty">차트를 불러오지 못했습니다. ${escapeHtml(String((err && err.message) || err))}</p>`; });
+    }
+    function flowInlineBollinger(rows) {
+      // 볼린저밴드(20, 2σ) — 홈 차트와 동일 스펙. 종가 기준 클라이언트 계산.
+      const upper = [], mid = [], lower = [];
+      for (let i = 19; i < rows.length; i++) {
+        const win = rows.slice(i - 19, i + 1);
+        const mean = win.reduce((sum, r) => sum + r.close, 0) / 20;
+        const sd = Math.sqrt(win.reduce((sum, r) => sum + (r.close - mean) * (r.close - mean), 0) / 20);
+        upper.push({time: rows[i].time, value: mean + 2 * sd});
+        mid.push({time: rows[i].time, value: mean});
+        lower.push({time: rows[i].time, value: mean - 2 * sd});
+      }
+      return {upper, mid, lower};
+    }
+    function renderFlowInlineChart(box, legendEl, code, candles) {
+      if (!(window.LightweightCharts && LightweightCharts.createChart)) { box.innerHTML = `<p class="flow-detail-empty">차트 엔진을 불러오지 못했습니다.</p>`; return; }
+      box.innerHTML = "";
+      const minute = flowInlineOpts.period === "minute";
+      const chart = LightweightCharts.createChart(box, {
+        width: box.clientWidth || 800, height: 340,
+        layout: {background: {type: "solid", color: "transparent"}, textColor: "#9aa6b3", fontSize: 11},
+        grid: {vertLines: {color: "rgba(148,163,184,.08)"}, horzLines: {color: "rgba(148,163,184,.08)"}},
+        rightPriceScale: {borderColor: "rgba(148,163,184,.22)", scaleMargins: {top: 0.08, bottom: 0.24}},
+        timeScale: {borderColor: "rgba(148,163,184,.22)", rightOffset: 3, fixLeftEdge: true, fixRightEdge: true, timeVisible: minute, secondsVisible: false},
+        crosshair: {mode: 0}
+      });
+      const candleSeries = chart.addCandlestickSeries({upColor: "#ef4444", downColor: "#3b82f6", borderUpColor: "#ef4444", borderDownColor: "#3b82f6", wickUpColor: "#ef4444", wickDownColor: "#3b82f6"});
+      const volSeries = chart.addHistogramSeries({priceScaleId: "", priceFormat: {type: "volume"}});
+      chart.priceScale("").applyOptions({scaleMargins: {top: 0.82, bottom: 0}});
+      const rows = candles.map(c => {
+        const row = {
+          time: flowInlineTime(c.time, minute),
+          open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close),
+          volume: Number(c.volume) || 0, label: c.label || String(c.time || "")
+        };
+        FLOW_INLINE_MA.forEach(([key]) => { row[key] = Number(c[key]); });
+        return row;
+      }).filter(r => Number.isFinite(r.open) && Number.isFinite(r.close));
+      candleSeries.setData(rows.map(r => ({time: r.time, open: r.open, high: r.high, low: r.low, close: r.close})));
+      volSeries.setData(rows.map(r => ({time: r.time, value: r.volume, color: r.close >= r.open ? "rgba(239,68,68,.45)" : "rgba(59,130,246,.45)"})));
+      FLOW_INLINE_MA.forEach(([key, label, color]) => {
+        if (!flowInlineOpts.ma[key]) return;
+        const data = rows.filter(r => Number.isFinite(r[key])).map(r => ({time: r.time, value: r[key]}));
+        if (data.length) chart.addLineSeries({color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false}).setData(data);
+      });
+      if (flowInlineOpts.bollinger && rows.length >= 20) {
+        const bb = flowInlineBollinger(rows);
+        chart.addLineSeries({color: "#38bdf8", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false}).setData(bb.upper);
+        chart.addLineSeries({color: "rgba(148,163,184,.7)", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false}).setData(bb.mid);
+        chart.addLineSeries({color: "#38bdf8", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false}).setData(bb.lower);
+      }
+      // 크로스헤어 레전드: 날짜 · 시/고/저/종 · 등락% · 거래량 (기본 = 마지막 봉)
+      const byTime = new Map(rows.map((r, i) => [typeof r.time === "object" ? JSON.stringify(r.time) : String(r.time), i]));
+      const legendText = idx => {
+        const r = rows[idx];
+        if (!r) return "-";
+        const prev = rows[idx - 1];
+        const pct = prev && prev.close ? (r.close - prev.close) / prev.close * 100 : null;
+        const pctTxt = pct === null ? "" : ` (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)`;
+        return `${r.label}  시 ${hukeFormatNumber(r.open)}  고 ${hukeFormatNumber(r.high)}  저 ${hukeFormatNumber(r.low)}  종 ${hukeFormatNumber(r.close)}${pctTxt}  거래량 ${hukeFormatNumber(r.volume)}`;
+      };
+      if (legendEl) {
+        legendEl.textContent = legendText(rows.length - 1);
+        chart.subscribeCrosshairMove(param => {
+          if (!param || !param.time) { legendEl.textContent = legendText(rows.length - 1); return; }
+          const idx = byTime.get(typeof param.time === "object" ? JSON.stringify(param.time) : String(param.time));
+          if (idx !== undefined) legendEl.textContent = legendText(idx);
+        });
+      }
+      const n = Math.min(FLOW_INLINE_VISIBLE[flowInlineOpts.period] || 120, rows.length);
+      chart.timeScale().setVisibleLogicalRange({from: rows.length - n - 0.5, to: rows.length - 0.5});
+      flowInlineLwc = {chart, code};
+    }
+    function industryFlowDateForInput(value) {
+      const digits = String(value || "").replace(/\D/g, "");
+      return digits.length === 8 ? `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}` : "";
+    }
+    function industryFlowDateFromInput(value) {
+      return String(value || "").replace(/\D/g, "").slice(0, 8);
+    }
+    function industryFlowCompactDate(value) {
+      const digits = String(value || "").replace(/\D/g, "");
+      return digits.length === 8 ? `${digits.slice(4, 6)}/${digits.slice(6, 8)}` : "-";
+    }
+    function updateIndustryFlowControls() {
+      const state = hukeState.industryFlow;
+      document.querySelectorAll("[data-industry-market]").forEach(button => {
+        button.classList.toggle("is-active", button.dataset.industryMarket === state.market);
+      });
+      document.querySelectorAll("[data-industry-unit]").forEach(button => {
+        button.classList.toggle("is-active", button.dataset.industryUnit === state.unit);
+      });
+      document.querySelectorAll("[data-industry-exchange]").forEach(button => {
+        button.classList.toggle("is-active", button.dataset.industryExchange === state.exchange);
+      });
+      document.querySelectorAll("[data-industry-period]").forEach(button => {
+        button.classList.toggle("is-active", button.dataset.industryPeriod === state.period);
+      });
+      if ($("industryFlowStart")) $("industryFlowStart").value = industryFlowDateForInput(state.start);
+      if ($("industryFlowEnd")) $("industryFlowEnd").value = industryFlowDateForInput(state.end);
+    }
+    function industryFlowSignedClass(value) {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n === 0) return "";
+      return n > 0 ? "huke-up" : "huke-down";
+    }
+    function industryFlowValueText(value, unit = hukeState.industryFlow.unit) {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return "-";
+      if (unit === "qty") {
+        return `${n > 0 ? "+" : ""}${Math.round(n).toLocaleString("ko-KR")}천주`;
+      }
+      // ka10051 금액은 이미 '억' 단위(키움 HTS [0797] 금액(억) 기준). 추가 환산 없이 그대로 표시.
+      return `${n > 0 ? "+" : ""}${Math.round(n).toLocaleString("ko-KR")}억`;
+    }
+    function industryFlowRows(payload = hukeState.industryFlow.payload) {
+      const text = String(hukeState.industryFlow.search || "").trim().toLowerCase();
+      const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+      if (!text) return rows;
+      return rows.filter(row => [row.name, row.code, row.market].some(value => String(value || "").toLowerCase().includes(text)));
+    }
+    function renderIndustryFlow(payload = hukeState.industryFlow.payload) {
+      updateIndustryFlowControls();
+      const state = hukeState.industryFlow;
+      const columns = Array.isArray(payload?.columns) ? payload.columns : [];
+      const rows = industryFlowRows(payload);
+      const unitLabel = payload?.unit_label || (state.unit === "qty" ? "수량(천주)" : "금액(억원)");
+      $("industryFlowUnitBadge").textContent = state.unit === "qty" ? "수량(천주)" : "금액(억원)";
+      const start = payload?.start_date || state.start || "";
+      const end = payload?.end_date || state.end || "";
+      if (start) state.start = start;
+      if (end) state.end = end;
+      const dateText = start && end && start !== end ? `${industryFlowCompactDate(start)}~${industryFlowCompactDate(end)}` : industryFlowCompactDate(end || start);
+      const warnings = Array.isArray(payload?.warnings) ? payload.warnings.filter(Boolean) : [];
+      const statusText = state.loading
+        ? "조회 중"
+        : payload?.status === "empty"
+          ? "데이터 없음"
+          : `${escapeHtml(payload?.market_label || "KOSPI")} · ${escapeHtml(payload?.exchange_label || "통합")} · ${escapeHtml(dateText)} · ${hukeFormatNumber(payload?.business_days || 0)}영업일`;
+      $("industryFlowMeta").textContent = warnings.length ? `${statusText} · ${warnings[0]}` : statusText;
+      const totals = payload?.summary?.totals || {};
+      $("industryFlowSummaryPersonal").textContent = `개인 ${industryFlowValueText(totals.individual, state.unit)}`;
+      $("industryFlowSummaryForeign").textContent = `외국인 ${industryFlowValueText(totals.foreign, state.unit)}`;
+      $("industryFlowSummaryInstitution").textContent = `기관계 ${industryFlowValueText(totals.institution_total, state.unit)}`;
+      $("industryFlowSummaryRows").textContent = `${hukeFormatNumber(rows.length)}개 업종`;
+      $("industryFlowHead").innerHTML = `<tr><th>업종명</th><th>시장</th>${columns.map(col => `<th>${escapeHtml(col.label)}</th>`).join("")}</tr>`;
+      if (state.loading && !payload) {
+        $("industryFlowRows").innerHTML = `<tr><td colspan="${Math.max(3, columns.length + 2)}" class="empty-note">업종 수급 조회 중입니다.</td></tr>`;
+        return;
+      }
+      if (!rows.length) {
+        $("industryFlowRows").innerHTML = `<tr><td colspan="${Math.max(3, columns.length + 2)}" class="empty-note">조건에 맞는 업종 수급 데이터가 없습니다.</td></tr>`;
+        return;
+      }
+      $("industryFlowRows").innerHTML = rows.map(row => {
+        const values = row.values || {};
+        return `<tr>
+          <td><span class="industry-flow-name">${escapeHtml(row.name || "-")}</span><span class="industry-flow-code">${escapeHtml(row.code || "")}${row.days ? ` · ${hukeFormatNumber(row.days)}일 누적` : ""}</span></td>
+          <td>${escapeHtml(row.market || "-")}</td>
+          ${columns.map(col => {
+            const value = values[col.key];
+            return `<td class="${industryFlowSignedClass(value)}">${industryFlowValueText(value, state.unit)}</td>`;
+          }).join("")}
+        </tr>`;
+      }).join("");
+    }
+    async function loadIndustryFlow(options = {}) {
+      const state = hukeState.industryFlow;
+      if (state.loading && !options.forceFresh) return;
+      state.loading = true;
+      renderIndustryFlow(state.payload);
+      try {
+        const params = new URLSearchParams({
+          market: state.market || "kospi",
+          unit: state.unit || "amount",
+          exchange: state.exchange || "unified",
+          period: state.period || "1d",
+          ts: String(Date.now())
+        });
+        const start = industryFlowDateFromInput($("industryFlowStart")?.value) || state.start || "";
+        const end = industryFlowDateFromInput($("industryFlowEnd")?.value) || state.end || "";
+        if (start) params.set("start", start);
+        if (end) params.set("end", end);
+        if (options.forceFresh) params.set("refresh", "1");
+        const res = await fetch(`/api/industry-flow?${params.toString()}`);
+        const payload = await res.json();
+        if (!res.ok || payload.error) throw new Error(payload.error || "업종 수급 조회 실패");
+        state.payload = payload;
+        state.start = payload.start_date || start;
+        state.end = payload.end_date || end;
+      } catch (err) {
+        console.warn("industry flow failed", err);
+        state.payload = {
+          status: "empty",
+          columns: state.payload?.columns || [],
+          rows: [],
+          summary: {totals: {}},
+          warnings: [err.message || String(err)],
+          unit_label: state.unit === "qty" ? "수량(천주)" : "금액(억원)"
+        };
+      } finally {
+        state.loading = false;
+        renderIndustryFlow(state.payload);
+      }
     }
     function discoveryMovingAverage(values, size) {
       return values.map((value, idx) => {
@@ -6603,6 +11148,9 @@ HTML = r"""<!doctype html>
         if (state.preset === "breakout" && !["first_up", "two_up", "trend"].includes(String(row.signal || ""))) return false;
         if (state.preset === "pullback" && !(String(row.signal || "") === "pullback" || Number(row.pct) < 0)) return false;
         if (state.preset === "rs" && Number(row.score) < 80) return false;
+        // 추세: 추세정렬(점수 양호) + 상승 흐름. 보유 건강도: 수급 강해 보유진단 대상(hold 모드).
+        if (state.preset === "trend" && !(Number(row.score) >= 70 && Number(row.streak) > 0)) return false;
+        if (state.preset === "holding" && !modes.includes("hold")) return false;
         if (text && ![row.name, row.code, row.theme, row.market].some(value => String(value || "").toLowerCase().includes(text))) return false;
         return true;
       });
@@ -6646,7 +11194,45 @@ HTML = r"""<!doctype html>
       }
       return grouped;
     }
-    function drawHukePreviewChart(row, canvasId = "hukePreviewChart", rangeValue = hukeState.discovery.range, candlePeriod = "daily") {
+    function previewVisibleBars(rangeValue, candlePeriod = "daily", visibleValue = "") {
+      const normalized = String(visibleValue || "").toLowerCase();
+      if (normalized === "all") return 10000;
+      const requested = Number(normalized);
+      if (Number.isFinite(requested) && requested > 0) return Math.round(requested);
+      return chartRangeBars(rangeValue, candlePeriod);
+    }
+    function previewMaWindows(settings = null) {
+      if (!settings) return [20, 60, 120];
+      return maWindows.filter(windowSize => settings[`ma${windowSize}`]);
+    }
+    function setPreviewEmpty(emptyId, text = "", visible = false) {
+      if (!emptyId) return;
+      const empty = $(emptyId);
+      if (!empty) return;
+      empty.textContent = text || "";
+      empty.classList.toggle("hidden", !visible);
+    }
+    function updatePreviewLegend(legendId, maItems) {
+      if (!legendId) return;
+      const legend = $(legendId);
+      if (!legend) return;
+      legend.innerHTML = maItems.length ? maItems.map(windowSize => `<span class="legend-pill" style="color:${escapeHtml(maColor(windowSize))}">MA${windowSize}</span>`).join("") : "";
+    }
+    function updatePreviewVolumeResizeHandle(handleId, state, settings) {
+      if (!handleId) return;
+      const handle = $(handleId);
+      if (!handle) return;
+      const visible = Boolean(state && settings?.volume !== false && Number.isFinite(state.volumeSeparatorY));
+      handle.classList.toggle("is-visible", visible);
+      if (!visible) return;
+      handle.style.left = `${state.pad.left}px`;
+      handle.style.right = `${state.pad.right}px`;
+      handle.style.top = `${state.volumeSeparatorY}px`;
+      handle.setAttribute("aria-valuemin", String(Math.round(state.volumeBounds.min)));
+      handle.setAttribute("aria-valuemax", String(Math.round(state.volumeBounds.max)));
+      handle.setAttribute("aria-valuenow", String(Math.round(state.volH)));
+    }
+    function drawHukePreviewChart(row, canvasId = "hukePreviewChart", rangeValue = hukeState.discovery.range, candlePeriod = "daily", options = {}) {
       const canvas = $(canvasId);
       if (!canvas) return;
       const {ctx, W, H, scaleX, scaleY} = setupCanvasPixels(canvas);
@@ -6655,54 +11241,72 @@ HTML = r"""<!doctype html>
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, W, H);
       const allCandles = Array.isArray(row?.chart?.candles) ? row.chart.candles : [];
-      const period = candlePeriod === "weekly" ? "weekly" : "daily";
-      const requestedBars = chartRangeBars(rangeValue, period);
-      const sourceCount = period === "weekly" ? Math.max(requestedBars * 5, requestedBars) : requestedBars;
+      const settings = options.settings || null;
+      const period = periodOrder.includes(String(candlePeriod || "")) ? String(candlePeriod || "") : (candlePeriod === "weekly" ? "weekly" : "daily");
+      const requestedBars = previewVisibleBars(rangeValue, period, options.visibleCount || settings?.visibleCount || "");
+      const sourcePeriod = String(row?.chart?.period || period);
+      const aggregateWeekly = period === "weekly" && sourcePeriod !== "weekly";
+      const sourceCount = aggregateWeekly ? Math.max(requestedBars * 5, requestedBars) : requestedBars;
       const sourceCandles = allCandles.slice(-sourceCount).map(item => ({...item}));
-      const rawCandles = period === "weekly" ? aggregatePreviewCandlesToWeekly(sourceCandles).slice(-requestedBars) : sourceCandles;
+      const rawCandles = aggregateWeekly ? aggregatePreviewCandlesToWeekly(sourceCandles).slice(-requestedBars) : sourceCandles.slice(-requestedBars);
       if (!rawCandles.length) {
+        setPreviewEmpty(options.emptyId, "차트 데이터 없음", true);
+        updatePreviewLegend(options.legendId, []);
+        updatePreviewVolumeResizeHandle(options.volumeResizeId, null, settings);
         ctx.fillStyle = "#9ca3af";
         ctx.font = "13px ui-sans-serif";
         ctx.fillText("차트 데이터 없음", W / 2 - 45, H / 2);
-        return;
+        return null;
       }
+      setPreviewEmpty(options.emptyId, "", false);
       const rawCloses = rawCandles.map(item => Number(item.close));
-      [20, 60, 120].forEach(windowSize => {
+      maWindows.forEach(windowSize => {
         const values = discoveryMovingAverage(rawCloses, windowSize);
         rawCandles.forEach((item, idx) => {
           item[`ma${windowSize}`] = values[idx];
         });
       });
+      if (chartIndicatorsActive(settings)) recomputeChartIndicators(rawCandles);
+      const showVolume = !settings || settings.volume !== false;
+      const activeMa = previewMaWindows(settings);
       const pad = {
         left: W < 560 ? 36 : 42,
         right: W < 560 ? 56 : 62,
         top: 14,
         bottom: 20
       };
-      const volH = Math.max(72, Math.min(118, Math.round(H * 0.24)));
-      const priceBottom = H - pad.bottom - volH - 10;
+      const volumeBounds = {
+        min: Math.min(Math.max(42, H * 0.12), Math.max(42, H - pad.top - pad.bottom - 110)),
+        max: Math.max(42, H - pad.top - pad.bottom - 110)
+      };
+      const ratio = Number(options.volumeRatio);
+      const {oscKeys, OSC_H, OSC_GAP, oscBlock} = oscBlockHeight(settings, H);
+      const volH = showVolume ? Math.max(volumeBounds.min, Math.min(volumeBounds.max, Math.round(H * (Number.isFinite(ratio) && ratio > 0 ? ratio : 0.24)))) : 0;
+      const priceBottom = Math.max(pad.top + 60, (showVolume ? H - pad.bottom - volH - 10 : H - pad.bottom) - oscBlock);
       const priceTop = pad.top;
-      const priceH = Math.max(120, priceBottom - priceTop);
+      const priceH = Math.max(80, priceBottom - priceTop);
       const plotW = Math.max(10, W - pad.left - pad.right);
       const display = aggregateDisplayCandles(rawCandles, plotW, scaleX);
       const candles = display.candles;
-      const resistance = Number(row?.chart?.resistance);
-      const support = Number(row?.chart?.support);
       const priceValues = [];
       candles.forEach(candle => {
-        ["open", "high", "low", "close", "ma20", "ma60", "ma120"].forEach(key => {
+        ["open", "high", "low", "close", ...activeMa.map(windowSize => `ma${windowSize}`)].forEach(key => {
           const value = Number(candle[key]);
           if (Number.isFinite(value) && value > 0) priceValues.push(value);
         });
+        if (settings && settings.bollinger) {
+          [candle.bbUpper, candle.bbLower].forEach(value => { const n = Number(value); if (Number.isFinite(n) && n > 0) priceValues.push(n); });
+        }
       });
-      if (Number.isFinite(resistance)) priceValues.push(resistance);
-      if (Number.isFinite(support)) priceValues.push(support);
       const minP = Math.min(...priceValues);
       const maxP = Math.max(...priceValues);
       const pPad = Math.max((maxP - minP) * 0.08, maxP * 0.005, 1);
       const axisMin = minP - pPad;
       const axisMax = maxP + pPad;
-      const axisRange = Math.max(axisMax - axisMin, 0.000001);
+      const useLogScale = Boolean(settings?.logScale && Number.isFinite(axisMin) && Number.isFinite(axisMax) && axisMin > 0 && axisMax > 0);
+      const axisLow = useLogScale ? Math.log(axisMin) : axisMin;
+      const axisHigh = useLogScale ? Math.log(axisMax) : axisMax;
+      const axisRange = Math.max(axisHigh - axisLow, 0.000001);
       const maxVol = Math.max(...candles.map(candle => Number(candle.volume) || 0), 1);
       const step = plotW / Math.max(candles.length, 1);
       const bodyW = kiwoomCandleBodyWidth(step, 14, scaleX);
@@ -6710,10 +11314,14 @@ HTML = r"""<!doctype html>
       const mapY = price => {
         const value = Number(price);
         if (!Number.isFinite(value)) return priceBottom;
-        return priceTop + (axisMax - value) / axisRange * priceH;
+        const axisValue = useLogScale ? Math.log(Math.max(value, 0.000001)) : value;
+        return priceTop + (axisHigh - axisValue) / axisRange * priceH;
       };
-      const volTop = priceBottom + 12;
-      const volBottom = H - pad.bottom;
+      const volTop = showVolume ? priceBottom + 12 : priceBottom;
+      const volBottom = showVolume ? volTop + volH : priceBottom;
+      const oscPanes = buildOscPanesFrom(oscKeys, showVolume ? volBottom : priceBottom, OSC_H, OSC_GAP);
+      const chartBottom = oscPanes.length ? oscPanes[oscPanes.length - 1].bottom : (showVolume ? volBottom : priceBottom);
+      const volumeSeparatorY = showVolume ? priceBottom + 6 : null;
       ctx.strokeStyle = "rgba(148,163,184,.16)";
       ctx.lineWidth = hairline;
       ctx.font = "11px ui-sans-serif, system-ui";
@@ -6721,18 +11329,19 @@ HTML = r"""<!doctype html>
       ctx.textAlign = "left";
       for (let i = 0; i <= 5; i += 1) {
         const yy = crispPixel(priceTop + priceH * i / 5, scaleY);
-        const priceLabel = axisMax - axisRange * i / 5;
+        const axisLabel = axisHigh - axisRange * i / 5;
+        const priceLabel = useLogScale ? Math.exp(axisLabel) : axisLabel;
         ctx.beginPath(); ctx.moveTo(pad.left, yy); ctx.lineTo(W - pad.right, yy); ctx.stroke();
         ctx.fillText(formatNumber(priceLabel), W - pad.right + 8, yy + 4);
       }
       for (let i = 0; i <= 4; i += 1) {
         const idx = Math.floor((candles.length - 1) * i / 4);
         const xx = crispPixel(mapX(idx), scaleX);
-        ctx.beginPath(); ctx.moveTo(xx, priceTop); ctx.lineTo(xx, volBottom); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(xx, priceTop); ctx.lineTo(xx, chartBottom); ctx.stroke();
         ctx.fillStyle = "#cbd5e1";
         ctx.fillText(String(candles[idx]?.label || ""), Math.max(6, Math.min(W - 54, xx - 22)), H - 7);
       }
-      drawChartDaySeparators(ctx, candles, {period: "daily", mapX, step, priceTop, volBottom, scaleX, scaleY});
+      drawChartDaySeparators(ctx, candles, {period, mapX, step, priceTop, volBottom: chartBottom, scaleX, scaleY});
       candles.forEach((candle, idx) => {
         const x = mapX(idx);
         const cx = crispPixel(x, scaleX);
@@ -6752,29 +11361,27 @@ HTML = r"""<!doctype html>
         const rawY1 = mapY(Math.max(open, close));
         const rawY2 = mapY(Math.min(open, close));
         const {bodyX, bodyWidth} = drawKiwoomCandleBody(ctx, x, rawY1, rawY2, bodyW, step, color, scaleX, scaleY);
-        const vh = (Number(candle.volume) || 0) / maxVol * (volBottom - volTop);
-        ctx.fillStyle = up ? "rgba(239,68,68,.58)" : "rgba(59,130,246,.62)";
-        ctx.fillRect(bodyX, crispRect(volBottom - vh, scaleY), bodyWidth, crispSize(vh, scaleY));
+        if (showVolume) {
+          const vh = (Number(candle.volume) || 0) / maxVol * (volBottom - volTop);
+          ctx.fillStyle = up ? "rgba(239,68,68,.58)" : "rgba(59,130,246,.62)";
+          ctx.fillRect(bodyX, crispRect(volBottom - vh, scaleY), bodyWidth, crispSize(vh, scaleY));
+        }
       });
-      drawLine(ctx, candles.map(candle => candle.ma20), maColor(20), mapX, mapY, {scaleX, scaleY});
-      drawLine(ctx, candles.map(candle => candle.ma60), maColor(60), mapX, mapY, {scaleX, scaleY});
-      drawLine(ctx, candles.map(candle => candle.ma120), maColor(120), mapX, mapY, {scaleX, scaleY});
-      if (Number.isFinite(resistance)) {
-        ctx.save();
-        ctx.setLineDash([4, 5]);
-        drawLine(ctx, candles.map(() => resistance), "#fb7185", mapX, mapY, {scaleX, scaleY});
-        ctx.restore();
-      }
-      if (Number.isFinite(support)) {
-        ctx.save();
-        ctx.setLineDash([4, 5]);
-        drawLine(ctx, candles.map(() => support), "#fb7185", mapX, mapY, {scaleX, scaleY});
-        ctx.restore();
-      }
+      activeMa.forEach(windowSize => {
+        drawLine(ctx, candles.map(candle => candle[`ma${windowSize}`]), maColor(windowSize), mapX, mapY, {scaleX, scaleY});
+      });
+      drawBollingerOverlay(ctx, candles, settings, mapX, mapY, scaleX, scaleY);
       ctx.strokeStyle = "rgba(148,163,184,.18)";
       ctx.lineWidth = hairline;
       const separatorY = crispPixel(priceBottom + 6, scaleY);
-      ctx.beginPath(); ctx.moveTo(pad.left, separatorY); ctx.lineTo(W - pad.right, separatorY); ctx.stroke();
+      if (showVolume) {
+        ctx.beginPath(); ctx.moveTo(pad.left, separatorY); ctx.lineTo(W - pad.right, separatorY); ctx.stroke();
+      }
+      oscPanes.forEach(pane => drawOscillatorPane(ctx, pane, {candles, mapX, bodyW, pad, W, hairline, scaleX, scaleY, indColors: (settings && settings.indColors) || {}}));
+      updatePreviewLegend(options.legendId, activeMa);
+      const state = {canvasId, candles, allCandles: rawCandles, mapX, mapY, pad, W, H, priceTop, priceBottom, volTop, volBottom, oscPanes, chartBottom, volH, volumeBounds, volumeSeparatorY, step, plotW, period, scaleX, scaleY, useLogScale};
+      updatePreviewVolumeResizeHandle(options.volumeResizeId, state, settings);
+      return state;
     }
     function discoveryPreviewVisibleCount(rangeValue) {
       const value = String(rangeValue || "").toLowerCase();
@@ -6807,20 +11414,52 @@ HTML = r"""<!doctype html>
           ...(row?.chart || {}),
           source: chart.source || "kiwoom_chart",
           basis: item.label || chart.default_period || String(rangeValue || "").toUpperCase(),
+          period,
           candles,
           resistance: Number.isFinite(resistance) ? Number(resistance.toFixed(2)) : row?.chart?.resistance,
           support: Number.isFinite(support) ? Number(support.toFixed(2)) : row?.chart?.support
         }
       };
     }
+    function readDiscoveryChartSettings() {
+      maWindows.forEach(w => { const el = $(`discChartMA${w}`); if (el) discoveryChartSettings[`ma${w}`] = el.checked; });
+      const v = $("discChartVolume"); if (v) discoveryChartSettings.volume = v.checked;
+      const cr = $("discChartCrosshair"); if (cr) discoveryChartSettings.crosshair = cr.checked;
+      const lg = $("discChartLogScale"); if (lg) discoveryChartSettings.logScale = lg.checked;
+      const indMap = {Bollinger: "bollinger", Rsi: "rsi", Macd: "macd", Stoch: "stoch"};
+      discoveryChartSettings.indColors = discoveryChartSettings.indColors || {};
+      Object.keys(indMap).forEach(k => {
+        const cb = $(`discChartInd${k}`); if (cb) discoveryChartSettings[indMap[k]] = cb.checked;
+        const col = $(`discChartIndColor${k}`); if (col) discoveryChartSettings.indColors[indMap[k]] = col.value;
+      });
+    }
+    function setDiscChartMaMenuOpen(open) {
+      const m = $("discChartMaOptions"), b = $("discChartMaMenuButton");
+      if (!m || !b) return;
+      m.classList.toggle("hidden", !open); b.setAttribute("aria-expanded", String(open));
+      if (open) placeFloatingMenu(m, b);
+    }
+    function setDiscChartIndMenuOpen(open) {
+      const m = $("discChartIndOptions"), b = $("discChartIndMenuButton");
+      if (!m || !b) return;
+      m.classList.toggle("hidden", !open); b.setAttribute("aria-expanded", String(open));
+      if (open) placeFloatingMenu(m, b);
+    }
+    function redrawDiscoveryChart() {
+      // 현재 선택된 발굴 종목의 차트를 새 설정으로 다시 그린다.
+      const rows = discoveryFilteredRows();
+      const active = rows.find(r => r.code === hukeState.discovery.selectedCode) || rows[0];
+      if (active) loadDiscoveryPreviewChart(active, "hukePreviewChart", hukeState.discovery.range, () => hukeState.tab === "discovery");
+    }
     function loadDiscoveryPreviewChart(row, canvasId = "hukePreviewChart", rangeValue = hukeState.discovery.range, isCurrent = null, period = "daily") {
       const code = normalizeClientSymbol(row?.code);
       if (!code) return;
       const chartPeriod = period === "weekly" ? "weekly" : "daily";
       const cacheKey = `${code}:${String(rangeValue || "6m").toLowerCase()}:${chartPeriod}`;
+      const drawOpts = {settings: canvasId === "hukePreviewChart" ? discoveryChartSettings : (canvasId === "conditionPreviewChart" ? chartAnalysisChartSettings : null)};
       const cached = discoveryPreviewChartCache.get(cacheKey);
       if (cached) {
-        if (!isCurrent || isCurrent()) drawHukePreviewChart(cached, canvasId, rangeValue);
+        if (!isCurrent || isCurrent()) drawHukePreviewChart(cached, canvasId, rangeValue, "daily", drawOpts);
         return;
       }
       if (discoveryPreviewChartInFlight.has(cacheKey)) return;
@@ -6832,7 +11471,7 @@ HTML = r"""<!doctype html>
           if (!ok || data.error || !data.chart) throw new Error(data.error || "차트 조회 실패");
           const liveRow = rowWithLivePreviewChart(row, data.chart, rangeValue, chartPeriod);
           discoveryPreviewChartCache.set(cacheKey, liveRow);
-          if (!isCurrent || isCurrent()) drawHukePreviewChart(liveRow, canvasId, rangeValue);
+          if (!isCurrent || isCurrent()) drawHukePreviewChart(liveRow, canvasId, rangeValue, "daily", drawOpts);
         })
         .catch(err => console.warn("discovery preview chart failed", err))
         .finally(() => discoveryPreviewChartInFlight.delete(cacheKey));
@@ -6864,7 +11503,7 @@ HTML = r"""<!doctype html>
       $("discoveryBest").textContent = hukeFormatNumber(summary.best || 0);
       $("discoveryExcluded").textContent = hukeFormatNumber(summary.excluded || 0);
       $("discoveryBadge").textContent = summary.badge || "발굴·진단";
-      $("discoveryLatest").textContent = `캐시 기준 ${String(summary.latest || (hukeState.payload || {}).collected_at || "").slice(0, 19).replace("T", " ")}`;
+      $("discoveryLatest").textContent = `데이터 기준 ${String(summary.latest || (hukeState.payload || {}).collected_at || "").slice(0, 19).replace("T", " ")}`;
       const rows = discoveryFilteredRows();
       if (!rows.some(row => row.code === hukeState.discovery.selectedCode)) {
         hukeState.discovery.selectedCode = rows[0]?.code || "";
@@ -7058,10 +11697,10 @@ HTML = r"""<!doctype html>
           </span>
           <span class="score-pill">${hukeFormatNumber(state.operator === "score" ? row.selected_score : row.score)}</span>
         </button>`;
-      }).join("") : `<div class="empty-note">조건에 맞는 차트 후보가 없습니다. OR 또는 점수 모드로 넓혀보세요.</div>`;
+      }).join("") : `<div class="empty-note">조건에 맞는 차트 후보가 없습니다. 일부 조건 충족 또는 점수순으로 넓혀보세요.</div>`;
       $("chartConditionTitle").textContent = active.name || "-";
       $("chartConditionMeta").textContent = active.code
-        ? `확정 ${labels.candleLabel} 후보 · ${active.selected_score || active.score || 0} · ${active.code} · rank ${active.rank || "-"}`
+        ? `${labels.candleLabel} 기준 후보 · ${active.selected_score || active.score || 0}점 · ${active.code} · 순위 ${active.rank || "-"}`
         : "후보 없음";
       $("chartSupplyCheck").textContent = active.checks?.supply || "수급 확인 필요";
       $("chartProgramCheck").textContent = active.checks?.program || "프로그램 흐름 확인";
@@ -7069,8 +11708,34 @@ HTML = r"""<!doctype html>
         ? `벤치마크 참고 · 종목 ${hukeFormatPct(active.compare.relative_return)} · ${active.compare.market || labels.marketLabel}`
         : "시장 비교 확인";
       const previewPeriod = chartConditionPeriod();
-      drawHukePreviewChart(active, "conditionPreviewChart", state.range, previewPeriod);
+      drawHukePreviewChart(active, "conditionPreviewChart", state.range, previewPeriod, {settings: chartAnalysisChartSettings});
       loadDiscoveryPreviewChart(active, "conditionPreviewChart", state.range, () => hukeState.tab === "chart" && hukeState.chartAnalysis.selectedCode === active.code && chartConditionPeriod() === previewPeriod, previewPeriod);
+    }
+    function redrawChartAnalysisChart() {
+      const active = activeChartConditionRow();
+      if (active && active.code) loadDiscoveryPreviewChart(active, "conditionPreviewChart", hukeState.chartAnalysis.range, () => hukeState.tab === "chart", chartConditionPeriod());
+    }
+    // 미리보기 차트 툴바(이평선/지표/체크) 공용 와이어링. prefix 예: "caChart".
+    function wirePreviewChartToolbar(prefix, settings, redrawFn) {
+      function read() {
+        maWindows.forEach(w => { const el = $(`${prefix}MA${w}`); if (el) settings[`ma${w}`] = el.checked; });
+        const v = $(`${prefix}Volume`); if (v) settings.volume = v.checked;
+        const cr = $(`${prefix}Crosshair`); if (cr) settings.crosshair = cr.checked;
+        const lg = $(`${prefix}LogScale`); if (lg) settings.logScale = lg.checked;
+        const indMap = {Bollinger: "bollinger", Rsi: "rsi", Macd: "macd", Stoch: "stoch"};
+        settings.indColors = settings.indColors || {};
+        Object.keys(indMap).forEach(k => { const cb = $(`${prefix}Ind${k}`); if (cb) settings[indMap[k]] = cb.checked; const col = $(`${prefix}IndColor${k}`); if (col) settings.indColors[indMap[k]] = col.value; });
+      }
+      function setMenu(which, open) { const m = $(`${prefix}${which}Options`), b = $(`${prefix}${which}MenuButton`); if (!m || !b) return; m.classList.toggle("hidden", !open); b.setAttribute("aria-expanded", String(open)); if (open) placeFloatingMenu(m, b); }
+      [...maWindows.map(w => `${prefix}MA${w}`), `${prefix}Volume`, `${prefix}Crosshair`, `${prefix}LogScale`, `${prefix}IndBollinger`, `${prefix}IndRsi`, `${prefix}IndMacd`, `${prefix}IndStoch`, ...["Bollinger", "Rsi", "Macd", "Stoch"].map(k => `${prefix}IndColor${k}`)].forEach(id => {
+        const el = $(id); if (!el) return;
+        el.addEventListener(el.type === "color" ? "input" : "change", () => { read(); redrawFn(); });
+        if (el.type === "color") el.addEventListener("click", e => e.stopPropagation());
+      });
+      maWindows.forEach(w => { const col = $(`${prefix}MAColor${w}`); if (col) { col.addEventListener("input", e => { applyMaColor(w, e.target.value); redrawFn(); }); col.addEventListener("click", e => e.stopPropagation()); } });
+      const maBtn = $(`${prefix}MaMenuButton`); if (maBtn) { maBtn.addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); setMenu("Ma", $(`${prefix}MaOptions`).classList.contains("hidden")); }); $(`${prefix}MaOptions`).addEventListener("click", e => e.stopPropagation()); }
+      const indBtn = $(`${prefix}IndMenuButton`); if (indBtn) { indBtn.addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); setMenu("Ind", $(`${prefix}IndOptions`).classList.contains("hidden")); }); $(`${prefix}IndOptions`).addEventListener("click", e => e.stopPropagation()); }
+      return {closeMenus: () => { setMenu("Ma", false); setMenu("Ind", false); }};
     }
     function preferredWon(value) {
       const n = Number(value);
@@ -7134,7 +11799,7 @@ HTML = r"""<!doctype html>
       $("preferredDetail").innerHTML = `
         <div>
           <h3>${escapeHtml(row.common_name)} / ${escapeHtml(row.preferred_name)}</h3>
-          <p>현재 괴리 ${hukeFormatPct(row.current_gap_pct)} · 평균 대비 ${hukeFormatPct(row.gap_delta_pct)} · 거래대금 ${preferredTradingValue(row.trading_value)} · 품질 ${escapeHtml(row.quality_label)} ${escapeHtml(row.grade || "")}${notes}</p>
+          <p>현재 괴리 ${hukeFormatPct(row.current_gap_pct)} · 평균 대비 ${hukeFormatPct(row.gap_delta_pct)} · 거래대금 ${preferredTradingValue(row.trading_value)} · 자료 상태 ${escapeHtml(row.quality_label)} ${escapeHtml(row.grade || "")}${notes}</p>
         </div>
         <div class="preferred-detail-actions">
           <button class="preferred-action" type="button" data-preferred-analyze="${escapeHtml(row.preferred_code)}">우선주 분석</button>
@@ -7156,7 +11821,7 @@ HTML = r"""<!doctype html>
       $("preferredMarketBadge").textContent = hukeState.preferred.market === "all"
         ? `전체 · ${hukeFormatNumber(rows.length)}쌍`
         : `${hukeState.preferred.market.toUpperCase()} · ${hukeFormatNumber(rows.length)}쌍`;
-      $("preferredAsOf").textContent = `일별 ${escapeHtml(data.as_of || "-")} · 쌍 ${hukeFormatNumber(rows.length)}`;
+      $("preferredAsOf").textContent = `기준일 ${escapeHtml(data.as_of || "-")} · 비교 쌍 ${hukeFormatNumber(rows.length)}`;
       updatePreferredFilterButtons();
       $("preferredRows").innerHTML = rows.length ? rows.map((row, idx) => {
         const selected = row.preferred_code === hukeState.preferred.selectedCode ? "is-selected" : "";
@@ -7181,8 +11846,14 @@ HTML = r"""<!doctype html>
     function renderHukeCards(targetId, cards) {
       $(targetId).innerHTML = (cards || []).map(card => `<article class="huke-feature-card"><h3>${escapeHtml(card.name)}</h3><strong>${escapeHtml(card.value)}</strong><p>${escapeHtml(card.note)}</p></article>`).join("");
     }
-    function renderHukeTerminal(data) {
+    function setHukePayload(data) {
       hukeState.payload = data || {};
+      themeQuoteHydratedKeys.clear();
+      const payloadFlowPeriod = hukeState.payload?.flow?.summary?.period;
+      if (payloadFlowPeriod && !hukeState.flowPeriodTouched) hukeState.flow.period = payloadFlowPeriod;
+    }
+    function renderHukeTerminal(data) {
+      setHukePayload(data);
       renderHukeDbLine(hukeState.payload);
       renderThemeMap(hukeState.payload.theme_map || {});
       renderFlowRows();
@@ -7196,24 +11867,29 @@ HTML = r"""<!doctype html>
         {name: "리스크", value: "ATR·유동성", note: "변동성과 거래대금 기반 제외 조건"},
       ]);
       renderHukeCards("settingsCards", Object.entries(hukeState.payload.settings || {}).map(([name, value]) => ({name, value, note: "저장된 웹 사용 상태와 함께 유지"})));
+      if (hukeState.tab === "flow") loadIndustryFlow();
     }
     async function loadHukeTerminal(options = {}) {
       try {
-        const query = $("terminalSearch") ? $("terminalSearch").value : "";
+        const query = terminalQueryText();
         const params = new URLSearchParams({query, live: "1", ts: String(Date.now())});
         if (options && options.forceFresh) params.set("refresh", "1");
+        if (hukeState.flow && hukeState.flow.includeProducts) params.set("etf", "1");
         const res = await fetch(`/api/huke-terminal?${params.toString()}`);
         const data = await res.json();
         if (!res.ok || data.error) throw new Error(data.error || "터미널 조회 실패");
-        renderHukeTerminal(data);
+        if (options && options.render === false) setHukePayload(data);
+        else renderHukeTerminal(data);
         if (data.live_status === "refreshing" && !window.terminalLiveRefreshTimer) {
           window.terminalLiveRefreshTimer = setTimeout(() => {
             window.terminalLiveRefreshTimer = null;
             loadHukeTerminal();
           }, 2400);
         }
+        return data;
       } catch (err) {
         console.warn("huke terminal failed", err);
+        return null;
       }
     }
 
@@ -7407,6 +12083,9 @@ HTML = r"""<!doctype html>
       const parent = box && box.parentElement;
       return Boolean(parent && (parent.classList.contains("dashboard-main") || parent.classList.contains("dashboard-side")));
     }
+    function isWidthLockedBox(box) {
+      return Boolean(box && box.dataset && box.dataset.resizeLockWidth === "1");
+    }
     function isShrinkOnlyBox(box) {
       return Boolean(box && box.classList && box.classList.contains("resizable-card"));
     }
@@ -7473,6 +12152,11 @@ HTML = r"""<!doctype html>
     }
     function applyBoxInlineSize(box, width) {
       if (!box) return;
+      if (isWidthLockedBox(box)) {
+        box.style.width = "";
+        if (box.id === "themeStockInlineChartPanel") box.style.gridColumn = "1 / -1";
+        return;
+      }
       if (isColumnFillBox(box)) {
         box.style.width = "";
         clearBoxColumnSpan(box);
@@ -7489,7 +12173,10 @@ HTML = r"""<!doctype html>
     function fitBoxSizeToContainer(box) {
       if (!box) return;
       const savedSpan = Number(box.dataset.gridSpan || 0);
-      if (isColumnFillBox(box)) {
+      if (isWidthLockedBox(box)) {
+        box.style.width = "";
+        if (box.id === "themeStockInlineChartPanel") box.style.gridColumn = "1 / -1";
+      } else if (isColumnFillBox(box)) {
         box.style.width = "";
         clearBoxColumnSpan(box);
       } else if (isGridChild(box)) {
@@ -7643,6 +12330,10 @@ HTML = r"""<!doctype html>
       if (box.id === "chartPanel" && chartPayload && activeChartPeriod) {
         drawChart(activeChartPeriod);
       }
+      if (box.id === "themeStockInlineChartPanel") {
+        updateThemeStockInlineChartGridSpan();
+        renderThemeStockInlineChart();
+      }
     }
     function endBoxResize() {
       if (!boxResizeState) return;
@@ -7651,7 +12342,7 @@ HTML = r"""<!doctype html>
       if (id) {
         const rect = box.getBoundingClientRect();
         writeBoxSize(id, {
-          width: isColumnFillBox(box) ? null : rect.width,
+          width: isColumnFillBox(box) || isWidthLockedBox(box) ? null : rect.width,
           height: isAutoHeightBox(box) ? null : rect.height,
           columns: box.dataset.gridSpan,
         });
@@ -7679,6 +12370,7 @@ HTML = r"""<!doctype html>
       updateBoxFixedState(box);
       removeBoxSize(id);
       if (box.id === "chartPanel" && chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+      if (box.id === "themeStockInlineChartPanel") renderThemeStockInlineChart();
     }
     function readBoxOrder() {
       try {
@@ -7944,11 +12636,20 @@ HTML = r"""<!doctype html>
         [/\bnot_enough_data\b/g, "자료 부족"],
         [/\bwatch\b/g, "관찰"],
         [/\bavoid\b/g, "회피"],
-        [/\bpassed\s*=\s*false\b/g, "조건 미충족"],
-        [/\bpassed\s*=\s*true\b/g, "조건 충족"],
-        [/\bpassed false\b/g, "조건 미충족"],
-        [/\bdaily_breakout\s*=\s*false\b/g, "일봉 돌파 아님"],
-        [/\bdaily_breakout\s*=\s*true\b/g, "일봉 돌파"],
+        [/\bsummary에서\s*/g, "요약상 "],
+        [/\bsummary\b/g, "요약"],
+        [/(?<![A-Za-z0-9_])breakout\s*=\s*false(?![A-Za-z0-9_])/g, "돌파 조건 미충족"],
+        [/(?<![A-Za-z0-9_])breakout\s*=\s*true(?![A-Za-z0-9_])/g, "돌파 조건 충족"],
+        [/(?<![A-Za-z0-9_])passed\s*=\s*false(?![A-Za-z0-9_])/g, "조건 미충족"],
+        [/(?<![A-Za-z0-9_])passed\s*=\s*true(?![A-Za-z0-9_])/g, "조건 충족"],
+        [/(?<![A-Za-z0-9_])passed false(?![A-Za-z0-9_])/g, "조건 미충족"],
+        [/(?<![A-Za-z0-9_])daily_breakout\s*=\s*false(?![A-Za-z0-9_])/g, "일봉 돌파 아님"],
+        [/(?<![A-Za-z0-9_])daily_breakout\s*=\s*true(?![A-Za-z0-9_])/g, "일봉 돌파"],
+        [/\bprevious_high\b/g, "이전 고점"],
+        [/\bprev_high\b/g, "이전 고점"],
+        [/\bhigh\s+([0-9,]+원)을/g, "이전 고점 $1을"],
+        [/현재가\s+([0-9,]+원)은/g, "현재가는 $1으로"],
+        [/외국인프로그램/g, "외국인·프로그램"],
         [/관계\s*=\s*medium/g, "관계=보통"],
         [/관계\s*=\s*high/g, "관계=높음"],
         [/관계\s*=\s*low/g, "관계=낮음"],
@@ -7964,6 +12665,18 @@ HTML = r"""<!doctype html>
       });
       return text;
     }
+    const visibleSectionLabels = ["시장/수급/차트", "뉴스/공시/심리", "테마/관련주", "전략", "실적/품질", "상방 논리", "하방 논리", "1차 결론"];
+    function escapeRegExpText(value) {
+      return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+    function stripLeadingSectionLabel(value, sectionLabel = "") {
+      let text = cleanDisplayText(value);
+      const labels = [sectionLabel, ...visibleSectionLabels].filter(Boolean);
+      labels.forEach(label => {
+        text = text.replace(new RegExp(`^${escapeRegExpText(label)}\\s*[:：-]\\s*`), "");
+      });
+      return text.trim();
+    }
     function listHtml(items, options = {}) {
       if (!items || !items.length) return `<li>${escapeHtml(options.empty || "없음")}</li>`;
       return items.map(item => {
@@ -7975,9 +12688,33 @@ HTML = r"""<!doctype html>
       if (!items || !items.length) return escapeHtml(empty);
       return `<ul>${items.slice(0, 4).map(item => `<li>${escapeHtml(cleanDisplayText(item))}</li>`).join("")}</ul>`;
     }
+    function briefSummaryHtml(rows, fallback) {
+      const cleanRows = Array.isArray(rows) ? rows.filter(row => row && Array.isArray(row.items) && row.items.length) : [];
+      if (!cleanRows.length) return fallback ? `<p>${escapeHtml(cleanDisplayText(fallback))}</p>` : "";
+      if (cleanRows.every(row => !String(row.label || "").trim())) {
+        const items = [];
+        cleanRows.forEach(row => row.items.forEach(item => {
+          const text = cleanDisplayText(item);
+          if (text && !items.includes(text)) items.push(text);
+        }));
+        return items.map(item => `<p>${escapeHtml(item)}</p>`).join("");
+      }
+      return `<dl class="brief-summary-list">${cleanRows.map(row => `<div class="brief-summary-row ${escapeHtml(row.tone || "")}"><dt>${escapeHtml(row.label || "항목")}</dt><dd>${textList(row.items, "없음")}</dd></div>`).join("")}</dl>`;
+    }
     function badge(verdict) {
-      const cls = String(verdict || "자료부족").replace(/\s+/g, "");
-      return `<span class="badge ${escapeHtml(cls)}">${escapeHtml(verdict || "자료부족")}</span>`;
+      const label = verdictBadgeText(verdict);
+      const cls = String(label || "자료 부족").replace(/\s+/g, "");
+      return `<span class="badge ${escapeHtml(cls)}">${escapeHtml(label || "자료 부족")}</span>`;
+    }
+    function verdictBadgeText(verdict) {
+      const map = {
+        "좋음": "충족",
+        "일부좋음": "부분 충족",
+        "나쁨": "미충족",
+        "관망": "관찰",
+        "자료부족": "자료 부족",
+      };
+      return map[verdict] || cleanDisplayText(verdict) || "자료 부족";
     }
     function confidenceText(value) {
       return typeof value === "number" ? `${Math.round(value * 100)}%` : "-";
@@ -8066,11 +12803,16 @@ HTML = r"""<!doctype html>
       const leftovers = rows.filter(section => !used.has(sectionKey(section)));
       return [...grouped, ...leftovers];
     }
-    function agentSummaryHtml(agents, pending) {
+    function agentSummaryHtml(agents, pending, sectionLabel = "") {
       const summaries = agents
         .filter(report => report && report.summary)
         .slice(0, 2)
-        .map(report => `<li>${escapeHtml(agentLabel(report.agent))}: ${escapeHtml(cleanDisplayText(report.summary))}</li>`);
+        .map(report => {
+          const label = agentLabel(report.agent);
+          const summary = stripLeadingSectionLabel(report.summary, sectionLabel);
+          const prefix = agents.length > 1 && label && label !== sectionLabel ? `${escapeHtml(label)}: ` : "";
+          return `<li>${prefix}${escapeHtml(summary || cleanDisplayText(report.summary))}</li>`;
+        });
       if (summaries.length) return `<ul class="agent-section-summary">${summaries.join("")}</ul>`;
       return `<p class="agent-summary">${escapeHtml(pending ? "분석 중" : "요약 없음")}</p>`;
     }
@@ -8093,20 +12835,107 @@ HTML = r"""<!doctype html>
         return `
           <div class="agent-section-card resizable-box" data-resize-id="agent-section-${sectionId}" data-move-id="agent-section-${sectionId}">
             <h3>${escapeHtml(section.label || section.id || "분석")}</h3>
-            ${agentSummaryHtml(agents, pending)}
+            ${agentSummaryHtml(agents, pending, section.label || section.id || "")}
             ${agents.length
               ? agentEvidenceDetail(agents)
               : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "에이전트 결과 없음")}</div>`}
           </div>`;
       }).join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "에이전트 결과 없음")}</div>`;
     }
-    function relationLabel(value) {
-      const map = {high: "강함", medium: "보통", low: "약함", unknown: "미확인"};
-      return map[value] || value || "미확인";
+    function relatedNumber(value) {
+      if (value === null || value === undefined) return null;
+      const text = String(value).replace(/,/g, "").trim();
+      if (!text) return null;
+      const number = Number(text);
+      return Number.isFinite(number) ? number : null;
     }
-    function relationKindLabel(value) {
-      const map = {same_theme: "같은 테마", same_sector: "같은 업종", news_peer: "뉴스 비교군", theme_peer: "테마 비교군", peer: "비교군"};
-      return map[value] || cleanDisplayText(value);
+    function relatedCompactNumber(value, digits = 0) {
+      return Number(value).toLocaleString("ko-KR", {maximumFractionDigits: digits});
+    }
+    function relatedTone(value) {
+      const number = relatedNumber(value);
+      if (number === null) return "missing";
+      if (number > 0) return "good";
+      if (number < 0) return "bad";
+      return "neutral";
+    }
+    function relatedPriceText(item) {
+      const price = relatedNumber(item.price ?? item.current_price ?? item.closePrice);
+      return price === null ? "확인 필요" : `${relatedCompactNumber(price)}원`;
+    }
+    function relatedPctText(item) {
+      const pct = relatedNumber(item.pct ?? item.change_pct ?? item.fluctuationsRatio);
+      return pct === null ? "확인 필요" : `${pct > 0 ? "+" : ""}${relatedCompactNumber(pct, 2)}%`;
+    }
+    function relatedAmountText(item) {
+      const rawAmount = relatedNumber(item.amount ?? item.trading_value ?? item.accumulated_trading_value);
+      if (rawAmount === null) return "확인 필요";
+      const eok = Math.abs(rawAmount) > 1000000 ? rawAmount / 100000000 : rawAmount;
+      return `${relatedCompactNumber(eok, 1)}억`;
+    }
+    function relatedQtyText(value) {
+      const qty = relatedNumber(value);
+      if (qty === null) return "";
+      return `${qty > 0 ? "+" : ""}${relatedCompactNumber(qty)}주`;
+    }
+    function relatedSupplySource(item) {
+      const supply = item.supply && typeof item.supply === "object" ? item.supply : {};
+      const flow = item.flow && typeof item.flow === "object" ? item.flow : {};
+      const flowSnapshot = item.flow_snapshot && typeof item.flow_snapshot === "object" ? item.flow_snapshot : {};
+      return {...supply, ...flow, ...flowSnapshot, ...item};
+    }
+    function relatedFirstNumber(source, keys) {
+      for (const key of keys) {
+        const number = relatedNumber(source[key]);
+        if (number !== null) return number;
+      }
+      return null;
+    }
+    function relatedSupplyBaseLabel(value) {
+      return String(value || "").replace(/\(.*/, "").trim() || "수급";
+    }
+    function relatedSupplyItems(item) {
+      const summary = Array.isArray(item.supply_summary) ? item.supply_summary : [];
+      const fromSummary = summary
+        .filter(row => row && row.display)
+        .slice(0, 4)
+        .map(row => ({label: relatedSupplyBaseLabel(row.label), display: row.display, tone: row.tone || relatedTone(row.qty)}));
+      if (fromSummary.length) return fromSummary;
+      const source = relatedSupplySource(item);
+      const rows = [
+        ["프로그램", ["program_net_buy_qty", "program_net_buy_quantity", "program_net_buy", "program"]],
+        ["외국인", ["foreign_net_buy_qty", "foreign_net_buy_quantity", "foreign_net_buy", "foreign"]],
+        ["기관", ["institution_net_buy_qty", "institution_net_buy_quantity", "institution_net_buy", "institution"]],
+        ["개인", ["individual_net_buy_qty", "individual_net_buy_quantity", "individual_net_buy", "individual"]],
+      ];
+      return rows.map(([label, keys]) => {
+        const qty = relatedFirstNumber(source, keys);
+        return {label, display: relatedQtyText(qty), tone: relatedTone(qty)};
+      }).filter(row => row.display).slice(0, 4);
+    }
+    function relatedNewsArray(value) {
+      if (Array.isArray(value)) return value;
+      if (value && typeof value === "object" && Array.isArray(value.items)) return value.items;
+      if (value && typeof value === "object" && Array.isArray(value.news_items)) return value.news_items;
+      if (typeof value === "string" && value.trim()) return [value];
+      return [];
+    }
+    function relatedNewsItems(item) {
+      return [
+        ...relatedNewsArray(item.news_items),
+        ...relatedNewsArray(item.news),
+        ...relatedNewsArray(item.headlines),
+        ...relatedNewsArray(item.disclosures),
+      ].filter(Boolean).slice(0, 5);
+    }
+    function relatedNewsText(item) {
+      if (item && typeof item === "object") {
+        const title = cleanDisplayText(item.title || item.headline || item.summary || item.text || item.body || item.name || "");
+        const source = cleanDisplayText(item.source || item.publisher || item.media || "");
+        const date = cleanDisplayText(item.datetime || item.date || item.published_at || item.time || "");
+        return [title, source, date].filter(Boolean).join(" · ");
+      }
+      return cleanDisplayText(item);
     }
     function renderRelatedStocks(items, caveats = [], pending = false) {
       const rows = Array.isArray(items) ? items : [];
@@ -8115,29 +12944,26 @@ HTML = r"""<!doctype html>
         ? `<article class="decision-card resizable-box resizable-card" data-resize-id="related-caveats" data-move-id="related-caveats"><h3>주의</h3><ul class="mini-list">${listHtml(notes, {stripRefs: true, empty: "없음"})}</ul></article>`
         : "";
       $("relatedStocks").innerHTML = rows.length ? rows.slice(0, 12).map(item => {
-        const themes = Array.isArray(item.themes) ? item.themes : [];
-        const relationText = relationLabel(item.relation_strength || item.strength);
-        const relationKind = relationKindLabel(item.relationship || "");
         const code = item.symbol || item.code || "";
         const name = item.name || code || "관련주";
-        const summary = item.summary || item.relationship || (themes.length ? `${themes.slice(0, 3).join(", ")} 공유` : "관련 후보");
-        const reasons = item.why_related || item.reasons || item.reason || [];
-        const risks = item.risks || [];
-        const gaps = item.info_gaps || item.unknowns || [];
+        const pctTone = relatedTone(item.pct ?? item.change_pct ?? item.fluctuationsRatio);
+        const supply = relatedSupplyItems(item);
+        const news = relatedNewsItems(item).map(relatedNewsText).filter(Boolean);
         return `
           <article class="decision-card resizable-box resizable-card" data-resize-id="related-${resizeAttr(code || name)}" data-move-id="related-${resizeAttr(code || name)}">
             <h3>${escapeHtml(name)}${code ? ` <span class="muted">${escapeHtml(code)}</span>` : ""}</h3>
-            <div class="agent-section-meta">관계 강도 ${escapeHtml(relationText)}${relationKind ? ` · ${escapeHtml(relationKind)}` : ""}</div>
-            <p class="agent-summary">${escapeHtml(cleanDisplayText(summary) || "관련 후보")}</p>
-            ${detailHtml("관계 근거 / 리스크 / 미확인 보기", `
-              <div class="mini-title">관계 근거</div>
-              <ul class="mini-list">${listHtml(Array.isArray(reasons) ? reasons : [reasons], {stripRefs: true, empty: "근거 부족"})}</ul>
-              <div class="mini-title">테마/섹터</div>
-              <ul class="mini-list">${listHtml(themes, {stripRefs: true, empty: "테마 정보 없음"})}</ul>
-              <div class="mini-title">리스크</div>
-              <ul class="mini-list">${listHtml(risks, {stripRefs: true, empty: "개별 리스크 미분석"})}</ul>
-              <div class="mini-title">미확인</div>
-              <ul class="mini-list">${listHtml(gaps, {stripRefs: true, empty: "없음"})}</ul>
+            <div class="related-stock-metrics">
+              <div><span>주가</span><strong>${escapeHtml(relatedPriceText(item))}</strong></div>
+              <div><span>등락률</span><strong class="${escapeHtml(pctTone)}">${escapeHtml(relatedPctText(item))}</strong></div>
+              <div><span>거래대금</span><strong>${escapeHtml(relatedAmountText(item))}</strong></div>
+            </div>
+            <div class="related-stock-supply">
+              ${supply.length
+                ? supply.map(row => `<span class="related-supply-pill ${escapeHtml(row.tone || "missing")}"><span>${escapeHtml(row.label)} ${escapeHtml(row.display)}</span></span>`).join("")
+                : `<span class="related-supply-pill missing"><span>수급 확인 필요</span></span>`}
+            </div>
+            ${detailHtml("뉴스 보기", `
+              <ul class="mini-list">${listHtml(news, {stripRefs: true, empty: "관련 뉴스 없음"})}</ul>
             `)}
           </article>`;
       }).join("") + noteHtml : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "관련주 후보 없음")}</div>`;
@@ -8200,23 +13026,6 @@ HTML = r"""<!doctype html>
             <ul class="mini-list">${listHtml(item.required_checks || [], {stripRefs: true, empty: "없음"})}</ul>
           `)}
         </article>`).join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "리스크 검토 없음")}</div>`;
-    }
-    function renderDataQuality(data, pending = false) {
-      const quality = data.data_quality || {};
-      const failures = Array.isArray(data.llm_failures) ? data.llm_failures : [];
-      const trace = Array.isArray(data.llm_trace) ? data.llm_trace : [];
-      const failureTexts = failures.map(item => `${item.agent || "agent"}: ${item.error || ""}`);
-      const hasContent = Object.keys(quality).length || failures.length || trace.length;
-      $("dataQuality").innerHTML = hasContent ? [
-        scenarioRow("품질 위험도", riskLevelLabel(quality.risk_level)),
-        detailHtml("누락 / 경고 / 실행 기록 보기", [
-          `<div class="scenario-row resizable-box resizable-card" data-resize-id="quality-missing" data-move-id="quality-missing"><div class="k">누락</div><ul class="mini-list">${listHtml(quality.missing || [], {stripRefs: true, empty: "없음"})}</ul></div>`,
-          `<div class="scenario-row resizable-box resizable-card" data-resize-id="quality-warnings" data-move-id="quality-warnings"><div class="k">경고</div><ul class="mini-list">${listHtml(quality.warnings || [], {stripRefs: true, empty: "없음"})}</ul></div>`,
-          `<div class="scenario-row resizable-box resizable-card" data-resize-id="quality-notes" data-move-id="quality-notes"><div class="k">노트</div><ul class="mini-list">${listHtml(quality.notes || [], {stripRefs: true, empty: "없음"})}</ul></div>`,
-          `<div class="scenario-row resizable-box resizable-card" data-resize-id="quality-llm-failures" data-move-id="quality-llm-failures"><div class="k">LLM 실패</div><ul class="mini-list">${listHtml(failureTexts, {stripRefs: true, empty: "없음"})}</ul></div>`,
-          scenarioRow("Trace", trace.join(" → "), "-")
-        ].join(""))
-      ].join("") : `<div class="empty-note">${escapeHtml(pending ? "분석 중" : "품질 기록 없음")}</div>`;
     }
     function renderSupply(items, pending = false) {
       const rows = items && items.length ? items : [
@@ -8427,6 +13236,9 @@ HTML = r"""<!doctype html>
     const marketIndexSyncRefreshMs = 15000;
     const marketIndexIds = ["kospi", "kosdaq", "nasdaq"];
     const marketIndexLabels = {kospi: "코스피200", kosdaq: "코스닥150", nasdaq: "나스닥"};
+    let customMarketItems = [];
+    let customMarketSymbols = [];
+    let customMarketTimer = null;
     const marketIndexChartStates = {};
     const marketIndexViews = {};
     const marketIndexIntervalOptions = {
@@ -8455,12 +13267,20 @@ HTML = r"""<!doctype html>
     let activeChartPeriod = "";
     let chartDrawState = null;
     const chartViews = {};
-    const chartSettings = {volume: true, crosshair: true, logScale: false, visibleCount: "300"};
-    maWindows.forEach(windowSize => {
-      chartSettings[`ma${windowSize}`] = defaultMaWindows.has(windowSize);
-    });
+    function createDefaultChartSettings(visibleCount = "300") {
+      // 보조지표는 기본 OFF(켜야 패널/오버레이 생김 → 현재 차트 동작 보존).
+      const settings = {volume: true, crosshair: true, logScale: false, visibleCount, bollinger: false, rsi: false, macd: false, stoch: false};
+      maWindows.forEach(windowSize => {
+        settings[`ma${windowSize}`] = defaultMaWindows.has(windowSize);
+      });
+      return settings;
+    }
+    const chartSettings = createDefaultChartSettings("300");
+    const themeChartSettings = createDefaultChartSettings("300");
+    const discoveryChartSettings = createDefaultChartSettings("300");  // 발굴·진단 차트도 동일 이평선/지표 지원
+    const chartAnalysisChartSettings = createDefaultChartSettings("300");  // 차트분석 미리보기 차트도 동일 지원
     function createMarketIndexSettings() {
-      const settings = {volume: true, crosshair: true, logScale: false, visibleCount: "300", interval: "1d"};
+      const settings = {volume: true, crosshair: true, logScale: false, visibleCount: "300", interval: "1d", bollinger: false, rsi: false, macd: false, stoch: false};
       maWindows.forEach(windowSize => {
         settings[`ma${windowSize}`] = defaultMaWindows.has(windowSize);
       });
@@ -8472,7 +13292,10 @@ HTML = r"""<!doctype html>
     let chartDrag = null;
     let marketIndexDrag = null;
     let chartVolumeRatio = 0.22;
+    let themeChartVolumeRatio = 0.22;
     let chartVolumeResizeDrag = null;
+    let themeChartVolumeResizeDrag = null;
+    let themeChartDrawState = null;
     let currentChartSymbol = "";
     let currentSupplySymbol = "";
     let currentSupplyAsOfDate = "";
@@ -8603,6 +13426,10 @@ HTML = r"""<!doctype html>
       $("marketIndexCrosshair").checked = Boolean(settings.crosshair);
       $("marketIndexLogScale").checked = Boolean(settings.logScale);
       $("marketIndexVisible").value = settings.visibleCount || "300";
+      $("marketIndexIndBollinger").checked = Boolean(settings.bollinger);
+      $("marketIndexIndRsi").checked = Boolean(settings.rsi);
+      $("marketIndexIndMacd").checked = Boolean(settings.macd);
+      $("marketIndexIndStoch").checked = Boolean(settings.stoch);
       const interval = marketIndexIntervalValue(activeMarketIndexId);
       const period = marketIndexPeriodForInterval(interval);
       $("marketIndexPeriodSelect").value = period;
@@ -8634,7 +13461,7 @@ HTML = r"""<!doctype html>
       return normalizeMaColor(maColors[windowSize], defaultMaColors[windowSize] || "#cbd5e1");
     }
     function maColorInputIds(windowSize) {
-      return [`chartMAColor${windowSize}`, `marketIndexMAColor${windowSize}`];
+      return [`chartMAColor${windowSize}`, `marketIndexMAColor${windowSize}`, `themeChartMAColor${windowSize}`];
     }
     function syncMaColorInputs(windowSize) {
       const color = maColor(windowSize);
@@ -8672,8 +13499,10 @@ HTML = r"""<!doctype html>
       syncMaColorInputs(windowSize);
       if (!changed) return;
       $("chartTooltip").classList.add("hidden");
+      hideThemeChartTooltip();
       hideMarketIndexTooltips();
       if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+      if (hukeState.themeChart?.row?.chart?.candles?.length) renderThemeStockInlineChart();
       if (marketIndexPayload && marketIndexPayload.items) renderMarketIndexCharts(marketIndexPayload);
       scheduleSaveUiState();
     }
@@ -8688,9 +13517,24 @@ HTML = r"""<!doctype html>
       settings.logScale = $("marketIndexLogScale").checked;
       settings.visibleCount = $("marketIndexVisible").value || "300";
       settings.interval = marketIndexIntervalFromControls();
+      settings.bollinger = $("marketIndexIndBollinger").checked;
+      settings.rsi = $("marketIndexIndRsi").checked;
+      settings.macd = $("marketIndexIndMacd").checked;
+      settings.stoch = $("marketIndexIndStoch").checked;
+      settings.indColors = {
+        bollinger: $("marketIndexIndColorBollinger").value || "#38bdf8",
+        rsi: $("marketIndexIndColorRsi").value || "#f59e0b",
+        macd: $("marketIndexIndColorMacd").value || "#22d3ee",
+        stoch: $("marketIndexIndColorStoch").value || "#a78bfa",
+      };
       marketIndexSettings = settings;
       updateMarketIndexMaMenuText();
       updateMarketIndexVisibleMenuText();
+    }
+    function setMarketIndexIndMenuOpen(open) {
+      $("marketIndexIndOptions").classList.toggle("hidden", !open);
+      $("marketIndexIndMenuButton").setAttribute("aria-expanded", String(open));
+      if (open) placeFloatingMenu($("marketIndexIndOptions"), $("marketIndexIndMenuButton"));
     }
     function updateMarketIndexMaMenuText() {
       $("marketIndexMaMenuText").textContent = "이평선";
@@ -8702,7 +13546,7 @@ HTML = r"""<!doctype html>
     }
     function updateMarketIndexVisibleMenuText() {
       const settings = activeMarketIndexSettings();
-      $("marketIndexVisibleMenuText").textContent = "차트 표시";
+      $("marketIndexVisibleMenuText").textContent = "봉 개수";
       document.querySelectorAll("[data-market-visible-count]").forEach(button => {
         const selected = button.dataset.marketVisibleCount === settings.visibleCount;
         button.classList.toggle("is-selected", selected);
@@ -8808,6 +13652,7 @@ HTML = r"""<!doctype html>
         return;
       }
       const settings = marketIndexSettingsFor(id);
+      if (chartIndicatorsActive(settings) && !allCandles._indDone) { recomputeChartIndicators(allCandles); try { allCandles._indDone = true; } catch (_) {} }
       const pad = {left: 6, right: 48, top: 10, bottom: 22};
       const plotW = Math.max(1, W - pad.left - pad.right);
       const view = ensureMarketIndexView(id, allCandles, plotW);
@@ -8830,18 +13675,25 @@ HTML = r"""<!doctype html>
         maSeries[windowSize] = candles.map(candle => candle[`ma${windowSize}`]);
       });
       if (empty) empty.textContent = "";
+      const {oscKeys, OSC_H, OSC_GAP, oscBlock} = oscBlockHeight(settings, H);
       const volH = settings.volume ? Math.max(34, Math.min(54, H * 0.22)) : 0;
       const priceTop = pad.top;
-      const priceBottom = settings.volume ? Math.max(priceTop + 90, H - pad.bottom - volH - 12) : H - pad.bottom;
+      const volBlock = settings.volume ? (volH + 12) : 0;
+      const priceBottom = Math.max(priceTop + 70, H - pad.bottom - volBlock - oscBlock);
       const priceH = Math.max(1, priceBottom - priceTop);
       const volTop = settings.volume ? priceBottom + 12 : priceBottom;
-      const volBottom = H - pad.bottom;
+      const volBottom = settings.volume ? volTop + volH : priceBottom;
+      const oscPanes = buildOscPanesFrom(oscKeys, settings.volume ? volBottom : priceBottom, OSC_H, OSC_GAP);
+      const chartBottom = oscPanes.length ? oscPanes[oscPanes.length - 1].bottom : (settings.volume ? volBottom : priceBottom);
       const prices = [];
       candles.forEach(candle => {
         ["open", "high", "low", "close"].forEach(key => {
           const value = Number(candle[key]);
           if (Number.isFinite(value)) prices.push(value);
         });
+        if (settings.bollinger) {
+          [candle.bbUpper, candle.bbLower].forEach(value => { const n = Number(value); if (Number.isFinite(n)) prices.push(n); });
+        }
       });
       selectedMaWindows.forEach(windowSize => {
         (maSeries[windowSize] || []).forEach(value => {
@@ -8903,7 +13755,7 @@ HTML = r"""<!doctype html>
         const x = crispPixel(mapX(idx), scaleX);
         ctx.beginPath();
         ctx.moveTo(x, priceTop);
-        ctx.lineTo(x, volBottom);
+        ctx.lineTo(x, chartBottom);
         ctx.stroke();
         ctx.fillText(String(candles[idx].label || ""), Math.max(4, Math.min(W - 62, x - 20)), H - 6);
       }
@@ -8937,6 +13789,7 @@ HTML = r"""<!doctype html>
       selectedMaWindows.forEach(windowSize => {
         drawLine(ctx, maSeries[windowSize] || [], maColor(windowSize), mapX, mapY, {scaleX, scaleY});
       });
+      drawBollingerOverlay(ctx, candles, settings, mapX, mapY, scaleX, scaleY);
       if (settings.volume) {
         ctx.strokeStyle = "rgba(148,163,184,.22)";
         ctx.lineWidth = hairline;
@@ -8946,6 +13799,7 @@ HTML = r"""<!doctype html>
         ctx.lineTo(W - pad.right, y);
         ctx.stroke();
       }
+      oscPanes.forEach(pane => drawOscillatorPane(ctx, pane, {candles, mapX, bodyW, pad, W, hairline, scaleX, scaleY, indColors: settings.indColors || {}}));
       const last = candles[candles.length - 1];
       const lastClose = Number(last.close);
       if (Number.isFinite(lastClose)) {
@@ -8963,8 +13817,7 @@ HTML = r"""<!doctype html>
         ctx.textBaseline = "middle";
         ctx.fillText(formatIndexNumber(lastClose), W - pad.right + 5, y);
       }
-      const chartBottom = settings.volume ? volBottom : priceBottom;
-      marketIndexChartStates[id] = {item, allCandles, candles, view, mapX, mapY, pad, W, H, plotW, priceTop, priceBottom, volTop, volBottom, chartBottom, step, panStep: step / Math.max(1, display.groupSize), displayGroupSize: display.groupSize, scaleX, scaleY};
+      marketIndexChartStates[id] = {item, allCandles, candles, view, mapX, mapY, pad, W, H, plotW, priceTop, priceBottom, volTop, volBottom, oscPanes, chartBottom, step, panStep: step / Math.max(1, display.groupSize), displayGroupSize: display.groupSize, scaleX, scaleY};
     }
     function marketIndexItemById(id) {
       const items = Array.isArray(marketIndexPayload.items) ? marketIndexPayload.items : [];
@@ -9093,8 +13946,10 @@ HTML = r"""<!doctype html>
     function renderMarketIndexCharts(payload = marketIndexPayload) {
       marketIndexPayload = payload || {};
       const items = Array.isArray(marketIndexPayload.items) ? marketIndexPayload.items : [];
-      items.forEach(item => {
+      const renderItems = items.concat(Array.isArray(customMarketItems) ? customMarketItems : []);
+      renderItems.forEach(item => {
         const id = item.id;
+        if (!id || !$(`${id}Value`)) return;  // 카드 DOM이 없으면 건너뜀(커스텀 카드 안전장치)
         const summary = item.summary || {};
         const changePct = Number(summary.change_pct);
         const tone = marketIndexTone(changePct);
@@ -9111,6 +13966,157 @@ HTML = r"""<!doctype html>
       const selectedIntervals = new Set(marketIndexIds.map(id => marketIndexIntervalValue(id)));
       const intervalLabel = selectedIntervals.size === 1 ? marketIndexIntervalLabel(Array.from(selectedIntervals)[0]) : "개별 설정";
       setMarketIndexStatus(warningCount ? `일부 조회 실패 ${warningCount}건` : `코스피200 · 코스닥150 · 나스닥 · ${intervalLabel}${collected ? ` · ${collected}` : ""}`);
+    }
+    const customMarketKey = "krStockAgent.customMarketSymbols";
+    const customMarketSymbolRe = /^[A-Z0-9]{1,16}:[A-Z0-9._-]{1,24}$/;
+    function normalizeCustomMarketSymbol(value) {
+      const text = String(value || "").trim().toUpperCase();
+      return customMarketSymbolRe.test(text) ? text : "";
+    }
+    function customMarketId(symbol) {
+      return "tv_" + String(symbol || "").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
+    }
+    function loadCustomMarketSymbols() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(customMarketKey) || "[]");
+        customMarketSymbols = Array.isArray(parsed) ? parsed.map(normalizeCustomMarketSymbol).filter(Boolean) : [];
+      } catch (_) {
+        customMarketSymbols = [];
+      }
+      customMarketSymbols = [...new Set(customMarketSymbols)].slice(0, 8);
+    }
+    function saveCustomMarketSymbols() {
+      try { localStorage.setItem(customMarketKey, JSON.stringify(customMarketSymbols)); } catch (_) {}
+    }
+    function ensureCustomMarketCard(symbol) {
+      const id = customMarketId(symbol);
+      if ($(`${id}IndexChart`)) return id;
+      const grid = document.querySelector("#marketIndexPanel .market-index-grid");
+      if (!grid) return id;
+      const card = document.createElement("article");
+      card.className = "market-index-card market-index-card-custom";
+      card.dataset.indexId = id;
+      card.dataset.customSymbol = symbol;
+      card.innerHTML = `
+        <button class="market-index-remove" type="button" title="삭제" aria-label="${escapeHtml(symbol)} 삭제">×</button>
+        <div class="market-index-head">
+          <div>
+            <div class="market-index-name">${escapeHtml(symbol)}</div>
+            <div id="${id}Meta" class="market-index-status">${escapeHtml(symbol)}</div>
+          </div>
+          <div>
+            <div id="${id}Value" class="market-index-value">-</div>
+            <div id="${id}Change" class="market-index-change neutral">-</div>
+          </div>
+        </div>
+        <div class="market-index-canvas-wrap">
+          <canvas id="${id}IndexChart"></canvas>
+          <div id="${id}IndexTooltip" class="chart-tooltip market-index-tooltip hidden"></div>
+          <div id="${id}Empty" class="market-index-empty">차트 대기 중</div>
+        </div>`;
+      grid.appendChild(card);
+      const canvas = $(`${id}IndexChart`);
+      if (canvas) {
+        canvas.addEventListener("mousemove", event => { if (!updateMarketIndexPan(event, id)) updateMarketIndexCrosshair(event, id); });
+        canvas.addEventListener("mouseleave", () => leaveMarketIndexChart(id));
+        canvas.addEventListener("wheel", event => zoomMarketIndexWheel(event, id), {passive: false});
+        canvas.addEventListener("mousedown", event => beginMarketIndexPan(event, id));
+      }
+      return id;
+    }
+    function removeCustomMarketSymbol(symbol) {
+      const target = normalizeCustomMarketSymbol(symbol) || String(symbol || "").trim().toUpperCase();
+      customMarketSymbols = customMarketSymbols.filter(s => s !== target);
+      saveCustomMarketSymbols();
+      const id = customMarketId(target);
+      customMarketItems = customMarketItems.filter(item => item && item.id !== id);
+      const card = document.querySelector(`#marketIndexPanel .market-index-card[data-index-id="${id}"]`);
+      if (card) card.remove();
+      renderMarketIndexCharts(marketIndexPayload);
+    }
+    async function refreshCustomMarketCharts() {
+      if (!customMarketSymbols.length) { customMarketItems = []; return; }
+      const interval = marketIndexIntervalValue("kospi");
+      const range = marketIndexRangeForInterval(interval);
+      try {
+        const params = new URLSearchParams({symbols: customMarketSymbols.join(","), range, interval, ts: String(Date.now())});
+        const res = await fetch(`/api/market-chart/custom?${params.toString()}`);
+        const data = await res.json();
+        if (res.ok && !data.error && Array.isArray(data.items)) {
+          customMarketItems = data.items;
+          renderMarketIndexCharts(marketIndexPayload);
+        }
+      } catch (_) {}
+    }
+    function addCustomMarketSymbol(rawValue) {
+      const symbol = normalizeCustomMarketSymbol(rawValue);
+      if (!symbol) { setMarketIndexStatus("티커 형식: 거래소:심볼 (예: NASDAQ:AAPL)", "error"); return false; }
+      if (customMarketSymbols.includes(symbol)) { setMarketIndexStatus(`${symbol}은(는) 이미 추가됨`); return false; }
+      if (customMarketSymbols.length >= 8) { setMarketIndexStatus("증시 차트는 최대 8개까지 추가할 수 있습니다", "error"); return false; }
+      customMarketSymbols.push(symbol);
+      saveCustomMarketSymbols();
+      ensureCustomMarketCard(symbol);
+      refreshCustomMarketCharts();
+      return true;
+    }
+    let customMarketResolving = false;
+    async function addMarketSymbolFromInput(rawValue) {
+      const raw = String(rawValue || "").trim();
+      if (!raw || customMarketResolving) return false;
+      const input = $("marketIndexAddInput");
+      // 빠른 경로: 이미 TradingView 티커 형식이면 LLM 없이 바로 추가
+      if (normalizeCustomMarketSymbol(raw)) {
+        if (addCustomMarketSymbol(raw) && input) input.value = "";
+        return true;
+      }
+      if (customMarketSymbols.length >= 8) { setMarketIndexStatus("증시 차트는 최대 8개까지 추가할 수 있습니다", "error"); return false; }
+      // LLM 경로: 자유 텍스트 -> 심볼 추론
+      customMarketResolving = true;
+      setMarketIndexStatus(`'${raw}' 검색 중...`);
+      try {
+        const res = await fetch(`/api/market-symbol/resolve?q=${encodeURIComponent(raw)}&ts=${Date.now()}`);
+        const data = await res.json();
+        if (!res.ok || data.error || !data.symbol) {
+          setMarketIndexStatus((data && data.error) || `'${raw}' 검색 실패`, "error");
+          return false;
+        }
+        if (addCustomMarketSymbol(data.symbol)) {
+          if (input) input.value = "";
+          setMarketIndexStatus(`${data.display_name || data.symbol} 추가됨${data.validated === false ? " (데이터 미확인)" : ""}`);
+        }
+        return true;
+      } catch (_) {
+        setMarketIndexStatus("검색 실패", "error");
+        return false;
+      } finally {
+        customMarketResolving = false;
+      }
+    }
+    function initCustomMarketCharts() {
+      loadCustomMarketSymbols();
+      customMarketSymbols.forEach(ensureCustomMarketCard);
+      const form = $("marketIndexAddForm");
+      if (form) {
+        form.addEventListener("submit", event => {
+          event.preventDefault();
+          const input = $("marketIndexAddInput");
+          addMarketSymbolFromInput(input ? input.value : "");
+        });
+      }
+      const grid = document.querySelector("#marketIndexPanel .market-index-grid");
+      if (grid) {
+        grid.addEventListener("click", event => {
+          const btn = event.target.closest(".market-index-remove");
+          if (!btn) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const card = btn.closest(".market-index-card[data-custom-symbol]");
+          if (card) removeCustomMarketSymbol(card.dataset.customSymbol);
+        });
+      }
+      if (customMarketSymbols.length) refreshCustomMarketCharts();
+      if (customMarketTimer) clearInterval(customMarketTimer);
+      customMarketTimer = setInterval(() => { if (document.visibilityState === "visible") refreshCustomMarketCharts(); }, 20000);
     }
     function marketIndexFetchPlans() {
       const byInterval = new Map();
@@ -9337,7 +14343,7 @@ HTML = r"""<!doctype html>
       const plans = marketIndexFetchPlans();
       const label = plans.length === 1 ? marketIndexIntervalLabel(plans[0].interval) : "개별 설정";
       const renderedCache = forceFresh ? Boolean(Array.isArray(marketIndexPayload.items) && marketIndexPayload.items.length) : renderCachedMarketIndexCharts(plans);
-      if (!quiet) setMarketIndexStatus(renderedCache ? `이전 증시 차트 표시 중 · ${label} 갱신 중...` : `증시 차트 ${label} 조회 중...`);
+      if (!quiet) setMarketIndexStatus(renderedCache ? `이전 증시 차트 보여주는 중 · ${label} 갱신 중...` : `증시 차트 ${label} 조회 중...`);
       try {
         const responses = await Promise.all(plans.map(async plan => {
           const params = new URLSearchParams({range: plan.range, interval: plan.interval, ts: String(Date.now())});
@@ -9351,7 +14357,7 @@ HTML = r"""<!doctype html>
         renderMarketIndexCharts(buildMarketIndexPayloadFromResponses(plans, responses));
       } catch (err) {
         if (renderedCache) {
-          if (!quiet) setMarketIndexStatus(`이전 증시 차트 표시 중 · 새 조회 실패`);
+          if (!quiet) setMarketIndexStatus(`이전 증시 차트 보여주는 중 · 새 조회 실패`);
           return;
         }
         setMarketIndexStatus(err && err.message ? err.message : "증시 차트 조회 실패", "error");
@@ -9536,6 +14542,7 @@ HTML = r"""<!doctype html>
     }
     function resetChartView(period = activeChartPeriod) {
       if (period) delete chartViews[period];
+      priceLwcPendingFit = true;  // LWC 경로: 초기화 시 가시 구간 재적합
       if (chartPayload && period) drawChart(period);
     }
     function readChartSettings() {
@@ -9546,6 +14553,16 @@ HTML = r"""<!doctype html>
       chartSettings.crosshair = $("chartCrosshair").checked;
       chartSettings.logScale = $("chartLogScale").checked;
       chartSettings.visibleCount = $("chartVisible").value || "120";
+      chartSettings.bollinger = $("chartIndBollinger").checked;
+      chartSettings.rsi = $("chartIndRsi").checked;
+      chartSettings.macd = $("chartIndMacd").checked;
+      chartSettings.stoch = $("chartIndStoch").checked;
+      chartSettings.indColors = {
+        bollinger: $("chartIndColorBollinger").value || "#38bdf8",
+        rsi: $("chartIndColorRsi").value || "#f59e0b",
+        macd: $("chartIndColorMacd").value || "#22d3ee",
+        stoch: $("chartIndColorStoch").value || "#a78bfa",
+      };
       updateMaMenuText();
       updateChartVisibleMenuText();
     }
@@ -9571,8 +14588,13 @@ HTML = r"""<!doctype html>
       $("chartMaMenuButton").setAttribute("aria-expanded", String(open));
       if (open) placeFloatingMenu($("chartMaOptions"), $("chartMaMenuButton"));
     }
+    function setIndMenuOpen(open) {
+      $("chartIndOptions").classList.toggle("hidden", !open);
+      $("chartIndMenuButton").setAttribute("aria-expanded", String(open));
+      if (open) placeFloatingMenu($("chartIndOptions"), $("chartIndMenuButton"));
+    }
     function updateChartVisibleMenuText() {
-      $("chartVisibleMenuText").textContent = "차트 표시";
+      $("chartVisibleMenuText").textContent = "봉 개수";
       document.querySelectorAll("[data-visible-count]").forEach(button => {
         const selected = button.dataset.visibleCount === chartSettings.visibleCount;
         button.classList.toggle("is-selected", selected);
@@ -9742,6 +14764,101 @@ HTML = r"""<!doctype html>
         });
       });
     }
+    function emaSeries(values, period) {
+      const out = new Array(values.length).fill(null);
+      const k = 2 / (period + 1);
+      let prev = null, seed = 0, seeded = 0;
+      for (let i = 0; i < values.length; i++) {
+        const v = Number(values[i]);
+        if (!Number.isFinite(v)) { out[i] = prev; continue; }
+        if (prev === null) {
+          seed += v; seeded++;
+          if (seeded >= period) { prev = seed / period; out[i] = prev; }
+        } else {
+          prev = v * k + prev * (1 - k); out[i] = prev;
+        }
+      }
+      return out;
+    }
+    function rsiFromAvg(gain, loss) {
+      if (loss === 0) return gain === 0 ? 50 : 100;
+      const rs = gain / loss;
+      return Number((100 - 100 / (1 + rs)).toFixed(2));
+    }
+    // 보조지표(볼린저/RSI/MACD/스토캐스틱)를 전체 캔들에 계산해 둔다(줌/집계에서도 ...last로 유지).
+    function recomputeChartIndicators(candles) {
+      if (!Array.isArray(candles) || !candles.length) return;
+      const closes = candles.map(c => Number(c.close));
+      const highs = candles.map(c => Number(c.high));
+      const lows = candles.map(c => Number(c.low));
+      const n = candles.length;
+      // 볼린저밴드 (20, 2σ)
+      const bbN = 20, bbK = 2;
+      let sum = 0, sumsq = 0;
+      for (let i = 0; i < n; i++) {
+        const v = Number.isFinite(closes[i]) ? closes[i] : 0;
+        sum += v; sumsq += v * v;
+        if (i >= bbN) { const old = Number.isFinite(closes[i - bbN]) ? closes[i - bbN] : 0; sum -= old; sumsq -= old * old; }
+        if (i + 1 >= bbN) {
+          const mean = sum / bbN;
+          const sd = Math.sqrt(Math.max(0, sumsq / bbN - mean * mean));
+          candles[i].bbMid = Number(mean.toFixed(2));
+          candles[i].bbUpper = Number((mean + bbK * sd).toFixed(2));
+          candles[i].bbLower = Number((mean - bbK * sd).toFixed(2));
+        } else { candles[i].bbMid = candles[i].bbUpper = candles[i].bbLower = null; }
+      }
+      // RSI (14, Wilder)
+      const rN = 14;
+      let avgGain = 0, avgLoss = 0;
+      for (let i = 0; i < n; i++) {
+        if (i === 0) { candles[i].rsi = null; continue; }
+        const ch = closes[i] - closes[i - 1];
+        const gain = ch > 0 ? ch : 0, loss = ch < 0 ? -ch : 0;
+        if (i <= rN) {
+          avgGain += gain; avgLoss += loss;
+          if (i === rN) { avgGain /= rN; avgLoss /= rN; candles[i].rsi = rsiFromAvg(avgGain, avgLoss); }
+          else candles[i].rsi = null;
+        } else {
+          avgGain = (avgGain * (rN - 1) + gain) / rN;
+          avgLoss = (avgLoss * (rN - 1) + loss) / rN;
+          candles[i].rsi = rsiFromAvg(avgGain, avgLoss);
+        }
+      }
+      // MACD (12, 26, 9)
+      const emaFast = emaSeries(closes, 12);
+      const emaSlow = emaSeries(closes, 26);
+      const macdLine = closes.map((_, i) => (emaFast[i] != null && emaSlow[i] != null) ? emaFast[i] - emaSlow[i] : null);
+      const signal = emaSeries(macdLine.map(v => v == null ? NaN : v), 9);
+      for (let i = 0; i < n; i++) {
+        candles[i].macd = macdLine[i] != null ? Number(macdLine[i].toFixed(3)) : null;
+        candles[i].macdSignal = (signal[i] != null && Number.isFinite(signal[i])) ? Number(signal[i].toFixed(3)) : null;
+        candles[i].macdHist = (candles[i].macd != null && candles[i].macdSignal != null) ? Number((candles[i].macd - candles[i].macdSignal).toFixed(3)) : null;
+      }
+      // 스토캐스틱 (%K 14, %D 3)
+      const kN = 14, dN = 3;
+      const rawK = new Array(n).fill(null);
+      for (let i = 0; i < n; i++) {
+        if (i + 1 < kN) continue;
+        let hh = -Infinity, ll = Infinity;
+        for (let j = i - kN + 1; j <= i; j++) { hh = Math.max(hh, highs[j]); ll = Math.min(ll, lows[j]); }
+        rawK[i] = hh > ll ? ((closes[i] - ll) / (hh - ll)) * 100 : 0;
+      }
+      for (let i = 0; i < n; i++) {
+        candles[i].stochK = rawK[i] != null ? Number(rawK[i].toFixed(2)) : null;
+        if (rawK[i] != null && i + 1 >= kN + dN - 1) {
+          let s = 0, cnt = 0;
+          for (let j = i - dN + 1; j <= i; j++) { if (rawK[j] != null) { s += rawK[j]; cnt++; } }
+          candles[i].stochD = cnt ? Number((s / cnt).toFixed(2)) : null;
+        } else candles[i].stochD = null;
+      }
+    }
+    function recomputeAllChartIndicators(payload) {
+      const periods = (payload && payload.periods) || {};
+      Object.keys(periods).forEach(key => {
+        const item = periods[key];
+        if (item && Array.isArray(item.candles)) recomputeChartIndicators(item.candles);
+      });
+    }
     function applyTickToPeriod(period, tick) {
       const item = chartPayload.periods && chartPayload.periods[period];
       const candles = item && item.candles;
@@ -9797,6 +14914,7 @@ HTML = r"""<!doctype html>
         candle.live_interpolated = true;
       }
       recomputeMovingAverages(candles);
+      recomputeChartIndicators(candles);
       item.summary = {
         ...(item.summary || {}),
         latest_time: candle.time,
@@ -9820,7 +14938,6 @@ HTML = r"""<!doctype html>
         const pct = Number(tick.change_pct);
         $("stockChange").textContent = `등락률 ${Number.isFinite(pct) ? `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%` : "확인 필요"}`;
         $("stockChange").className = `stock-change ${Number.isFinite(pct) ? (pct > 0 ? "good" : pct < 0 ? "bad" : "neutral") : "missing"}`;
-        $("stockMeta").textContent = `${tick.venue || "SOR"} · ${formatTickClock(tick.collected_at)}`;
       }
       if (chartPayload && chartPayload.periods) {
         const changed = ["minute", "daily"].some(period => applyTickToPeriod(period, tick));
@@ -9931,6 +15048,13 @@ HTML = r"""<!doctype html>
         if (Object.prototype.hasOwnProperty.call(state, key)) detail.open = Boolean(state[key]);
       });
     }
+    function collectIndicatorState(settings) {
+      return {bollinger: Boolean(settings && settings.bollinger), rsi: Boolean(settings && settings.rsi), macd: Boolean(settings && settings.macd), stoch: Boolean(settings && settings.stoch)};
+    }
+    function applyIndicatorState(settings, ind) {
+      if (!settings || !ind) return;
+      ["bollinger", "rsi", "macd", "stoch"].forEach(key => { if (typeof ind[key] === "boolean") settings[key] = ind[key]; });
+    }
     function collectMarketIndexSettingsState() {
       return Object.fromEntries(marketIndexIds.map(id => {
         const settings = marketIndexSettingsFor(id);
@@ -9944,9 +15068,28 @@ HTML = r"""<!doctype html>
           volume: Boolean(settings.volume),
           logScale: Boolean(settings.logScale),
           visibleCount: settings.visibleCount || "300",
+          indicators: collectIndicatorState(settings),
           ma
         }];
       }));
+    }
+    function collectThemeChartSettingsState() {
+      const ma = {};
+      maWindows.forEach(windowSize => {
+        ma[windowSize] = Boolean(themeChartSettings[`ma${windowSize}`]);
+      });
+      return {
+        period: themeChartPeriodValue(),
+        minuteScope: themeChartMinuteScopeValue(),
+        dailyScope: themeChartDailyScopeValue(),
+        crosshair: Boolean(themeChartSettings.crosshair),
+        volume: Boolean(themeChartSettings.volume),
+        logScale: Boolean(themeChartSettings.logScale),
+        visibleCount: themeChartSettings.visibleCount || "300",
+        volumeRatio: themeChartVolumeRatio,
+        indicators: collectIndicatorState(themeChartSettings),
+        ma
+      };
     }
     function collectUiState() {
       const ma = {};
@@ -9965,6 +15108,12 @@ HTML = r"""<!doctype html>
           volume: $("chartVolume").checked,
           logScale: $("chartLogScale").checked,
           visibleCount: $("chartVisible").value || chartSettings.visibleCount,
+          indicators: {
+            bollinger: $("chartIndBollinger").checked,
+            rsi: $("chartIndRsi").checked,
+            macd: $("chartIndMacd").checked,
+            stoch: $("chartIndStoch").checked,
+          },
           ma,
           activePeriod: activeChartPeriod || "",
           minuteScope: selectedMinuteScope,
@@ -9993,7 +15142,8 @@ HTML = r"""<!doctype html>
           view: hukeState.themeView || "map",
           group: hukeState.themeGroup || "sector",
           size: hukeState.themeSize || "amount",
-          color: hukeState.themeColor || "pct"
+          color: hukeState.themeColor || "pct",
+          chart: collectThemeChartSettingsState()
         },
         details: collectDetailsState(),
         scroll: {x: window.scrollX || 0, y: window.scrollY || 0}
@@ -10017,17 +15167,32 @@ HTML = r"""<!doctype html>
     function restoreUiState(state = readUiState()) {
       restoredUiState = state || {};
       $("query").value = "";
-      if ($("terminalSearch")) $("terminalSearch").value = "";
+      setTerminalSearchValue("");
       if (restoredUiState && typeof restoredUiState === "object") delete restoredUiState.query;
       if (restoredUiState.cache && Array.from($("cache").options).some(option => option.value === restoredUiState.cache)) $("cache").value = restoredUiState.cache;
       restoreLlmModel(restoredUiState.llmModel || localStorage.getItem("krStockAgent.llmModel"));
       if (restoredUiState.llmEffort && ["minimal", "low", "medium", "high"].includes(restoredUiState.llmEffort)) $("llmEffort").value = restoredUiState.llmEffort;
       const theme = restoredUiState.theme || {};
       if (["map", "list", "both"].includes(String(theme.view || ""))) hukeState.themeView = String(theme.view);
-      if (["sector", "large", "business"].includes(String(theme.group || ""))) hukeState.themeGroup = String(theme.group);
+      if (theme.group !== undefined) hukeState.themeGroup = normalizeThemeGroup(theme.group);
       if (["amount", "amount20", "amountChange", "volumeChange"].includes(String(theme.size || ""))) hukeState.themeSize = String(theme.size);
       if (["pct", "relative", "newHigh", "amountChange"].includes(String(theme.color || ""))) hukeState.themeColor = String(theme.color);
       updateThemeSortButtons();
+      const themeChart = theme.chart || {};
+      if (periodOrder.includes(String(themeChart.period || ""))) hukeState.themeChart.period = String(themeChart.period);
+      if (minuteScopes.includes(String(themeChart.minuteScope || ""))) hukeState.themeChart.minuteScope = String(themeChart.minuteScope);
+      if (dailyScopes.includes(String(themeChart.dailyScope || ""))) hukeState.themeChart.dailyScope = String(themeChart.dailyScope);
+      if (typeof themeChart.crosshair === "boolean") themeChartSettings.crosshair = themeChart.crosshair;
+      if (typeof themeChart.volume === "boolean") themeChartSettings.volume = themeChart.volume;
+      if (typeof themeChart.logScale === "boolean") themeChartSettings.logScale = themeChart.logScale;
+      if (themeChart.visibleCount !== undefined) themeChartSettings.visibleCount = normalizeChartVisibleCount(themeChart.visibleCount, themeChartSettings.visibleCount || "300");
+      if (Number.isFinite(Number(themeChart.volumeRatio)) && Number(themeChart.volumeRatio) > 0) {
+        themeChartVolumeRatio = Math.max(0.12, Math.min(0.48, Number(themeChart.volumeRatio)));
+      }
+      applyIndicatorState(themeChartSettings, themeChart.indicators);
+      maWindows.forEach(windowSize => {
+        if (themeChart.ma && typeof themeChart.ma[windowSize] === "boolean") themeChartSettings[`ma${windowSize}`] = themeChart.ma[windowSize];
+      });
       const chart = restoredUiState.chart || {};
       restoreMaColorState(restoredUiState.maColors || chart.maColors || {});
       if (typeof chart.crosshair === "boolean") $("chartCrosshair").checked = chart.crosshair;
@@ -10037,6 +15202,11 @@ HTML = r"""<!doctype html>
       maWindows.forEach(windowSize => {
         if (chart.ma && typeof chart.ma[windowSize] === "boolean") $(`chartMA${windowSize}`).checked = chart.ma[windowSize];
       });
+      const ind = chart.indicators || {};
+      if (typeof ind.bollinger === "boolean") $("chartIndBollinger").checked = ind.bollinger;
+      if (typeof ind.rsi === "boolean") $("chartIndRsi").checked = ind.rsi;
+      if (typeof ind.macd === "boolean") $("chartIndMacd").checked = ind.macd;
+      if (typeof ind.stoch === "boolean") $("chartIndStoch").checked = ind.stoch;
       if (periodOrder.includes(chart.activePeriod)) activeChartPeriod = chart.activePeriod;
       if (minuteScopes.includes(String(chart.minuteScope || ""))) selectedMinuteScope = String(chart.minuteScope);
       if (dailyScopes.includes(String(chart.dailyScope || ""))) selectedDailyScope = String(chart.dailyScope);
@@ -10058,6 +15228,7 @@ HTML = r"""<!doctype html>
           if (typeof saved.volume === "boolean") settings.volume = saved.volume;
           if (typeof saved.logScale === "boolean") settings.logScale = saved.logScale;
           if (saved.visibleCount && ["30", "60", "120", "240", "300", "600", "all"].includes(String(saved.visibleCount))) settings.visibleCount = String(saved.visibleCount);
+          applyIndicatorState(settings, saved.indicators);
           maWindows.forEach(windowSize => {
             if (saved.ma && typeof saved.ma[windowSize] === "boolean") settings[`ma${windowSize}`] = saved.ma[windowSize];
           });
@@ -10070,6 +15241,7 @@ HTML = r"""<!doctype html>
           if (typeof marketIndex.volume === "boolean") settings.volume = marketIndex.volume;
           if (typeof marketIndex.logScale === "boolean") settings.logScale = marketIndex.logScale;
           if (marketIndex.visibleCount && ["30", "60", "120", "240", "300", "600", "all"].includes(String(marketIndex.visibleCount))) settings.visibleCount = String(marketIndex.visibleCount);
+          applyIndicatorState(settings, marketIndex.indicators);
           maWindows.forEach(windowSize => {
             if (marketIndex.ma && typeof marketIndex.ma[windowSize] === "boolean") settings[`ma${windowSize}`] = marketIndex.ma[windowSize];
           });
@@ -10166,6 +15338,7 @@ HTML = r"""<!doctype html>
     function renderChart(chart, pending = false) {
       chartPayload = chart || {};
       window.chartPayload = chartPayload;
+      recomputeAllChartIndicators(chartPayload);  // 보조지표(볼린저/RSI/MACD/스토캐스틱) 계산
       const keys = chartPeriods(chartPayload);
       const panel = $("chartPanel");
       const empty = $("chartEmpty");
@@ -10211,6 +15384,93 @@ HTML = r"""<!doctype html>
         else ctx.lineTo(x, y);
       });
       if (started) ctx.stroke();
+    }
+    function oscLabelText(key) {
+      return key === "rsi" ? "RSI(14)" : key === "macd" ? "MACD(12,26,9)" : key === "stoch" ? "Stoch(14,3)" : key;
+    }
+    function enabledOscKeys(settings) {
+      const keys = [];
+      if (settings && settings.rsi) keys.push("rsi");
+      if (settings && settings.macd) keys.push("macd");
+      if (settings && settings.stoch) keys.push("stoch");
+      return keys;
+    }
+    function oscBlockHeight(settings, H) {
+      const oscKeys = enabledOscKeys(settings);
+      const OSC_H = Math.max(46, Math.min(96, Math.round(H * 0.15)));
+      const OSC_GAP = 12;
+      return {oscKeys, OSC_H, OSC_GAP, oscBlock: oscKeys.length * (OSC_GAP + OSC_H)};
+    }
+    function buildOscPanesFrom(oscKeys, startY, OSC_H, OSC_GAP) {
+      let cursor = startY;
+      const panes = [];
+      (oscKeys || []).forEach(key => {
+        const top = cursor + OSC_GAP;
+        const bottom = top + OSC_H;
+        panes.push({key, top, bottom});
+        cursor = bottom;
+      });
+      return panes;
+    }
+    function chartIndicatorsActive(settings) {
+      return Boolean(settings && (settings.bollinger || settings.rsi || settings.macd || settings.stoch));
+    }
+    function drawBollingerOverlay(ctx, candles, settings, mapX, mapY, scaleX, scaleY) {
+      if (!settings || !settings.bollinger) return;
+      const color = (settings.indColors && settings.indColors.bollinger) || "#38bdf8";
+      drawLine(ctx, candles.map(c => c.bbUpper), color, mapX, mapY, {scaleX, scaleY});
+      drawLine(ctx, candles.map(c => c.bbLower), color, mapX, mapY, {scaleX, scaleY});
+      drawLine(ctx, candles.map(c => c.bbMid), "rgba(148,163,184,.7)", mapX, mapY, {scaleX, scaleY});
+    }
+    function drawOscillatorPane(ctx, pane, opts) {
+      const {candles, mapX, bodyW, pad, W, hairline, scaleX, scaleY, indColors} = opts;
+      const key = pane.key, top = pane.top, bottom = pane.bottom;
+      const h = Math.max(1, bottom - top);
+      const left = pad.left, right = W - pad.right;
+      ctx.save();
+      ctx.font = "10px ui-sans-serif, system-ui";
+      ctx.strokeStyle = "rgba(148,163,184,.18)";
+      ctx.lineWidth = hairline;
+      ctx.beginPath(); ctx.moveTo(left, crispPixel(top - 7, scaleY)); ctx.lineTo(right, crispPixel(top - 7, scaleY)); ctx.stroke();
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(oscLabelText(key), left + 2, top + 10);
+      if (key === "rsi" || key === "stoch") {
+        const yOf = v => top + (100 - Number(v)) / 100 * h;
+        [key === "rsi" ? 70 : 80, 50, key === "rsi" ? 30 : 20].forEach((lvl, gi) => {
+          const y = crispPixel(yOf(lvl), scaleY);
+          ctx.strokeStyle = gi === 1 ? "rgba(148,163,184,.12)" : "rgba(148,163,184,.22)";
+          ctx.setLineDash(gi === 1 ? [] : [3, 3]);
+          ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = "#64748b"; ctx.fillText(String(lvl), right + 6, y + 3);
+        });
+        if (key === "rsi") {
+          drawLine(ctx, candles.map(c => c.rsi), indColors.rsi || "#f59e0b", mapX, yOf, {scaleX, scaleY});
+        } else {
+          drawLine(ctx, candles.map(c => c.stochK), indColors.stoch || "#a78bfa", mapX, yOf, {scaleX, scaleY});
+          drawLine(ctx, candles.map(c => c.stochD), "#f472b6", mapX, yOf, {scaleX, scaleY});
+        }
+      } else if (key === "macd") {
+        let mx = 0;
+        candles.forEach(c => ["macd", "macdSignal", "macdHist"].forEach(k => { const v = Number(c[k]); if (Number.isFinite(v)) mx = Math.max(mx, Math.abs(v)); }));
+        mx = mx || 1;
+        const yOf = v => top + (mx - Number(v)) / (2 * mx) * h;
+        const zy = crispPixel(yOf(0), scaleY);
+        ctx.strokeStyle = "rgba(148,163,184,.18)";
+        ctx.beginPath(); ctx.moveTo(left, zy); ctx.lineTo(right, zy); ctx.stroke();
+        ctx.fillStyle = "#64748b"; ctx.fillText("0", right + 6, zy + 3);
+        candles.forEach((c, idx) => {
+          const v = Number(c.macdHist);
+          if (!Number.isFinite(v)) return;
+          const x = mapX(idx);
+          const y0 = yOf(0), y1 = yOf(v);
+          ctx.fillStyle = v >= 0 ? "rgba(239,68,68,.5)" : "rgba(59,130,246,.5)";
+          ctx.fillRect(crispRect(x - bodyW / 2, scaleX), crispRect(Math.min(y0, y1), scaleY), crispSize(bodyW, scaleX), crispSize(Math.abs(y1 - y0), scaleY));
+        });
+        drawLine(ctx, candles.map(c => c.macd), indColors.macd || "#22d3ee", mapX, yOf, {scaleX, scaleY});
+        drawLine(ctx, candles.map(c => c.macdSignal), "#f97316", mapX, yOf, {scaleX, scaleY});
+      }
+      ctx.restore();
     }
     function candleDateKey(candle) {
       const digits = String(candle && candle.time || "").replace(/\D/g, "");
@@ -10304,7 +15564,216 @@ HTML = r"""<!doctype html>
       ctx.fillRect(bodyX, bodyY, bodyWidth, bodyHeight);
       return {bodyX, bodyY, bodyWidth, bodyHeight};
     }
+    // ===== TradingView Lightweight Charts 이관 (메인 priceChart 전용, Phase 1) =====
+    // CDN(window.LightweightCharts)이 로드된 경우에만 LWC 경로를 쓰고, 없으면/실패하면 기존 canvas drawChart로 폴백한다.
+    let priceLwc = null;             // {chart, candle, volume, ma:{}, bb:{}, intraday, viewKey, candleByKey}
+    let priceLwcPendingFit = false;  // resetChartView 등에서 강제 재적합 요청
+    let lwcDisabled = false;         // 런타임 렌더 실패 시 세션 동안 캔버스로 안전 폴백
+    function lwcAvailable() {
+      return !lwcDisabled && !!(window.LightweightCharts && typeof window.LightweightCharts.createChart === "function");
+    }
+    function lwcTimeForCandle(candle, intraday) {
+      // 캔들 time: 분봉=yyyymmddhhmmss(14자리, KST), 일/주=yyyymmdd(8자리), 월=yyyymm(6자리 가능), 년=yyyy(4자리 가능).
+      const digits = String((candle && candle.time) || "").replace(/\D/g, "");
+      if (intraday) {
+        if (digits.length < 12) return null;
+        const y = +digits.slice(0, 4), mo = +digits.slice(4, 6), d = +digits.slice(6, 8);
+        const h = +digits.slice(8, 10), mi = +digits.slice(10, 12), s = digits.length >= 14 ? +digits.slice(12, 14) : 0;
+        // KST 벽시계를 UTC로 인코딩 → LWC가 UTC로 그려도 시간축에 KST 시각이 그대로 보인다. (분봉은 UNIX 초 정수)
+        const ms = Date.UTC(y, mo - 1, d, h, mi, s);
+        return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+      }
+      if (digits.length >= 8) return {year: +digits.slice(0, 4), month: +digits.slice(4, 6), day: +digits.slice(6, 8)};
+      if (digits.length === 6) return {year: +digits.slice(0, 4), month: +digits.slice(4, 6), day: 1};
+      if (digits.length === 4) return {year: +digits.slice(0, 4), month: 1, day: 1};
+      return null;
+    }
+    function lwcTimeKey(t) {
+      if (t == null) return "";
+      if (typeof t === "number") return String(t);
+      if (typeof t === "object") return `${t.year}-${t.month}-${t.day}`;
+      return String(t);
+    }
+    function lwcTimeCompare(a, b) {
+      const va = typeof a === "number" ? a : (a.year * 10000 + a.month * 100 + a.day);
+      const vb = typeof b === "number" ? b : (b.year * 10000 + b.month * 100 + b.day);
+      return va - vb;
+    }
+    function destroyPriceLwc() {
+      if (priceLwc && priceLwc.chart) {
+        try { priceLwc.chart.remove(); } catch (e) {}
+      }
+      priceLwc = null;
+    }
+    function createPriceLwc(intraday) {
+      const el = $("priceChartLwc");
+      const LWC = window.LightweightCharts;
+      const chart = LWC.createChart(el, {
+        autoSize: true,
+        layout: {background: {type: "solid", color: "#000"}, textColor: "#cbd5e1", fontSize: 11},
+        grid: {vertLines: {color: "rgba(148,163,184,.08)"}, horzLines: {color: "rgba(148,163,184,.12)"}},
+        rightPriceScale: {borderColor: "rgba(148,163,184,.22)", scaleMargins: {top: 0.08, bottom: 0.26}},
+        timeScale: {borderColor: "rgba(148,163,184,.22)", timeVisible: intraday, secondsVisible: false, rightOffset: 6, fixLeftEdge: true, fixRightEdge: true, lockVisibleTimeRangeOnResize: true},
+        crosshair: {mode: LWC.CrosshairMode.Normal},
+        localization: {locale: "ko-KR"}
+      });
+      const candle = chart.addCandlestickSeries({
+        upColor: "#ef4444", downColor: "#3b82f6",
+        borderUpColor: "#ef4444", borderDownColor: "#3b82f6",
+        wickUpColor: "#ef4444", wickDownColor: "#3b82f6",
+        priceLineVisible: false, lastValueVisible: true
+      });
+      const volume = chart.addHistogramSeries({priceFormat: {type: "volume"}, priceScaleId: "", lastValueVisible: false, priceLineVisible: false});
+      volume.priceScale().applyOptions({scaleMargins: {top: 0.8, bottom: 0}});
+      priceLwc = {chart, candle, volume, ma: {}, bb: {}, intraday, viewKey: "", candleByKey: {}};
+      chart.subscribeCrosshairMove(param => updatePriceLwcLegend(param));
+      return priceLwc;
+    }
+    function restoreCanvasChartVisibility() {
+      const canvas = $("priceChart"); if (canvas) canvas.classList.remove("lwc-hidden");
+      const el = $("priceChartLwc"); if (el) el.style.display = "none";
+      const legend = $("priceChartLwcLegend"); if (legend) legend.style.display = "none";
+      const canvasLegend = $("chartLegend"); if (canvasLegend) canvasLegend.style.display = "";
+    }
+    function syncPriceLwcMa(rows) {
+      const lwc = priceLwc;
+      maWindows.forEach(w => {
+        const active = !!chartSettings[`ma${w}`];
+        if (active) {
+          if (!lwc.ma[w]) {
+            lwc.ma[w] = lwc.chart.addLineSeries({color: maColor(w), lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false});
+          } else {
+            lwc.ma[w].applyOptions({color: maColor(w)});
+          }
+          const data = [];
+          rows.forEach(({t, c}) => { const v = Number(c[`ma${w}`]); if (Number.isFinite(v) && v > 0) data.push({time: t, value: v}); });
+          lwc.ma[w].setData(data);
+        } else if (lwc.ma[w]) {
+          try { lwc.chart.removeSeries(lwc.ma[w]); } catch (e) {}
+          delete lwc.ma[w];
+        }
+      });
+    }
+    function syncPriceLwcBollinger(rows) {
+      const lwc = priceLwc;
+      const indColors = chartSettings.indColors || {};
+      const specs = [["bbUpper", indColors.bollinger || "#38bdf8"], ["bbLower", indColors.bollinger || "#38bdf8"], ["bbMid", "rgba(148,163,184,.7)"]];
+      if (chartSettings.bollinger) {
+        specs.forEach(([field, color]) => {
+          if (!lwc.bb[field]) {
+            lwc.bb[field] = lwc.chart.addLineSeries({color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false});
+          } else {
+            lwc.bb[field].applyOptions({color});
+          }
+          const data = [];
+          rows.forEach(({t, c}) => { const v = Number(c[field]); if (Number.isFinite(v) && v > 0) data.push({time: t, value: v}); });
+          lwc.bb[field].setData(data);
+        });
+      } else {
+        Object.keys(lwc.bb).forEach(field => { try { lwc.chart.removeSeries(lwc.bb[field]); } catch (e) {} delete lwc.bb[field]; });
+      }
+    }
+    function applyPriceLwcVisibleRange(total) {
+      const ts = priceLwc.chart.timeScale();
+      const vc = chartSettings.visibleCount;
+      if (vc === "all" || !total) { ts.fitContent(); return; }
+      const n = Math.max(1, Math.min(total, Number(vc) || 300));
+      ts.setVisibleLogicalRange({from: total - n - 0.5, to: total - 0.5});
+    }
+    function updatePriceLwcSub(item, period, allCandles) {
+      const sub = $("chartSub");
+      if (!sub) return;
+      const liveText = lastChartTick && lastChartTick.current_price ? ` · 실시간 ${formatNumber(lastChartTick.current_price)}원 ${formatTickClock(lastChartTick.collected_at)}` : "";
+      sub.textContent = `${chartPayload.symbol || ""} · ${item.label || period} · ${allCandles.length}봉 · ${item.api_id || ""} · ${item.collected_at || chartPayload.collected_at || ""}${liveText}`;
+    }
+    function updatePriceLwcLegend(param) {
+      const legend = $("priceChartLwcLegend");
+      if (!legend || !priceLwc) return;
+      let c = null;
+      if (param && param.time != null) c = priceLwc.candleByKey[lwcTimeKey(param.time)] || null;
+      if (!c) {
+        const item = chartPayload.periods && chartPayload.periods[activeChartPeriod];
+        const arr = item && item.candles ? item.candles : [];
+        c = arr[arr.length - 1] || null;
+      }
+      if (!c) { legend.innerHTML = ""; return; }
+      const up = Number(c.close) >= Number(c.open);
+      const col = up ? "#ef4444" : "#3b82f6";
+      const parts = [`<span class="legend-pill">${escapeHtml(c.label || c.time || "")}</span>`,
+        `<span class="legend-pill" style="color:${col}">O ${formatNumber(c.open)} H ${formatNumber(c.high)} L ${formatNumber(c.low)} C ${formatNumber(c.close)}</span>`];
+      if (chartSettings.volume) parts.push(`<span class="legend-pill">Vol ${formatNumber(c.volume)}</span>`);
+      maWindows.forEach(w => {
+        if (chartSettings[`ma${w}`]) { const v = Number(c[`ma${w}`]); if (Number.isFinite(v)) parts.push(`<span class="legend-pill" style="color:${maColor(w)}">MA${w} ${formatNumber(v)}</span>`); }
+      });
+      legend.innerHTML = parts.join("");
+    }
+    function renderPriceLwc(period) {
+      const item = chartPayload.periods && chartPayload.periods[period];
+      const allCandles = item && item.candles ? item.candles : [];
+      const el = $("priceChartLwc");
+      const legend = $("priceChartLwcLegend");
+      const empty = $("chartEmpty");
+      if (!el) throw new Error("priceChartLwc container missing");
+      // 캔버스 및 캔버스용 오버레이 숨기고 LWC 표시
+      $("priceChart").classList.add("lwc-hidden");
+      el.style.display = "block";
+      const canvasLegend = $("chartLegend"); if (canvasLegend) canvasLegend.style.display = "none";
+      const canvasTooltip = $("chartTooltip"); if (canvasTooltip) canvasTooltip.classList.add("hidden");
+      const volResize = $("chartVolumeResize"); if (volResize) volResize.classList.remove("is-visible");
+      if (!allCandles.length) {
+        if (empty) empty.textContent = "차트 데이터 없음";
+        if (priceLwc) { try { priceLwc.candle.setData([]); priceLwc.volume.setData([]); } catch (e) {} }
+        if (legend) legend.style.display = "none";
+        return;
+      }
+      if (empty) empty.textContent = "";
+      readChartSettings();
+      recomputeMovingAverages(allCandles);  // 서버 maN 보정 + 실시간 append 대비(캔버스 경로와 동일 계산 재사용)
+      const intraday = period === "minute";
+      if (!priceLwc || priceLwc.intraday !== intraday) { destroyPriceLwc(); createPriceLwc(intraday); }
+      else { priceLwc.chart.applyOptions({timeScale: {timeVisible: intraday, secondsVisible: false}}); }
+      const lwc = priceLwc;
+      // 시간 매핑 + 오름차순 정렬 + 중복 제거(LWC는 유일·오름차순 time 요구)
+      const mapped = [];
+      allCandles.forEach(c => { const t = lwcTimeForCandle(c, intraday); if (t != null) mapped.push({t, c}); });
+      mapped.sort((a, b) => lwcTimeCompare(a.t, b.t));
+      const rows = [];
+      const byKey = {};
+      const candleData = [], volData = [];
+      mapped.forEach(({t, c}) => {
+        const key = lwcTimeKey(t);
+        if (key in byKey) return;
+        const o = Number(c.open), h = Number(c.high), l = Number(c.low), cl = Number(c.close);
+        if (![o, h, l, cl].every(Number.isFinite)) return;
+        byKey[key] = c;
+        rows.push({t, c});
+        candleData.push({time: t, open: o, high: h, low: l, close: cl});
+        const up = cl >= o;
+        volData.push({time: t, value: Number(c.volume) || 0, color: up ? "rgba(239,68,68,.5)" : "rgba(59,130,246,.5)"});
+      });
+      lwc.candleByKey = byKey;
+      lwc.candle.setData(candleData);
+      if (chartSettings.volume) { lwc.volume.setData(volData); lwc.volume.applyOptions({visible: true}); }
+      else { lwc.volume.setData([]); lwc.volume.applyOptions({visible: false}); }
+      lwc.chart.priceScale("right").applyOptions({mode: chartSettings.logScale ? window.LightweightCharts.PriceScaleMode.Logarithmic : window.LightweightCharts.PriceScaleMode.Normal});
+      syncPriceLwcMa(rows);
+      syncPriceLwcBollinger(rows);
+      const viewKey = `${chartPayload.symbol || ""}|${period}|${chartSettings.visibleCount}`;
+      if (priceLwcPendingFit || viewKey !== lwc.viewKey) {
+        applyPriceLwcVisibleRange(candleData.length);
+        lwc.viewKey = viewKey;
+        priceLwcPendingFit = false;
+      }
+      updatePriceLwcSub(item, period, allCandles);
+      if (legend) legend.style.display = "flex";
+      updatePriceLwcLegend(null);
+    }
     function drawChart(period) {
+      if (lwcAvailable()) {
+        try { renderPriceLwc(period); return; }
+        catch (err) { console.error("LWC 렌더 실패 → 캔버스 폴백", err); lwcDisabled = true; destroyPriceLwc(); }
+      }
+      restoreCanvasChartVisibility();
       const item = chartPayload.periods && chartPayload.periods[period];
       const allCandles = item && item.candles ? item.candles : [];
       const canvas = $("priceChart");
@@ -10322,7 +15791,16 @@ HTML = r"""<!doctype html>
       const pad = {left: 58, right: 76, top: 44, bottom: 30};
       const volumeBounds = chartVolumeHeightBounds(H, pad);
       const volH = chartSettings.volume ? chartVolumeHeight(H, pad) : 0;
-      const priceBottom = chartSettings.volume ? H - pad.bottom - volH - 16 : H - pad.bottom;
+      // 가격 패널 아래로 거래량 + 활성 오실레이터(RSI/MACD/스토캐스틱) 패널을 세로로 쌓는다.
+      const oscKeys = [];
+      if (chartSettings.rsi) oscKeys.push("rsi");
+      if (chartSettings.macd) oscKeys.push("macd");
+      if (chartSettings.stoch) oscKeys.push("stoch");
+      const OSC_H = Math.max(60, Math.min(110, Math.round(H * 0.16)));
+      const OSC_GAP = 14;
+      const volBlock = chartSettings.volume ? (18 + volH) : 0;
+      const oscBlock = oscKeys.length * (OSC_GAP + OSC_H);
+      const priceBottom = Math.max(pad.top + 80, H - pad.bottom - volBlock - oscBlock);
       const priceTop = pad.top;
       const priceH = Math.max(120, priceBottom - priceTop);
       const plotW = Math.max(10, W - pad.left - pad.right);
@@ -10369,8 +15847,18 @@ HTML = r"""<!doctype html>
         const mapped = useLogScale ? Math.log(value) : value;
         return priceTop + (axisMax - mapped) / axisRange * priceH;
       };
-      const volTop = chartSettings.volume ? priceBottom + 18 : priceBottom;
-      const volBottom = H - pad.bottom;
+      const chartBottom = H - pad.bottom;
+      let paneCursor = priceBottom;
+      let volTop = priceBottom;
+      let volBottom = priceBottom;
+      if (chartSettings.volume) { volTop = priceBottom + 18; volBottom = volTop + volH; paneCursor = volBottom; }
+      const oscPanes = [];
+      oscKeys.forEach(key => {
+        const top = paneCursor + OSC_GAP;
+        const bottom = top + OSC_H;
+        oscPanes.push({key, top, bottom});
+        paneCursor = bottom;
+      });
       const volumeSeparatorY = chartSettings.volume ? priceBottom + 9 : null;
 
       ctx.fillStyle = "#000";
@@ -10389,10 +15877,10 @@ HTML = r"""<!doctype html>
       for (let i = 0; i <= 4; i++) {
         const idx = Math.floor((candles.length - 1) * i / 4);
         const x = crispPixel(mapX(idx), scaleX);
-        ctx.beginPath(); ctx.moveTo(x, priceTop); ctx.lineTo(x, volBottom); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x, priceTop); ctx.lineTo(x, chartBottom); ctx.stroke();
         ctx.fillText(String(candles[idx].label || ""), Math.max(6, x - 28), H - 10);
       }
-      drawChartDaySeparators(ctx, candles, {period, mapX, step, priceTop, volBottom, scaleX, scaleY});
+      drawChartDaySeparators(ctx, candles, {period, mapX, step, priceTop, volBottom: chartBottom, scaleX, scaleY});
       candles.forEach((c, idx) => {
         const x = mapX(idx);
         const cx = crispPixel(x, scaleX);
@@ -10419,12 +15907,20 @@ HTML = r"""<!doctype html>
       maWindows.forEach(windowSize => {
         if (chartSettings[`ma${windowSize}`]) drawLine(ctx, candles.map(c => c[`ma${windowSize}`]), maColor(windowSize), mapX, mapY, {scaleX, scaleY});
       });
+      const indColors = chartSettings.indColors || {};
+      if (chartSettings.bollinger) {
+        const bbColor = indColors.bollinger || "#38bdf8";
+        drawLine(ctx, candles.map(c => c.bbUpper), bbColor, mapX, mapY, {scaleX, scaleY});
+        drawLine(ctx, candles.map(c => c.bbLower), bbColor, mapX, mapY, {scaleX, scaleY});
+        drawLine(ctx, candles.map(c => c.bbMid), "rgba(148,163,184,.7)", mapX, mapY, {scaleX, scaleY});
+      }
       if (chartSettings.volume) {
         ctx.strokeStyle = "rgba(148,163,184,.18)";
         ctx.lineWidth = hairline;
         const y = crispPixel(priceBottom + 9, scaleY);
         ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(W - pad.right, y); ctx.stroke();
       }
+      oscPanes.forEach(pane => drawOscillatorPane(ctx, pane, {candles, mapX, step, bodyW, pad, W, hairline, scaleX, scaleY, indColors}));
 
       const summary = item.summary || {};
       const liveText = lastChartTick && lastChartTick.current_price ? ` · 실시간 ${formatNumber(lastChartTick.current_price)}원 ${formatTickClock(lastChartTick.collected_at)}` : "";
@@ -10439,7 +15935,7 @@ HTML = r"""<!doctype html>
       });
       $("chartLegend").innerHTML = `
         ${legendParts.join("")}`;
-      chartDrawState = {candles, allCandles, view, mapX, mapY, minP, maxP, axisMin, axisMax, useLogScale, pad, W, H, priceTop, priceBottom, volTop, volBottom, volH, volumeBounds, volumeSeparatorY, step, panStep: step / Math.max(1, display.groupSize), displayGroupSize: display.groupSize, plotW, period, scaleX, scaleY};
+      chartDrawState = {candles, allCandles, view, mapX, mapY, minP, maxP, axisMin, axisMax, useLogScale, pad, W, H, priceTop, priceBottom, volTop, volBottom, volH, volumeBounds, volumeSeparatorY, oscPanes, chartBottom, step, panStep: step / Math.max(1, display.groupSize), displayGroupSize: display.groupSize, plotW, period, scaleX, scaleY};
       updateChartVolumeResizeHandle(chartDrawState);
     }
     function updateChartCrosshair(event) {
@@ -10452,7 +15948,7 @@ HTML = r"""<!doctype html>
       const rect = canvas.getBoundingClientRect();
       const x = event.clientX - rect.left;
       const y = event.clientY - rect.top;
-      const {candles, pad, W, H, step, mapX, mapY, volTop, volBottom} = chartDrawState;
+      const {candles, pad, W, H, step, mapX, mapY, volTop, volBottom, chartBottom} = chartDrawState;
       if (x < pad.left || x > W - pad.right || y < pad.top || y > H - pad.bottom) {
         $("chartTooltip").classList.add("hidden");
         drawChart(activeChartPeriod);
@@ -10471,7 +15967,7 @@ HTML = r"""<!doctype html>
       const cy = crispPixel(y, scaleY);
       ctx.strokeStyle = "rgba(226,232,240,.35)";
       ctx.setLineDash([4,4]);
-      ctx.beginPath(); ctx.moveTo(cx, pad.top); ctx.lineTo(cx, volBottom); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cx, pad.top); ctx.lineTo(cx, chartBottom || volBottom); ctx.stroke();
       ctx.beginPath(); ctx.moveTo(pad.left, cy); ctx.lineTo(W - pad.right, cy); ctx.stroke();
       ctx.setLineDash([]);
       const tip = $("chartTooltip");
@@ -10595,13 +16091,13 @@ HTML = r"""<!doctype html>
       $("stockPrice").textContent = stock.price_display && stock.price_display !== "주가 확인 필요" ? stock.price_display : (pending ? "분석 중" : "주가 확인 필요");
       $("stockChange").textContent = `${stock.change_label || "등락률"} ${stock.change_display && stock.change_display !== "등락률 확인 필요" ? stock.change_display : (pending ? "분석 중" : "확인 필요")}`;
       $("stockChange").className = `stock-change ${escapeHtml(stock.tone || "missing")}`;
-      $("stockMeta").textContent = stock.meta || (pending ? "Kiwoom SOR 원자료 확인 중" : "");
       $("symbol").textContent = "";
       $("rating").textContent = decision.final_rating || (pending ? "분석 중" : "-");
       $("risk").textContent = decision.risk_level ? riskLevelLabel(decision.risk_level) : (pending ? "분석 중" : "-");
       const brief = decision.summary || data.summary || (pending ? "분석 중" : "");
-      $("summary").textContent = brief;
-      $("briefSummary").classList.toggle("hidden", !brief);
+      const briefRows = Array.isArray(data.brief_summary) ? data.brief_summary : [];
+      $("summary").innerHTML = briefSummaryHtml(briefRows, brief);
+      $("briefSummary").classList.toggle("hidden", !brief && !briefRows.length);
       renderSupply(data.supply_summary || [], pending);
       renderChart(data.chart || {}, pending);
       updateChartRuntime(data);
@@ -10612,19 +16108,29 @@ HTML = r"""<!doctype html>
       renderDebate(data, pending);
       renderTraderScenario(data.trader_scenario || {}, pending);
       renderRiskReviews(data.risk_reviews || [], pending);
-      renderDataQuality(data, pending);
       const ruleRows = data.short_term_rule_summary || [];
-      $("rules").innerHTML = ruleRows.length ? ruleRows.map(row => `
+      $("rules").innerHTML = ruleRows.length ? ruleRows.map(row => {
+        // best_for = 이 기법이 먹히는 장세/종목. confidence(0~1) = 진짜 신뢰도(score는 부합 점수).
+        const bestFor = cleanDisplayText(row.best_for || "");
+        const conf = Number(row.confidence);
+        const confHtml = Number.isFinite(conf) && conf > 0 ? `<span class="rule-sub">신뢰 ${Math.round(conf * 100)}%</span>` : "";
+        // risks가 비면 must_check_next(다음 확인)로 폴백해 죽은 열을 살린다.
+        const riskItems = (row.bad_or_missing_reasons || []).length
+          ? row.bad_or_missing_reasons
+          : (row.must_check_next || []).map(item => `다음 확인: ${item}`);
+        // 분류(group)는 대부분 기법명의 축약 중복이라 열 대신 기법명 옆 작은 태그로만 표시.
+        const groupTag = row.group && row.group !== "기타" ? `<span class="rule-tag">${escapeHtml(row.group)}</span>` : "";
+        return `
         <tr>
-          <td>${escapeHtml(row.group || "기타")}</td>
-          <td><strong>${escapeHtml(row.name)}</strong></td>
-          <td>${badge(row.verdict)}</td>
+          <td><strong>${escapeHtml(row.name)}</strong>${groupTag}${bestFor ? `<span class="rule-sub">${escapeHtml(bestFor)}</span>` : ""}</td>
+          <td>${badge(row.verdict)}${confHtml}</td>
           <td>${escapeHtml(row.score)}</td>
           <td>${textList(row.good_reasons, "확인 부족")}</td>
-          <td>${textList(row.bad_or_missing_reasons, "없음")}</td>
+          <td>${textList(riskItems, "없음")}</td>
           <td>${escapeHtml(cleanDisplayText(row.entry || "-"))}</td>
           <td>${escapeHtml(cleanDisplayText(row.exit || "-"))}</td>
-        </tr>`).join("") : `<tr><td colspan="8">${escapeHtml(pending ? "분석 중" : "결과 없음")}</td></tr>`;
+        </tr>`;
+      }).join("") : `<tr><td colspan="7">${escapeHtml(pending ? "분석 중" : "결과 없음")}</td></tr>`;
       $("markdown").textContent = data.markdown ? cleanDisplayText(data.markdown) : (pending ? "분석 중" : "");
       resultBox.classList.remove("hidden");
       installResizableBoxes(resultBox);
@@ -10663,12 +16169,53 @@ HTML = r"""<!doctype html>
       });
     }
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-    async function pollJob(jobId) {
+    const analysisSessionKey = "krStockAgent.analysisClientSessionId";
+    const analysisClientSessionId = (() => {
+      try {
+        let value = sessionStorage.getItem(analysisSessionKey);
+        if (!value) {
+          value = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+          sessionStorage.setItem(analysisSessionKey, value);
+        }
+        return value;
+      } catch (_) {
+        return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      }
+    })();
+    let activeAnalysisJobId = "";
+    let activeAnalysisRunId = 0;
+    let activeAnalysisController = null;
+    function nextAnalysisRunId() {
+      activeAnalysisRunId += 1;
+      return activeAnalysisRunId;
+    }
+    function isActiveAnalysis(runId, jobId = "") {
+      return runId === activeAnalysisRunId && (!jobId || !activeAnalysisJobId || jobId === activeAnalysisJobId);
+    }
+    async function cancelActiveAnalysis() {
+      const jobId = activeAnalysisJobId;
+      activeAnalysisJobId = "";
+      if (activeAnalysisController) {
+        activeAnalysisController.abort();
+        activeAnalysisController = null;
+      }
+      if (!jobId) return;
+      try {
+        await fetch("/api/analyze/cancel", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({job_id: jobId})
+        });
+      } catch (_) {}
+    }
+    async function pollJob(jobId, runId) {
       let lastPartial = "";
       while (true) {
         await sleep(1000);
+        if (!isActiveAnalysis(runId, jobId)) return;
         const res = await fetch(`/api/analyze/job?job_id=${encodeURIComponent(jobId)}`);
         const job = await res.json();
+        if (!isActiveAnalysis(runId, jobId)) return;
         if (!res.ok || job.error) throw new Error(job.error || "분석 상태 확인 실패");
         if (job.partial) {
           const partialKey = JSON.stringify({
@@ -10679,18 +16226,23 @@ HTML = r"""<!doctype html>
             summary: job.partial.decision && job.partial.decision.summary
           });
           if (partialKey !== lastPartial) {
+            if (!isActiveAnalysis(runId, jobId)) return;
             render(job.partial);
             lastPartial = partialKey;
           }
         }
         if (job.status === "done") {
+          if (!isActiveAnalysis(runId, jobId)) return;
           setStatus("", "hidden");
           render(job.result || job.partial);
+          activeAnalysisJobId = "";
           return;
         }
+        if (job.status === "canceled") return;
         if (job.status === "error") {
           throw new Error(job.error || job.message || "분석 실패");
         }
+        if (!isActiveAnalysis(runId, jobId)) return;
         setStatus(job.message || "분석 중");
       }
     }
@@ -10700,7 +16252,10 @@ HTML = r"""<!doctype html>
         setStatus("검색어, 종목명 또는 6자리 코드를 입력하세요.", "error");
         return;
       }
-      runBtn.disabled = true;
+      const runId = nextAnalysisRunId();
+      await cancelActiveAnalysis();
+      const controller = new AbortController();
+      activeAnalysisController = controller;
       stopChartRealtime();
       currentChartSymbol = "";
       currentSupplySymbol = "";
@@ -10732,21 +16287,29 @@ HTML = r"""<!doctype html>
             llm_reasoning_effort: llmEffort,
             use_llm_router: true,
             analysis_engine: "llm",
+            client_session_id: analysisClientSessionId,
+            client_run_id: runId,
             async: true
-          })
+          }),
+          signal: controller.signal
         });
         const data = await res.json();
+        if (!isActiveAnalysis(runId)) return;
         if (!res.ok || data.error) throw new Error(data.error || "분석 실패");
-        if (data.partial) render(data.partial);
         if (data.job_id) {
-          await pollJob(data.job_id);
+          activeAnalysisJobId = data.job_id;
+          if (data.partial && isActiveAnalysis(runId, data.job_id)) render(data.partial);
+          await pollJob(data.job_id, runId);
           return;
         }
+        if (data.partial) render(data.partial);
         setStatus("", "hidden");
         render(data);
       } catch (err) {
-        setStatus(err.message || String(err), "error");
+        if (err && err.name === "AbortError") return;
+        if (isActiveAnalysis(runId)) setStatus(err.message || String(err), "error");
       } finally {
+        if (isActiveAnalysis(runId)) activeAnalysisController = null;
         runBtn.disabled = false;
       }
     }
@@ -10818,6 +16381,45 @@ HTML = r"""<!doctype html>
       setMaMenuOpen($("chartMaOptions").classList.contains("hidden"));
     });
     $("chartMaOptions").addEventListener("click", event => event.stopPropagation());
+    ["chartIndBollinger", "chartIndRsi", "chartIndMacd", "chartIndStoch", "chartIndColorBollinger", "chartIndColorRsi", "chartIndColorMacd", "chartIndColorStoch"].forEach(id => {
+      const el = $(id);
+      if (!el) return;
+      const evt = el.type === "color" ? "input" : "change";
+      el.addEventListener(evt, () => {
+        readChartSettings();
+        $("chartTooltip").classList.add("hidden");
+        if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+        scheduleSaveUiState();
+      });
+      if (el.type === "color") el.addEventListener("click", event => event.stopPropagation());
+    });
+    $("chartIndMenuButton").addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      setIndMenuOpen($("chartIndOptions").classList.contains("hidden"));
+    });
+    $("chartIndOptions").addEventListener("click", event => event.stopPropagation());
+    // 발굴·진단 차트 툴바(이평선/지표/체크) — 다른 차트와 동일하게 동작.
+    [...maWindows.map(w => `discChartMA${w}`), "discChartVolume", "discChartCrosshair", "discChartLogScale", "discChartIndBollinger", "discChartIndRsi", "discChartIndMacd", "discChartIndStoch", ...["Bollinger", "Rsi", "Macd", "Stoch"].map(k => `discChartIndColor${k}`)].forEach(id => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener(el.type === "color" ? "input" : "change", () => { readDiscoveryChartSettings(); redrawDiscoveryChart(); });
+      if (el.type === "color") el.addEventListener("click", event => event.stopPropagation());
+    });
+    maWindows.forEach(w => {
+      const col = $(`discChartMAColor${w}`);
+      if (col) { col.addEventListener("input", e => { applyMaColor(w, e.target.value); redrawDiscoveryChart(); }); col.addEventListener("click", e => e.stopPropagation()); }
+    });
+    if ($("discChartMaMenuButton")) {
+      $("discChartMaMenuButton").addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); setDiscChartMaMenuOpen($("discChartMaOptions").classList.contains("hidden")); });
+      $("discChartMaOptions").addEventListener("click", e => e.stopPropagation());
+    }
+    if ($("discChartIndMenuButton")) {
+      $("discChartIndMenuButton").addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); setDiscChartIndMenuOpen($("discChartIndOptions").classList.contains("hidden")); });
+      $("discChartIndOptions").addEventListener("click", e => e.stopPropagation());
+    }
+    // 차트분석 미리보기 차트 툴바(공용 헬퍼).
+    const caChartToolbar = wirePreviewChartToolbar("caChart", chartAnalysisChartSettings, redrawChartAnalysisChart);
     $("chartVisibleMenuButton").addEventListener("click", event => {
       event.preventDefault();
       event.stopPropagation();
@@ -10845,6 +16447,24 @@ HTML = r"""<!doctype html>
       setMarketIndexMaMenuOpen($("marketIndexMaOptions").classList.contains("hidden"));
     });
     $("marketIndexMaOptions").addEventListener("click", event => event.stopPropagation());
+    ["marketIndexIndBollinger", "marketIndexIndRsi", "marketIndexIndMacd", "marketIndexIndStoch", "marketIndexIndColorBollinger", "marketIndexIndColorRsi", "marketIndexIndColorMacd", "marketIndexIndColorStoch"].forEach(id => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener(el.type === "color" ? "input" : "change", () => {
+        readMarketIndexSettings();
+        hideMarketIndexTooltips();
+        const item = marketIndexItemById(activeMarketIndexId);
+        if (item) { if (Array.isArray(item.candles)) { try { item.candles._indDone = false; } catch (_) {} } drawMarketIndexChart(item); }
+        scheduleSaveUiState();
+      });
+      if (el.type === "color") el.addEventListener("click", event => event.stopPropagation());
+    });
+    $("marketIndexIndMenuButton").addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      setMarketIndexIndMenuOpen($("marketIndexIndOptions").classList.contains("hidden"));
+    });
+    $("marketIndexIndOptions").addEventListener("click", event => event.stopPropagation());
     $("marketIndexVisibleMenuButton").addEventListener("click", event => {
       event.preventDefault();
       event.stopPropagation();
@@ -10859,8 +16479,13 @@ HTML = r"""<!doctype html>
     });
     window.addEventListener("click", event => {
       if (!$("chartMaMenu").contains(event.target)) setMaMenuOpen(false);
+      if (!$("chartIndMenu").contains(event.target)) setIndMenuOpen(false);
+      if ($("discChartMaMenu") && !$("discChartMaMenu").contains(event.target)) setDiscChartMaMenuOpen(false);
+      if ($("discChartIndMenu") && !$("discChartIndMenu").contains(event.target)) setDiscChartIndMenuOpen(false);
+      if ($("caChartMaMenu") && !$("caChartMaMenu").contains(event.target) && $("caChartIndMenu") && !$("caChartIndMenu").contains(event.target)) caChartToolbar.closeMenus();
       if (!$("chartVisibleMenu").contains(event.target)) setChartVisibleMenuOpen(false);
       if (!$("marketIndexMaMenu").contains(event.target)) setMarketIndexMaMenuOpen(false);
+      if (!$("marketIndexIndMenu").contains(event.target)) setMarketIndexIndMenuOpen(false);
       if (!$("marketIndexVisibleMenu").contains(event.target)) setMarketIndexVisibleMenuOpen(false);
     });
     window.addEventListener("keydown", event => {
@@ -10889,8 +16514,25 @@ HTML = r"""<!doctype html>
       fitAllBoxBounds(document);
       scheduleSupplyHistoryFit();
       if (chartPayload && activeChartPeriod) drawChart(activeChartPeriod);
+      if (hukeState.themeChart?.row?.chart?.candles?.length) renderThemeStockInlineChart();
       if (marketIndexPayload && marketIndexPayload.items) renderMarketIndexCharts(marketIndexPayload);
     });
+    // 증시 차트는 캔버스라 컨테이너 크기가 바뀌면 비트맵이 늘어나 찌그러진다.
+    // ResizeObserver로 실제 크기 변화 후(레이아웃 확정) 다시 그려 왜곡/잔상을 없앤다.
+    (function observeMarketIndexResize() {
+      if (!window.ResizeObserver) return;
+      const target = document.querySelector("#marketIndexPanel .market-index-grid") || $("marketIndexPanel");
+      if (!target) return;
+      let raf = 0;
+      const observer = new ResizeObserver(() => {
+        if (raf) return;
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          if (marketIndexPayload && marketIndexPayload.items) renderMarketIndexCharts(marketIndexPayload);
+        });
+      });
+      observer.observe(target);
+    })();
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         fetchMarketIndexTick();
@@ -10981,8 +16623,32 @@ HTML = r"""<!doctype html>
       });
     });
     window.addEventListener("mouseup", endMarketIndexPan);
+    initCustomMarketCharts();
+    applyTerminalTabOrder();
+    $("hukeNav").addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      const button = event.target.closest(".huke-tab[data-terminal-draggable]");
+      if (!button) return;
+      terminalTabDrag = {
+        source: button,
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        active: false
+      };
+      try { button.setPointerCapture(event.pointerId); } catch (_) {}
+    });
+    window.addEventListener("pointermove", updateTerminalTabDrag);
+    window.addEventListener("pointerup", event => finishTerminalTabDrag(event));
+    window.addEventListener("pointercancel", event => finishTerminalTabDrag(event, true));
     document.querySelectorAll("[data-terminal-tab]").forEach(button => {
-      button.addEventListener("click", () => hukeSetTab(button.dataset.terminalTab));
+      button.addEventListener("click", event => {
+        if (Date.now() < terminalTabDragSuppressClickUntil) {
+          event.preventDefault();
+          return;
+        }
+        hukeSetTab(button.dataset.terminalTab);
+      });
     });
     $("brandHomeShortcut").addEventListener("click", () => hukeSetTab("home"));
     document.querySelectorAll("[data-preferred-filter]").forEach(button => {
@@ -11010,7 +16676,7 @@ HTML = r"""<!doctype html>
       if (!row) return;
       hukeState.preferred.selectedCode = row.dataset.preferredCode || "";
       $("query").value = hukeState.preferred.selectedCode;
-      $("terminalSearch").value = hukeState.preferred.selectedCode;
+      setTerminalSearchValue(hukeState.preferred.selectedCode);
       renderPreferredShares();
     });
     $("preferredDetail").addEventListener("click", event => {
@@ -11019,7 +16685,7 @@ HTML = r"""<!doctype html>
       const code = button.dataset.preferredAnalyze || "";
       if (!code) return;
       $("query").value = code;
-      $("terminalSearch").value = code;
+      setTerminalSearchValue(code);
       hukeSetTab("home");
       analyze();
     });
@@ -11030,9 +16696,36 @@ HTML = r"""<!doctype html>
         renderFlowRows();
       });
     });
+    // 테마 드롭다운: 옵션이 동적 생성이라 메뉴에 이벤트 위임.
+    (function () {
+      const menu = document.querySelector('[data-flow-dropdown="theme"] .flow-dropdown-menu');
+      if (!menu) return;
+      menu.addEventListener("click", event => {
+        const btn = event.target.closest("[data-flow-theme]");
+        if (!btn) return;
+        hukeState.flow.theme = btn.dataset.flowTheme || "";  // "" = 전체
+        // 테마 선택 = 그 테마 전 종목 순위 나열이 목적 → 매수/매도를 "전체"로 풀어준다(수동 재선택 가능).
+        if (hukeState.flow.theme) hukeState.flow.side = "all";
+        renderFlowRows();
+      });
+    })();
+    document.querySelectorAll("[data-flow-investor]").forEach(button => {
+      button.addEventListener("click", () => {
+        hukeState.flow.investor = button.dataset.flowInvestor || "foreign";
+        renderFlowRows();
+      });
+    });
+    document.querySelectorAll("[data-flow-basis]").forEach(button => {
+      button.addEventListener("click", () => {
+        hukeState.flow.basis = button.dataset.flowBasis || "quantity";
+        renderFlowRows();
+        refreshFlowDetailIfOpen();  // 표시기준 바뀌면 열려있는 상세 패널도 금액/수량으로 갱신
+      });
+    });
     document.querySelectorAll("[data-flow-period]").forEach(button => {
       button.addEventListener("click", () => {
         hukeState.flow.period = button.dataset.flowPeriod || "20d";
+        hukeState.flowPeriodTouched = true;
         renderFlowRows();
       });
     });
@@ -11042,6 +16735,48 @@ HTML = r"""<!doctype html>
         renderFlowRows();
       });
     });
+    document.querySelectorAll("[data-flow-products-toggle]").forEach(button => {
+      button.addEventListener("click", () => {
+        hukeState.flow.includeProducts = !hukeState.flow.includeProducts;
+        updateFlowControls();
+        loadHukeTerminal();  // etf 파라미터 반영해 재조회(캐시된 종목은 applyFlowPeriodOverlay가 재적용)
+      });
+    });
+    function setupFlowDropdowns() {
+      const dropdowns = Array.from(document.querySelectorAll(".flow-dropdown"));
+      if (!dropdowns.length) return;
+      const closeAll = except => dropdowns.forEach(dropdown => {
+        if (dropdown === except) return;
+        dropdown.classList.remove("is-open");
+        dropdown.querySelector(".flow-dropdown-trigger")?.setAttribute("aria-expanded", "false");
+      });
+      dropdowns.forEach(dropdown => {
+        const trigger = dropdown.querySelector(".flow-dropdown-trigger");
+        const menu = dropdown.querySelector(".flow-dropdown-menu");
+        trigger?.addEventListener("click", event => {
+          event.stopPropagation();
+          const willOpen = !dropdown.classList.contains("is-open");
+          closeAll(dropdown);
+          dropdown.classList.toggle("is-open", willOpen);
+          trigger.setAttribute("aria-expanded", String(willOpen));
+        });
+        // 옵션 선택 시 기존 핸들러(값 적용)는 그대로 동작하고, 메뉴만 닫는다.
+        menu?.addEventListener("click", event => {
+          if (event.target.closest(".huke-filter")) {
+            dropdown.classList.remove("is-open");
+            trigger?.setAttribute("aria-expanded", "false");
+          }
+        });
+      });
+      document.addEventListener("click", event => {
+        if (!event.target.closest(".flow-dropdown")) closeAll(null);
+      });
+      document.addEventListener("keydown", event => {
+        if (event.key === "Escape") closeAll(null);
+      });
+      updateFlowDropdownLabels();
+    }
+    setupFlowDropdowns();
     $("flowSearch").addEventListener("input", event => {
       hukeState.flow.search = event.target.value || "";
       renderFlowRows();
@@ -11053,14 +16788,60 @@ HTML = r"""<!doctype html>
       const name = row.dataset.stockName || "";
       if (code) {
         $("query").value = code;
-        $("terminalSearch").value = code;
+        setTerminalSearchValue(code);
+        loadFlowDetail(code, name);  // 오른쪽 패널에 최근 2주 일별 수급 표시
+        hukeState.flow.chartCode = hukeState.flow.chartCode === code ? "" : code;  // 같은 행 재클릭 = 차트 접기
+        insertFlowChartRow();  // 클릭한 행 바로 아래 일봉 차트
       } else if (name) {
-        $("terminalSearch").value = name;
+        setTerminalSearchValue(name);
       }
     });
+    document.querySelectorAll("[data-industry-market]").forEach(button => {
+      button.addEventListener("click", () => {
+        hukeState.industryFlow.market = button.dataset.industryMarket || "kospi";
+        loadIndustryFlow({forceFresh: true});
+      });
+    });
+    document.querySelectorAll("[data-industry-unit]").forEach(button => {
+      button.addEventListener("click", () => {
+        hukeState.industryFlow.unit = button.dataset.industryUnit || "amount";
+        loadIndustryFlow({forceFresh: true});
+      });
+    });
+    document.querySelectorAll("[data-industry-exchange]").forEach(button => {
+      button.addEventListener("click", () => {
+        hukeState.industryFlow.exchange = button.dataset.industryExchange || "unified";
+        loadIndustryFlow({forceFresh: true});
+      });
+    });
+    document.querySelectorAll("[data-industry-period]").forEach(button => {
+      button.addEventListener("click", () => {
+        hukeState.industryFlow.period = button.dataset.industryPeriod || "1d";
+        if (hukeState.industryFlow.period === "custom") {
+          hukeState.industryFlow.start = industryFlowDateFromInput($("industryFlowStart").value);
+          hukeState.industryFlow.end = industryFlowDateFromInput($("industryFlowEnd").value);
+        }
+        loadIndustryFlow({forceFresh: true});
+      });
+    });
+    $("industryFlowSearch").addEventListener("input", event => {
+      hukeState.industryFlow.search = event.target.value || "";
+      renderIndustryFlow();
+    });
+    $("industryFlowStart").addEventListener("change", event => {
+      hukeState.industryFlow.start = industryFlowDateFromInput(event.target.value);
+      hukeState.industryFlow.period = "custom";
+      updateIndustryFlowControls();
+    });
+    $("industryFlowEnd").addEventListener("change", event => {
+      hukeState.industryFlow.end = industryFlowDateFromInput(event.target.value);
+      hukeState.industryFlow.period = "custom";
+      updateIndustryFlowControls();
+    });
+    $("industryFlowRefresh").addEventListener("click", () => loadIndustryFlow({forceFresh: true}));
     document.querySelectorAll("[data-theme-sort]").forEach(button => {
       button.addEventListener("click", () => {
-        setThemeSort(button.dataset.themeSort || "amount");
+        setThemeSort(button.dataset.themeSort || "hot");
       });
     });
     document.querySelectorAll("[data-theme-view]").forEach(button => {
@@ -11075,7 +16856,155 @@ HTML = r"""<!doctype html>
     document.querySelectorAll("[data-theme-color]").forEach(button => {
       button.addEventListener("click", () => setThemeDisplay("color", button.dataset.themeColor || "pct"));
     });
-    $("themeRefreshButton").addEventListener("click", () => loadHukeTerminal({forceFresh: true}));
+    const themeControlOrderKey = "krStockAgent.themeControlOrder";
+    function readThemeControlOrder() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(themeControlOrderKey) || "[]");
+        return Array.isArray(parsed) ? parsed.filter(Boolean).map(String) : [];
+      } catch (_) {
+        return [];
+      }
+    }
+    function writeThemeControlOrder(order) {
+      try { localStorage.setItem(themeControlOrderKey, JSON.stringify(order)); } catch (_) {}
+    }
+    function saveThemeControlOrderFromPanel() {
+      const panel = $("themeControlPanel");
+      if (!panel) return;
+      const order = Array.from(panel.querySelectorAll(".theme-control-group"))
+        .map(group => group.dataset.controlKey || "")
+        .filter(Boolean);
+      if (order.length) writeThemeControlOrder(order);
+    }
+    function applyThemeControlOrder() {
+      const panel = $("themeControlPanel");
+      if (!panel) return;
+      const order = readThemeControlOrder();
+      if (!order.length) return;
+      const groups = new Map(Array.from(panel.querySelectorAll(".theme-control-group")).map(group => [group.dataset.controlKey, group]));
+      order.forEach(key => {
+        const group = groups.get(key);
+        if (group) panel.appendChild(group);
+      });
+    }
+    const themeControlButtonOrderKey = "krStockAgent.themeControlButtonOrder";
+    function controlButtonValue(button) {
+      const group = button.closest(".theme-control-group");
+      const key = group ? (group.dataset.controlKey || "") : "";
+      if (!key) return "";
+      const attr = "theme" + key.charAt(0).toUpperCase() + key.slice(1); // view -> themeView
+      return button.dataset[attr] || "";
+    }
+    function readThemeControlButtonOrder() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(themeControlButtonOrderKey) || "{}");
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch (_) { return {}; }
+    }
+    function saveThemeControlButtonOrder() {
+      const panel = $("themeControlPanel");
+      if (!panel) return;
+      const order = {};
+      panel.querySelectorAll(".theme-control-group").forEach(group => {
+        const key = group.dataset.controlKey || "";
+        if (!key) return;
+        order[key] = Array.from(group.querySelectorAll(".theme-control-buttons .huke-filter"))
+          .map(button => controlButtonValue(button))
+          .filter(Boolean);
+      });
+      try { localStorage.setItem(themeControlButtonOrderKey, JSON.stringify(order)); } catch (_) {}
+    }
+    function applyThemeControlButtonOrder() {
+      const panel = $("themeControlPanel");
+      if (!panel) return;
+      const saved = readThemeControlButtonOrder();
+      panel.querySelectorAll(".theme-control-group").forEach(group => {
+        const key = group.dataset.controlKey || "";
+        const order = key ? saved[key] : null;
+        const container = group.querySelector(".theme-control-buttons");
+        if (!container || !Array.isArray(order) || !order.length) return;
+        const byValue = new Map(Array.from(container.querySelectorAll(".huke-filter")).map(button => [controlButtonValue(button), button]));
+        order.forEach(value => { const button = byValue.get(value); if (button) container.appendChild(button); });
+      });
+    }
+    function setupThemeControlDrag() {
+      const panel = $("themeControlPanel");
+      if (!panel) return;
+      // 옵션 버튼을 드래그 가능하게 (개별 박스 위치 자유 변경).
+      panel.querySelectorAll(".theme-control-buttons .huke-filter").forEach(button => button.setAttribute("draggable", "true"));
+      let dragGroup = null;
+      let dragButton = null;
+      let dragButtonContainer = null;
+      const clearDragState = () => {
+        if (dragGroup) dragGroup.classList.remove("is-control-dragging");
+        if (dragButton) dragButton.classList.remove("is-control-dragging");
+        panel.querySelectorAll(".is-control-dragover").forEach(el => el.classList.remove("is-control-dragover"));
+        dragGroup = null; dragButton = null; dragButtonContainer = null;
+      };
+      const saveAll = () => { saveThemeControlOrderFromPanel(); saveThemeControlButtonOrder(); };
+      panel.addEventListener("dragstart", event => {
+        // 1) 옵션 버튼에서 시작 → 그룹 안에서 버튼 순서 변경
+        const button = event.target.closest && event.target.closest(".theme-control-buttons .huke-filter");
+        if (button) {
+          dragButton = button;
+          dragButtonContainer = button.closest(".theme-control-buttons");
+          button.classList.add("is-control-dragging");
+          if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = "move";
+            try { event.dataTransfer.setData("text/plain", controlButtonValue(button)); } catch (_) {}
+          }
+          return;
+        }
+        // 2) 라벨/핸들에서 시작 → 그룹 자체 순서 변경 (버튼 영역에서 시작한 그룹 드래그는 무시)
+        const group = event.target.closest && event.target.closest(".theme-control-group");
+        if (!group || (event.target.closest && event.target.closest(".theme-control-buttons"))) {
+          event.preventDefault();
+          return;
+        }
+        dragGroup = group;
+        group.classList.add("is-control-dragging");
+        if (event.dataTransfer) {
+          event.dataTransfer.effectAllowed = "move";
+          try { event.dataTransfer.setData("text/plain", group.dataset.controlKey || ""); } catch (_) {}
+        }
+      });
+      panel.addEventListener("dragover", event => {
+        if (dragButton && dragButtonContainer) {
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+          const target = event.target.closest && event.target.closest(".theme-control-buttons .huke-filter");
+          // 같은 그룹 안에서만 재배치한다.
+          if (!target || target === dragButton || target.closest(".theme-control-buttons") !== dragButtonContainer) return;
+          const rect = target.getBoundingClientRect();
+          const before = event.clientX < rect.left + rect.width / 2;
+          dragButtonContainer.insertBefore(dragButton, before ? target : target.nextSibling);
+          return;
+        }
+        if (!dragGroup) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        const target = event.target.closest && event.target.closest(".theme-control-group");
+        if (!target || target === dragGroup) return;
+        const rect = target.getBoundingClientRect();
+        const before = event.clientX < rect.left + rect.width / 2;
+        panel.querySelectorAll(".theme-control-group.is-control-dragover").forEach(group => group.classList.remove("is-control-dragover"));
+        target.classList.add("is-control-dragover");
+        panel.insertBefore(dragGroup, before ? target : target.nextSibling);
+      });
+      panel.addEventListener("drop", event => {
+        if (!dragGroup && !dragButton) return;
+        event.preventDefault();
+        saveAll();
+      });
+      panel.addEventListener("dragend", () => {
+        saveAll();
+        clearDragState();
+      });
+    }
+    // 테마 컨트롤은 드롭다운으로 전환됨 — 드래그 재배치(applyThemeControlOrder/setupThemeControlDrag) 비활성.
+    $("themeRefreshButton").addEventListener("click", async () => {
+      await reloadThemeMapWithQuotes({forceFresh: true});
+    });
     function selectHukeTheme(themeName) {
       if (!themeName) return;
       hukeState.selectedTheme = themeName;
@@ -11159,39 +17088,123 @@ HTML = r"""<!doctype html>
       if (!button) return;
       selectHukeTheme(button.dataset.themeName || "");
     });
-    $("themeTreemap").addEventListener("click", event => {
-      const button = event.target.closest("[data-theme-name]");
-      if (!button) return;
-      selectHukeTheme(button.dataset.themeName || "");
-    });
     $("themeList").addEventListener("click", event => {
-      const row = event.target.closest("[data-theme-name]");
+      const row = event.target.closest(".theme-list-row[data-theme-name]");
       if (!row) return;
-      selectHukeTheme(row.dataset.themeName || "");
+      const name = row.dataset.themeName || "";
+      if (!name) return;
+      if (!(hukeState.themeListExpanded instanceof Set)) hukeState.themeListExpanded = new Set();
+      if (hukeState.themeListExpanded.has(name)) {
+        hukeState.themeListExpanded.delete(name);
+      } else {
+        hukeState.themeListExpanded.add(name);
+        refreshThemeQuoteBatch([name], {forceFresh: false}); // 펼칠 때 시세 미확보면 채운다
+      }
+      selectHukeTheme(name);
     });
     $("themeStockMap").addEventListener("click", event => {
+      if (event.target.closest("#themeChartMaMenuButton")) {
+        event.preventDefault();
+        event.stopPropagation();
+        setThemeChartMaMenuOpen($("themeChartMaOptions")?.classList.contains("hidden"));
+        return;
+      }
+      if (event.target.closest("#themeChartIndMenuButton")) {
+        event.preventDefault();
+        event.stopPropagation();
+        setThemeChartIndMenuOpen($("themeChartIndOptions")?.classList.contains("hidden"));
+        return;
+      }
+      if (event.target.closest("#themeChartVisibleMenuButton")) {
+        event.preventDefault();
+        event.stopPropagation();
+        setThemeChartVisibleMenuOpen($("themeChartVisibleOptions")?.classList.contains("hidden"));
+        return;
+      }
+      const visibleButton = event.target.closest("[data-theme-visible-count]");
+      if (visibleButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        selectThemeChartVisible(visibleButton.dataset.themeVisibleCount);
+        return;
+      }
+      if (event.target.closest("#themeChartReset")) {
+        event.preventDefault();
+        event.stopPropagation();
+        resetThemeChartSettings();
+        return;
+      }
       const button = event.target.closest("[data-stock-code]");
       if (!button) return;
       const code = button.dataset.stockCode || "";
       const name = button.dataset.stockName || "";
       if (code) {
         $("query").value = code;
-        $("terminalSearch").value = code;
+        setTerminalSearchValue(code);
+        showThemeStockChart(button);
       } else if (name) {
-        $("terminalSearch").value = name;
+        setTerminalSearchValue(name);
       }
     });
-    $("terminalSearch").addEventListener("keydown", event => {
-      if (event.key !== "Enter") return;
-      const text = $("terminalSearch").value || "";
-      $("query").value = text;
-      loadHukeTerminal();
-      if (hukeState.tab === "report") analyze();
+    $("themeStockMap").addEventListener("change", event => {
+      const target = event.target;
+      if (!target || !target.id) return;
+      if (target.id === "themeChartPeriodSelect") {
+        selectThemeChartPeriod(target.value);
+        return;
+      }
+      if (target.id === "themeChartScopeSelect") {
+        selectThemeChartScope(target.value);
+        return;
+      }
+      if (target.id === "themeChartVisible") {
+        selectThemeChartVisible(target.value);
+        return;
+      }
+      if (target.id === "themeChartVolume" || target.id === "themeChartCrosshair" || target.id === "themeChartLogScale" || /^themeChartMA\d+$/.test(target.id) || /^themeChartInd(Bollinger|Rsi|Macd|Stoch)$/.test(target.id) || /^themeChartIndColor(Bollinger|Rsi|Macd|Stoch)$/.test(target.id)) {
+        readThemeChartSettings();
+        hideThemeChartTooltip();
+        renderThemeStockInlineChart();
+        scheduleSaveUiState();
+        return;
+      }
+      const colorMatch = target.id.match(/^themeChartMAColor(\d+)$/);
+      if (colorMatch) applyMaColor(Number(colorMatch[1]), target.value);
     });
-    $("terminalSearch").addEventListener("input", () => {
-      clearTimeout(window.hukeSearchTimer);
-      window.hukeSearchTimer = setTimeout(loadHukeTerminal, 220);
+    $("themeStockMap").addEventListener("input", event => {
+      const target = event.target;
+      const colorMatch = target?.id?.match(/^themeChartMAColor(\d+)$/);
+      if (colorMatch) applyMaColor(Number(colorMatch[1]), target.value);
     });
+    $("themeStockMap").addEventListener("pointerdown", event => {
+      if (event.target?.id === "themeStockInlineVolumeResize") beginThemeChartVolumeResize(event);
+    });
+    $("themeStockMap").addEventListener("mousemove", event => {
+      if (event.target?.id === "themeStockInlineChart") updateThemeChartCrosshair(event);
+    });
+    $("themeStockMap").addEventListener("mouseout", event => {
+      if (event.target?.id === "themeStockInlineChart" && !event.relatedTarget?.closest("#themeStockInlineChartPanel")) leaveThemeStockInlineChart();
+    });
+    $("themeStockMap").addEventListener("wheel", event => {
+      if (event.target?.id === "themeStockInlineChart") zoomThemeChartWheel(event);
+    }, {passive: false});
+    window.addEventListener("pointermove", updateThemeChartVolumeResize);
+    window.addEventListener("pointerup", endThemeChartVolumeResize);
+    window.addEventListener("pointercancel", endThemeChartVolumeResize);
+    const terminalSearchInput = $("terminalSearch");
+    if (terminalSearchInput) {
+      terminalSearchInput.addEventListener("keydown", event => {
+        if (event.key !== "Enter") return;
+        const text = terminalSearchInput.value || "";
+        $("query").value = text;
+        loadHukeTerminal();
+        if (hukeState.tab === "report") analyze();
+      });
+      terminalSearchInput.addEventListener("input", () => {
+        clearTimeout(window.hukeSearchTimer);
+        window.hukeSearchTimer = setTimeout(loadHukeTerminal, 220);
+      });
+    }
     document.querySelectorAll("[data-discovery-filter]").forEach(button => {
       button.addEventListener("click", () => {
         const key = button.dataset.discoveryFilter;
@@ -11215,14 +17228,14 @@ HTML = r"""<!doctype html>
       const row = rows.find(item => item.code === hukeState.discovery.selectedCode) || rows[0];
       if (!row?.code) return;
       $("query").value = row.code;
-      $("terminalSearch").value = row.code;
+      setTerminalSearchValue(row.code);
     });
     $("discoveryAnalyze").addEventListener("click", () => {
       const rows = discoveryFilteredRows();
       const row = rows.find(item => item.code === hukeState.discovery.selectedCode) || rows[0];
       if (!row?.code) return;
       $("query").value = row.code;
-      $("terminalSearch").value = row.code;
+      setTerminalSearchValue(row.code);
       hukeSetTab("home");
       analyze();
     });
@@ -11264,13 +17277,13 @@ HTML = r"""<!doctype html>
       const row = activeChartConditionRow();
       if (!row?.code) return;
       $("query").value = row.code;
-      $("terminalSearch").value = row.code;
+      setTerminalSearchValue(row.code);
     });
     $("chartAnalyzeHome").addEventListener("click", () => {
       const row = activeChartConditionRow();
       if (!row?.code) return;
       $("query").value = row.code;
-      $("terminalSearch").value = row.code;
+      setTerminalSearchValue(row.code);
       hukeSetTab("home");
       analyze();
     });
@@ -11296,6 +17309,7 @@ HTML = r"""<!doctype html>
       if (event.key === "Enter") analyze();
     });
   </script>
+  <script src="/assets/trading-journal.js"></script>
 </body>
 </html>
 """
@@ -11315,14 +17329,57 @@ class TradingAgentUIHandler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, payload: Any) -> None:
         self._send(status, "application/json; charset=utf-8", _json_dumps(payload))
 
+    def _read_json_object(self) -> dict[str, JournalValue]:
+        length = int(self.headers.get("Content-Length") or 0)
+        decoded = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        if not isinstance(decoded, dict):
+            raise ValueError("JSON object가 필요합니다.")
+        return decoded
+
+    def _send_journal_error(
+        self,
+        error: JournalValidationError | JournalEntryNotFound | JournalStorageError,
+    ) -> None:
+        match error:
+            case JournalValidationError():
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "invalid journal entry", "fields": error.fields},
+                )
+            case JournalEntryNotFound():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "journal entry not found"})
+            case JournalStorageError():
+                self.log_message("trading journal storage failed: %s", type(error).__name__)
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "journal storage unavailable", "message": "매매일지 저장소를 처리하지 못했습니다."},
+                )
+            case _:
+                assert_never(error)
+
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         parsed = urlparse(self.path)
         path = parsed.path
         if path in {"/", "/index.html"}:
             self._send(HTTPStatus.OK, "text/html; charset=utf-8", HTML.encode("utf-8"))
             return
+        if path == "/assets/trading-journal.css":
+            self._send(HTTPStatus.OK, "text/css; charset=utf-8", TRADING_JOURNAL_CSS)
+            return
+        if path == "/assets/trading-journal.js":
+            self._send(HTTPStatus.OK, "text/javascript; charset=utf-8", TRADING_JOURNAL_JS)
+            return
         if path == "/api/health":
             self._send_json(HTTPStatus.OK, {"ok": True, "service": "kr-stock-agent-ui"})
+            return
+        if path == "/api/trading-journal":
+            params = parse_qs(parsed.query)
+            month = str((params.get("month") or [""])[0]).strip()
+            date = str((params.get("date") or [""])[0]).strip()
+            try:
+                self._send_json(HTTPStatus.OK, _JOURNAL_STORE.query(month=month, date=date))
+            except (JournalValidationError, JournalStorageError) as error:
+                self._send_journal_error(error)
             return
         if path == "/api/analyze/job":
             params = parse_qs(parsed.query)
@@ -11363,11 +17420,133 @@ class TradingAgentUIHandler(BaseHTTPRequestHandler):
             query = str((params.get("query") or [""])[0]).strip()
             use_live = _bool((params.get("live") or ["0"])[0])
             force_refresh = _bool((params.get("refresh") or ["0"])[0])
-            self._send_json(HTTPStatus.OK, build_huke_terminal_payload(query=query, use_live=use_live, force_refresh=force_refresh))
+            include_products = _bool((params.get("etf") or params.get("include_products") or ["0"])[0])
+            self._send_json(HTTPStatus.OK, build_huke_terminal_payload(query=query, use_live=use_live, force_refresh=force_refresh, include_products=include_products))
+            return
+        if path == "/api/theme-quotes":
+            params = parse_qs(parsed.query)
+            theme = _query_text_param(parsed.query, "theme")
+            force_refresh = _bool((params.get("refresh") or params.get("fresh") or ["0"])[0])
+            try:
+                self._send_json(HTTPStatus.OK, build_theme_quote_payload(theme, force_refresh=force_refresh))
+            except UnknownThemeError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, _unknown_theme_payload(exc))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:  # pragma: no cover - 외부 API/환경 의존
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        if path == "/api/theme-quotes/batch":
+            params = parse_qs(parsed.query)
+            themes: list[str] = []
+            for raw in _query_text_params(parsed.query, "themes") + _query_text_params(parsed.query, "theme"):
+                themes.extend(str(raw or "").split(","))
+            force_refresh = _bool((params.get("refresh") or params.get("fresh") or ["0"])[0])
+            try:
+                self._send_json(HTTPStatus.OK, build_theme_quote_batch_payload(themes, force_refresh=force_refresh))
+            except UnknownThemeError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, _unknown_theme_payload(exc))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:  # pragma: no cover - 외부 API/환경 의존
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        if path == "/api/theme-supply":
+            params = parse_qs(parsed.query)
+            theme = _query_text_param(parsed.query, "theme")
+            force_refresh = _bool((params.get("refresh") or params.get("fresh") or ["0"])[0])
+            limit = (params.get("limit") or [""])[0]
+            try:
+                self._send_json(HTTPStatus.OK, build_theme_supply_payload(theme, limit=limit or _THEME_SUPPLY_DEFAULT_LIMIT, force_refresh=force_refresh))
+            except UnknownThemeError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, _unknown_theme_payload(exc))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:  # pragma: no cover - 외부 API/환경 의존
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        if path == "/api/flow-periods":
+            params = parse_qs(parsed.query)
+            codes: list[str] = []
+            for raw in (params.get("codes") or []) + (params.get("code") or []):
+                codes.extend(str(raw or "").split(","))
+            force_refresh = _bool((params.get("refresh") or params.get("fresh") or ["0"])[0])
+            with_program = _bool((params.get("program") or ["0"])[0])
+            basis = str((params.get("basis") or ["amount"])[0]).strip().lower()
+            limit = (params.get("limit") or [""])[0]
+            try:
+                self._send_json(HTTPStatus.OK, build_flow_periods_payload(codes, limit=limit or _FLOW_PERIOD_DEFAULT_LIMIT, force_refresh=force_refresh, with_program=with_program, basis=basis))
+            except Exception as exc:  # pragma: no cover - 외부 API/환경 의존
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        if path == "/api/flow-daily":
+            params = parse_qs(parsed.query)
+            code = str((params.get("code") or params.get("symbol") or [""])[0]).strip()
+            basis = str((params.get("basis") or ["amount"])[0]).strip().lower()
+            days = (params.get("days") or ["10"])[0]
+            try:
+                self._send_json(HTTPStatus.OK, build_flow_daily_payload(code, days=days, basis=basis))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:  # pragma: no cover - 외부 API/환경 의존
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        if path == "/api/industry-flow":
+            params = parse_qs(parsed.query)
+            market = str((params.get("market") or ["kospi"])[0]).strip()
+            unit = str((params.get("unit") or ["amount"])[0]).strip()
+            exchange = str((params.get("exchange") or ["unified"])[0]).strip()
+            period = str((params.get("period") or ["1d"])[0]).strip()
+            start_date = str((params.get("start") or params.get("start_date") or [""])[0]).strip()
+            end_date = str((params.get("end") or params.get("end_date") or [""])[0]).strip()
+            force_refresh = _bool((params.get("refresh") or params.get("fresh") or ["0"])[0])
+            try:
+                self._send_json(
+                    HTTPStatus.OK,
+                    build_industry_flow_payload(
+                        market=market,
+                        unit=unit,
+                        exchange=exchange,
+                        period=period,
+                        start_date=start_date,
+                        end_date=end_date,
+                        force_refresh=force_refresh,
+                    ),
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:  # pragma: no cover - 실제 API/환경 의존
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
             return
         if path == "/api/market-chart/tick":
             try:
                 self._send_json(HTTPStatus.OK, build_market_index_tick_payload_cached())
+            except Exception as exc:  # pragma: no cover - 외부 API/환경 의존
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+        if path == "/api/market-turnover":
+            self._send_json(HTTPStatus.OK, build_market_turnover_payload())
+            return
+        if path == "/api/market-symbol/resolve":
+            params = parse_qs(parsed.query)
+            query = str((params.get("q") or params.get("query") or [""])[0]).strip()
+            try:
+                self._send_json(HTTPStatus.OK, resolve_market_symbol_via_llm(query))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:  # pragma: no cover - 외부 LLM/네트워크 의존
+                self.log_message("market symbol resolve failed: %s", type(exc).__name__)
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, _public_external_error("시장 심볼 해석"))
+            return
+        if path == "/api/market-chart/custom":
+            params = parse_qs(parsed.query)
+            symbols_raw: list[str] = []
+            for raw in (params.get("symbols") or []) + (params.get("symbol") or []):
+                symbols_raw.extend(str(raw or "").split(","))
+            range_value = str((params.get("range") or ["6mo"])[0]).strip()
+            interval = str((params.get("interval") or ["1d"])[0]).strip()
+            try:
+                self._send_json(HTTPStatus.OK, build_market_index_custom_payload(symbols_raw, range_=range_value, interval=interval))
             except Exception as exc:  # pragma: no cover - 외부 API/환경 의존
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
             return
@@ -11411,14 +17590,19 @@ class TradingAgentUIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         parsed = urlparse(self.path)
+        if parsed.path == "/api/trading-journal":
+            try:
+                self._send_json(HTTPStatus.CREATED, _JOURNAL_STORE.create(self._read_json_object()))
+            except (JournalValidationError, JournalStorageError) as error:
+                self._send_journal_error(error)
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+            return
         if parsed.path not in {"/api/analyze", "/api/analyze/cancel"}:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-            if not isinstance(body, dict):
-                raise ValueError("JSON object가 필요합니다.")
+            body = self._read_json_object()
             if parsed.path == "/api/analyze/cancel":
                 job_id = str(body.get("job_id") or "").strip()
                 if not job_id:
@@ -11438,8 +17622,36 @@ class TradingAgentUIHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - 실제 API/환경 의존
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
 
+    def do_PUT(self) -> None:  # noqa: N802 - http.server API
+        parsed = urlparse(self.path)
+        prefix = "/api/trading-journal/"
+        if not parsed.path.startswith(prefix) or not parsed.path.removeprefix(prefix):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        entry_id = parsed.path.removeprefix(prefix)
+        try:
+            self._send_json(HTTPStatus.OK, _JOURNAL_STORE.update(entry_id, self._read_json_object()))
+        except (JournalValidationError, JournalEntryNotFound, JournalStorageError) as error:
+            self._send_journal_error(error)
+        except ValueError as error:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+
+    def do_DELETE(self) -> None:  # noqa: N802 - http.server API
+        parsed = urlparse(self.path)
+        prefix = "/api/trading-journal/"
+        if not parsed.path.startswith(prefix) or not parsed.path.removeprefix(prefix):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        entry_id = parsed.path.removeprefix(prefix)
+        try:
+            deleted = _JOURNAL_STORE.delete(entry_id)
+            self._send_json(HTTPStatus.OK, {"deleted": True, "entry": deleted})
+        except (JournalEntryNotFound, JournalStorageError) as error:
+            self._send_journal_error(error)
+
     def log_message(self, fmt: str, *args: Any) -> None:
-        print(f"[ui] {self.address_string()} - {fmt % args}")
+        message = f"[ui] {self.address_string()} - {fmt % args}"
+        print(message.encode("unicode_escape").decode("ascii"))
 
 
 def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
@@ -11459,4 +17671,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

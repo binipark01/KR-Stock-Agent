@@ -26,6 +26,7 @@ data/threads_view_profiles/
 data/reports/
 data/router_last_test*.txt
 data/router_schema_test.json
+data/trading_journal.json
 reports/
 docs/references/threads-view-scan-*.md
 
@@ -59,3 +60,9 @@ logs/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Local agent runs and generated workspaces
+.omo/
+_workspace/
+_workspace_prev/
+.claude/worktrees/

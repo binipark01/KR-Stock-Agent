@@ -45,10 +45,12 @@
 
 ## Information architecture
 - Primary navigation:
-  - 단일 페이지, 상단 검색, 본문 대시보드.
+  - 단일 페이지, 상단 기능 탭, 홈 검색/분석 대시보드.
+  - `매매일지`는 분석 결과와 분리된 독립 탭으로 제공한다.
 - Core routes/screens:
   - `/` 웹 UI
   - `/api/analyze`, `/api/analyze/job`, `/api/chart`, `/api/chart/tick`
+  - `/api/trading-journal`, `/api/trading-journal/{entry_id}`
 - Content hierarchy:
   1. 검색/분석 입력 + 사용할 LLM 모델/추론 수준 설정
   2. 좌측: 차트 → 에이전트 리서치 → 찬반 토론/전략
@@ -83,8 +85,13 @@
   - `.report-disclosure`: 전체 리포트 접힘 영역
   - 모델 입력: 기본 `gpt-5.5`, 후보 `gpt-5.3-codex-spark`, 커스텀 모델명 허용
   - 추론 수준 선택: `minimal`, `low`, `medium`, `high`
+  - `.journal-workspace`: 월간 캘린더 + 선택일 기록 편집 영역
+  - `.journal-calendar`: 7열 월간 날짜 grid, 기록 수·실현 손익 상태 표시
+  - `.journal-day-list`: 선택 날짜의 복수 기록 목록과 편집/삭제 명령
+  - `.journal-form`: 종목·판단·체결·복기·다음 계획을 저장하는 단일 편집 폼
 - Variants and states:
   - pending/empty/error는 기존 문구와 id 유지.
+  - 매매일지는 loading/empty/editing/saving/error 상태를 명시하고, 저장 실패 시 입력을 유지한다.
 - Token/component ownership:
   - `src/web_ui.py`의 CSS 변수를 우선 사용.
 
@@ -92,6 +99,8 @@
 - Target standard: 실용적 WCAG AA 지향.
 - Keyboard/focus behavior:
   - 입력/버튼/select/details 모두 키보드 접근 가능해야 한다.
+  - 캘린더 날짜는 실제 `button`으로 구현하고 선택일·오늘·기록 유무를 색상 외 텍스트와 `aria-label`로도 전달한다.
+  - 저장 오류는 `role="alert"`, 조회/저장 상태는 `aria-live`로 알린다.
 - Contrast/readability:
   - 어두운 배경에서 본문 색상 대비 유지.
 - Screen-reader semantics:
@@ -105,6 +114,8 @@
 - Layout adaptations:
   - 1060px 이상: 좌측 본문 + 우측 판단 패널.
   - 920px 이하: 기존처럼 1열.
+  - 매매일지는 1060px 이상에서 캘린더와 편집 폼을 2열로, 920px 이하에서 1열로 쌓는다.
+  - 월간 캘린더는 `repeat(7, minmax(0, 1fr))`로 구성하며 375px에서도 가로 스크롤 없이 날짜를 선택할 수 있어야 한다.
 - Touch/hover differences:
   - details/버튼은 터치 가능 크기 유지.
 
@@ -114,6 +125,8 @@
 - Error: 기존 `.error` 패널 유지.
 - Success: 요약/차트/에이전트/리스크 패널 업데이트.
 - Disabled: 분석 버튼 disabled 상태 유지.
+- Journal success: 저장 후 선택일 목록과 월간 요약을 같은 서버 응답 기준으로 다시 그린다.
+- Journal delete: 종목명과 날짜가 포함된 확인 후 삭제하며 실패하면 기존 항목을 유지한다.
 - Offline/slow network, if applicable:
   - job polling 상태 메시지 유지.
 
@@ -134,6 +147,7 @@
 - Performance constraints:
   - 외부 번들 추가 금지.
   - DOM id 유지로 기존 JS/테스트 영향 최소화.
+  - 매매일지 CSS/JS는 로컬 정적 자산으로 분리하고 탭이 처음 열릴 때만 월 데이터를 요청한다.
 - Compatibility constraints:
   - `tests/test_web_ui.py`의 기존 id와 API wiring 유지.
   - 모델명은 공백 없는 안전한 식별자만 backend로 전달한다.
@@ -141,6 +155,15 @@
 - Test/screenshot expectations:
   - `python -m pytest tests/test_web_ui.py -q`
   - 가능하면 웹 UI 재시작 후 `/api/health` 확인.
+  - 매매일지 CRUD·동시 저장·월간 집계 단위 테스트와 실제 HTTP 요청 검증.
+  - 375px / 768px / 1280px에서 캘린더, 편집 폼, 선택일 목록을 실제 브라우저로 확인.
+
+## Trading journal contract
+- Storage: 기본 경로 `data/trading_journal.json`, `KR_STOCK_JOURNAL_PATH`로 재정의 가능. 임시 파일 후 원자적 교체하며 서버 동시 요청은 전용 lock으로 직렬화한다.
+- Required entry fields: `date`, `symbol`, `symbol_name`, `side`, `outcome`, `thesis`.
+- Optional entry fields: `strategy`, `entry_price`, `exit_price`, `quantity`, `pnl_amount`, `pnl_rate`, `review`, `lesson`, `next_plan`, `tags`.
+- Calendar summary: 날짜별 기록 수, 종목 수, 계산 가능한 실현 손익, 승/패 수만 표시한다. 가격을 추정하거나 현재가로 손익을 재계산하지 않는다.
+- Scope out: 자동 주문, 계좌/체결 동기화, 브로커 인증정보 저장, 외부 캘린더, LLM 자동 평가, 첨부 업로드, 다중 사용자 권한.
 
 ## Open questions
 - [ ] 실제 주 사용 화면 폭이 1440px인지 4K인지 확인 필요 / owner: user / impact: 우측 패널 폭·차트 높이 조정.
