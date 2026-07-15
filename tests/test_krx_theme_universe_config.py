@@ -11,6 +11,16 @@ def load_config():
     return json.loads(CONFIG.read_text(encoding="utf-8"))
 
 
+def members_by_parent(data):
+    """세부테마를 상위테마로 합산한 종목명 집합(세부화된 테마의 커버리지 검증용)."""
+    agg = defaultdict(set)
+    for theme in data["themes"]:
+        parent = theme.get("parent_theme") or theme["name"].split("/", 1)[0]
+        for member in theme["members"]:
+            agg[parent].add(member["name"])
+    return agg
+
+
 class KrxThemeUniverseConfigTest(unittest.TestCase):
     def test_theme_universe_json_shape_and_codes(self):
         data = load_config()
@@ -45,13 +55,13 @@ class KrxThemeUniverseConfigTest(unittest.TestCase):
         self.assertGreaterEqual(len(duplicated_codes), 40)
 
         expected = {
-            "051910": {"2차전지", "화학/정유"},  # LG화학
-            "096770": {"2차전지", "화학/정유"},  # SK이노베이션
+            "051910": {"2차전지/소재·부품", "화학/정유"},  # LG화학
+            "096770": {"2차전지/셀", "화학/정유"},  # SK이노베이션
             "035420": {"인터넷/플랫폼", "AI/소프트웨어/보안", "통신/IDC"},  # NAVER
             "035720": {"인터넷/플랫폼", "AI/소프트웨어/보안", "통신/IDC"},  # 카카오
             "034020": {"전력기기/전선", "원전", "건설/기계"},  # 두산에너빌리티
-            "272210": {"방산", "AI/소프트웨어/보안"},  # 한화시스템
-            "086280": {"자동차", "해운/항공/물류"},  # 현대글로비스
+            "272210": {"방산/완성·무기체계", "AI/소프트웨어/보안"},  # 한화시스템
+            "086280": {"자동차/부품·전장", "해운/항공/물류"},  # 현대글로비스
             "237690": {"바이오대형/CDMO", "바이오플랫폼/신약"},  # 에스티팜
         }
         for code, expected_themes in expected.items():
@@ -168,9 +178,10 @@ class KrxThemeUniverseConfigTest(unittest.TestCase):
             "엘앤에프", "포스코퓨처엠", "대주전자재료", "엔켐", "SKC",
             "이수스페셜티케미컬", "강원에너지", "레이크머티리얼즈", "롯데에너지머티리얼즈", "코스모신소재",
         }
+        by_parent = members_by_parent(data)
         self.assertTrue(
-            battery_names.issubset(members_by_theme["2차전지"]),
-            sorted(battery_names - members_by_theme["2차전지"]),
+            battery_names.issubset(by_parent["2차전지"]),
+            sorted(battery_names - by_parent["2차전지"]),
         )
 
         shipbuilding_names = {
@@ -181,14 +192,14 @@ class KrxThemeUniverseConfigTest(unittest.TestCase):
             "에스앤더블류", "하이록코리아", "한라IMS", "엔케이", "대한조선", "동성화인텍",
         }
         self.assertTrue(
-            shipbuilding_names.issubset(members_by_theme["조선"]),
-            sorted(shipbuilding_names - members_by_theme["조선"]),
+            shipbuilding_names.issubset(by_parent["조선"]),
+            sorted(shipbuilding_names - by_parent["조선"]),
         )
 
-        self.assertEqual(len(members_by_theme["2차전지"]), 18)
-        self.assertEqual(len(members_by_theme["2차전지"]) // 2 + 1, 10)
-        self.assertEqual(len(members_by_theme["조선"]), 28)
-        self.assertEqual(len(members_by_theme["조선"]) // 2 + 1, 15)
+        self.assertEqual(len(by_parent["2차전지"]), 21)
+        self.assertEqual(len(by_parent["2차전지"]) // 2 + 1, 11)
+        self.assertEqual(len(by_parent["조선"]), 30)
+        self.assertEqual(len(by_parent["조선"]) // 2 + 1, 16)
 
     def test_user_defense_and_nuclear_watchlist_screens_are_covered(self):
         data = load_config()
@@ -204,9 +215,10 @@ class KrxThemeUniverseConfigTest(unittest.TestCase):
             "스페코", "빅텍", "퍼스텍", "코츠테크놀로지", "STX엔진",
             "웰크론", "한화", "현대위아", "신화프리텍", "한국카본", "삼영",
         }
+        by_parent = members_by_parent(data)
         self.assertTrue(
-            defense_names.issubset(members_by_theme["방산"]),
-            sorted(defense_names - members_by_theme["방산"]),
+            defense_names.issubset(by_parent["방산"]),
+            sorted(defense_names - by_parent["방산"]),
         )
 
         nuclear_names = {
@@ -218,8 +230,8 @@ class KrxThemeUniverseConfigTest(unittest.TestCase):
             sorted(nuclear_names - members_by_theme["원전"]),
         )
 
-        self.assertEqual(len(members_by_theme["방산"]), 26)
-        self.assertEqual(len(members_by_theme["방산"]) // 2 + 1, 14)
+        self.assertEqual(len(by_parent["방산"]), 27)
+        self.assertEqual(len(by_parent["방산"]) // 2 + 1, 14)
         self.assertEqual(len(members_by_theme["원전"]), 13)
         self.assertEqual(len(members_by_theme["원전"]) // 2 + 1, 7)
 
@@ -291,9 +303,10 @@ class KrxThemeUniverseConfigTest(unittest.TestCase):
             "현대차", "기아", "KG모빌리티", "현대모비스", "현대위아",
             "한온시스템", "현대오토에버", "삼현", "PS일렉트로닉스", "에스오에스랩",
         }
+        by_parent = members_by_parent(data)
         self.assertTrue(
-            auto_names.issubset(members_by_theme["자동차"]),
-            sorted(auto_names - members_by_theme["자동차"]),
+            auto_names.issubset(by_parent["자동차"]),
+            sorted(auto_names - by_parent["자동차"]),
         )
 
         self.assertEqual(len(members_by_theme["로봇/자동화"]), 32)
@@ -304,8 +317,8 @@ class KrxThemeUniverseConfigTest(unittest.TestCase):
         self.assertEqual(len(members_by_theme["AI/소프트웨어/보안"]) // 2 + 1, 15)
         self.assertEqual(len(members_by_theme["우주"]), 5)
         self.assertEqual(len(members_by_theme["우주"]) // 2 + 1, 3)
-        self.assertEqual(len(members_by_theme["자동차"]), 16)
-        self.assertEqual(len(members_by_theme["자동차"]) // 2 + 1, 9)
+        self.assertEqual(len(by_parent["자동차"]), 20)
+        self.assertEqual(len(by_parent["자동차"]) // 2 + 1, 11)
 
 
 if __name__ == "__main__":

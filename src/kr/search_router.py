@@ -35,6 +35,16 @@ SCAN_WORDS = (
     "신고가 종목",
 )
 
+# 상품명에 실제로 등장하는 키워드(이름 매칭/가중에 사용). 예: "KODEX 인버스", "TIGER 레버리지".
+NAME_INTENT_WORDS: tuple[str, ...] = ("인버스", "레버리지", "곱버스")
+# 카테고리(타입) 키워드: 상품 유니버스를 포함시키는 트리거로만 쓰고, 이름 매칭/가중에는 쓰지 않는다.
+# ("etf"/"etn"은 거의 모든 상품명에 안 들어가고, 들어간 소수("미국ETF산업")는 오매칭을 유발하기 때문.)
+CATEGORY_INTENT_WORDS: tuple[str, ...] = ("etf", "etn")
+# 인버스/레버리지/ETF/ETN 등 "상품" 검색 의도 키워드(유니버스 트리거용).
+PRODUCT_INTENT_WORDS: tuple[str, ...] = NAME_INTENT_WORDS + CATEGORY_INTENT_WORDS
+# 이름에 그대로 안 나오는 별칭 → 상품명에 실제 들어가는 어휘로 확장. 예: 곱버스 = 인버스 2X.
+INTENT_SYNONYMS: dict[str, tuple[str, ...]] = {"곱버스": ("인버스", "2x")}
+
 COMMON_KRX_ALIASES: dict[str, tuple[str, ...]] = {
     "005930": ("삼성", "삼전", "삼성전자"),
     "000660": ("하이닉스", "sk하이닉스", "에스케이하이닉스"),
@@ -52,6 +62,7 @@ COMMON_KRX_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 _STOCK_LIST_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_ETF_LIST_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _STOCK_LIST_TTL_SECONDS = 60 * 60 * 6
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 LLM_ROUTER_SCHEMA = Path(__file__).with_name("llm_router_schema.json")
@@ -77,6 +88,10 @@ def _clean_code(value: Any) -> str:
     normalized = normalize_krx_code(text)
     if re.fullmatch(r"\d{6}", normalized):
         return normalized
+    # KRX 단축코드: 단일종목 ETN/ETF/ELW 등은 6자리 영숫자(영문 포함). 예: 0197X0(SOL SK하이닉스…인버스2X).
+    # 숫자를 1개 이상 요구해 일반 영어 단어(INVERS 등)는 코드로 오인하지 않는다.
+    if re.fullmatch(r"[0-9A-Z]{6}", text) and any(ch.isdigit() for ch in text):
+        return text
     return ""
 
 
@@ -200,7 +215,15 @@ def _normalize_stock_row(row: dict[str, Any], market: str = "") -> dict[str, Any
     name = _first_value(row, ("name", "stk_nm", "stk_name", "종목명", "kor_name"))
     if not code or not name:
         return None
-    return {"code": code, "name": name, "market": market or _first_value(row, ("market", "mrkt_tp", "시장구분"))}
+    market_name = _first_value(row, ("marketName", "market_name"))
+    # ETF/ETN/ETN(변동성)/ETN(손실제한) 등은 "상품"으로 표시(카테고리 검색 시 가점).
+    is_product = bool(re.match(r"ET[FN]", market_name.upper())) or market == "ETF"
+    return {
+        "code": code,
+        "name": name,
+        "market": market or _first_value(row, ("market", "mrkt_tp", "시장구분")),
+        "product": is_product,
+    }
 
 
 def fetch_kiwoom_stock_list(client: Any | None = None, *, ttl_seconds: int = _STOCK_LIST_TTL_SECONDS) -> list[dict[str, Any]]:
@@ -226,20 +249,62 @@ def fetch_kiwoom_stock_list(client: Any | None = None, *, ttl_seconds: int = _ST
     return list(rows)
 
 
+def fetch_kiwoom_etf_list(client: Any | None = None, *, ttl_seconds: int = _STOCK_LIST_TTL_SECONDS) -> list[dict[str, Any]]:
+    """Kiwoom ETF 전체 목록(ka40004 ETF전체시세)을 검색 후보용으로 가져온다.
+
+    인버스/레버리지 같은 ETF 상품을 검색 결과에 포함시키기 위한 것. 자격증명/네트워크 문제로
+    실패하면 빈 목록을 반환해 일반 종목 검색에는 영향이 없도록 한다.
+    참고: 단일종목 인버스(예: "하이닉스 인버스")는 보통 ETN이며, ETN 전용 목록 TR은 별도 필요.
+    """
+
+    cache_key = f"{id(client) if client is not None else 'default'}"
+    cached = _ETF_LIST_CACHE.get(cache_key)
+    now = time.time()
+    if cached and now - cached[0] < ttl_seconds:
+        return list(cached[1])
+    rows: list[dict[str, Any]] = []
+    try:
+        client = client or build_kiwoom_data_client()
+        result = call_market_tr(client, "ka40004", {})
+        for row in result.rows:
+            if not isinstance(row, dict):
+                continue
+            normalized = _normalize_stock_row(row, market="ETF")
+            if normalized:
+                rows.append(normalized)
+    except Exception:  # pragma: no cover - credentials/network dependent
+        return []
+    _ETF_LIST_CACHE[cache_key] = (now, rows)
+    return list(rows)
+
+
 def _live_stock_candidates(query: str, *, client: Any | None = None, limit: int = 8) -> tuple[dict[str, dict[str, Any]], list[str]]:
     candidates: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     qcompact = _compact(query)
-    tokens = [token for token in _tokens(query) if len(token) >= 2]
+    intent_hits = [word for word in PRODUCT_INTENT_WORDS if word in qcompact]
+    name_intent_hits = [word for word in NAME_INTENT_WORDS if word in qcompact]
+    category_intent = any(word in qcompact for word in CATEGORY_INTENT_WORDS)
+    # 카테고리어(etf/etn)는 타입 표시일 뿐이라 토큰에서 제외. 1글자 주제어(금/은)는 자금/금융/은행 등과
+    # 오매칭이 심해 제외하고, 사용자는 '금현물'/'골드'처럼 2자 이상으로 검색한다.
+    tokens = [token for token in _tokens(query) if len(token) >= 2 and _compact(token) not in CATEGORY_INTENT_WORDS]
+    synonym_terms = [INTENT_SYNONYMS[a] for a in INTENT_SYNONYMS if a in qcompact]
     try:
         stock_rows = fetch_kiwoom_stock_list(client)
     except Exception as exc:  # pragma: no cover - credentials/network dependent
         return candidates, [f"Kiwoom 종목목록 조회 실패: {type(exc).__name__}: {exc}"]
 
-    for row in stock_rows:
+    # 인버스/레버리지/ETF/ETN 검색 의도일 때만 ETF 목록을 후보에 추가한다(일반 검색엔 영향 없음).
+    product_rows = list(stock_rows)
+    if intent_hits:
+        product_rows.extend(fetch_kiwoom_etf_list(client))
+
+    for row in product_rows:
         code = str(row.get("code") or "")
         name = str(row.get("name") or "")
         ncompact = _compact(name)
+        market = str(row.get("market") or "")
+        source = "kiwoom_etf_list" if market == "ETF" else "kiwoom_stock_list"
         matched = ""
         score = 0
         if code and code in qcompact:
@@ -249,27 +314,51 @@ def _live_stock_candidates(query: str, *, client: Any | None = None, limit: int 
             matched = name
             score = 150
         elif ncompact and ncompact in qcompact:
-            if len(ncompact) <= 2 and ncompact not in {_compact(token) for token in tokens}:
+            # 이름이 쿼리 전체이거나 '온전한 토큰'과 일치할 때만 강매칭. 토큰 내부 부분문자열
+            # (예: '이닉스'⊂'하이닉스')은 여기서 제외하고 아래 토큰 루프에서 약하게만 잡는다.
+            token_set = {_compact(token) for token in tokens}
+            if ncompact != qcompact and ncompact not in token_set:
                 continue
             matched = name
             score = 122 + min(len(ncompact), 20)
         else:
+            matched_tokens = 0
             for token in tokens:
                 tcompact = _compact(token)
+                # 카테고리어(etf/etn)는 타입 표시일 뿐 → 이름 매칭에서 제외(오매칭 방지).
+                if tcompact in CATEGORY_INTENT_WORDS:
+                    continue
                 if ncompact and len(ncompact) <= 2 and ncompact in tcompact and ncompact != tcompact:
                     continue
                 if tcompact and (tcompact in ncompact or ncompact in tcompact):
                     matched = token
                     score = max(score, 75 + min(len(tcompact), 20))
+                    matched_tokens += 1
+            # 여러 토큰을 동시에 만족하면(예: '하이닉스'+'인버스') 기초자산·광역상품보다 확실히 위로.
+            if matched_tokens >= 2:
+                score += 20 * (matched_tokens - 1)
+        # 별칭 확장(곱버스 = 인버스 2X 등): 확장어를 모두 포함한 상품명에 점수.
+        if synonym_terms and any(all(term in ncompact for term in terms) for terms in synonym_terms):
+            matched = matched or name
+            score = max(score, 120)
+        # 이름에 실제로 나오는 의도어(인버스/레버리지/곱버스)가 이름에도 있으면 기초자산보다 위로.
+        if score and name_intent_hits and any(word in ncompact for word in name_intent_hits):
+            score += 45
+        # 카테고리(ETF/ETN) 검색이면 실제 ETF/ETN 상품을 일반 주식보다 위로.
+        if score and category_intent and row.get("product"):
+            score += 30
+        # 동점이면 일반 보통주(6자리 숫자코드)를 파생상품(영숫자코드 ETN/ETF)보다 우선.
+        if score and code.isdigit() and len(code) == 6:
+            score += 3
         if score:
             _add_candidate(
                 candidates,
                 code=code,
                 name=name,
-                source="kiwoom_stock_list",
+                source=source,
                 matched=matched,
                 score=score,
-                market=str(row.get("market") or ""),
+                market=market,
             )
 
     limited = dict(sorted(candidates.items(), key=lambda item: int(item[1].get("score") or 0), reverse=True)[:limit])
@@ -426,12 +515,14 @@ def _call_llm_router(
         "role": "한국 주식 에이전트의 LLM-first 검색 라우터",
         "task": "사용자 자연어와 후보 목록을 해석해서 분석 모드와 종목코드를 결정한다. 후보 목록은 검색 결과일 뿐이고, 최종 선택은 자연어 문맥으로 판단한다. JSON만 출력한다.",
         "decision_guidance": [
-            "사용자가 특정 회사/종목을 물었다고 판단하면 krx_agent_analyze를 선택하고 가장 적절한 6자리 종목코드를 반환한다.",
+            "사용자가 특정 회사/종목을 물었다고 판단하면 krx_agent_analyze를 선택하고 적절한 종목코드를 반환한다.",
+            "symbols에는 반드시 후보 목록(candidates)의 code 값을 '그대로' 넣는다. 코드를 임의로 바꾸지 말 것.",
+            "ETF/ETN 단일종목 상품은 코드에 영문이 포함될 수 있다(예: 0197X0). 이런 코드도 변형 없이 그대로 반환한다.",
             "사용자가 조건에 맞는 종목 발굴·후보군 생성을 요구한다고 판단하면 krx_agent_scan을 선택하고 symbols는 비운다.",
             "정확 종목명, 보통주/우선주 구분, 업종 단서, 사용자의 표현 의도를 함께 고려한다.",
             "후보가 비어 있어도 확신 가능한 상장 종목이면 네 지식으로 판단할 수 있고, 불확실하면 빈 symbols와 간단한 reason을 반환한다.",
         ],
-        "schema": {"mode": "krx_agent_analyze|krx_agent_scan", "symbols": ["005930"], "reason": "짧은 한국어 판단 근거"},
+        "schema": {"mode": "krx_agent_analyze|krx_agent_scan", "symbols": ["005930 또는 0197X0처럼 후보의 code 원형"], "reason": "짧은 한국어 판단 근거"},
         "requested_mode": requested_mode,
         "query": query,
         "candidates": candidates[:8],
@@ -441,6 +532,7 @@ def _call_llm_router(
             command,
             input=json.dumps(prompt, ensure_ascii=False),
             text=True,
+            encoding="utf-8",
             capture_output=True,
             shell=use_shell,
             timeout=timeout,
@@ -469,6 +561,16 @@ def _call_llm_router(
     if mode == "krx_agent_scan":
         symbols = []
     elif symbols:
+        # LLM이 후보에 없는 코드를 만들어내면(예: 영숫자 0197X0를 019790으로 변형) 환각이므로 폐기하고
+        # 결정적 검색 폴백을 쓰게 한다. 후보가 있을 때만 적용(후보가 비면 LLM 지식 판단을 존중).
+        candidate_codes = {str(item.get("code")) for item in (candidates or []) if item.get("code")}
+        if candidate_codes:
+            in_set = [code for code in symbols if code in candidate_codes]
+            if not in_set:
+                if warnings is not None:
+                    warnings.append("LLM 라우터가 후보 밖 코드를 반환해 기본 검색 매칭 사용")
+                return None
+            symbols = in_set
         mode = "krx_agent_analyze"
     return {"mode": mode, "symbols": symbols, "reason": str(data.get("reason") or "LLM 라우터 판단")}
 
@@ -571,6 +673,10 @@ def resolve_search_route(
         symbols = list(dict.fromkeys(llm_decision.get("symbols") or []))
         method = "llm_router"
     else:
+        if not symbols and llm_enabled:
+            fallback_pool = {str(item.get("code") or ""): item for item in candidates if item.get("code")}
+            _merge_candidates(fallback_pool, _alias_candidates(query))
+            candidates = _ranked_candidates(fallback_pool, limit=8)
         symbols = _candidate_symbols(candidates, max_symbols)
         if candidates:
             method = str(candidates[0].get("source") or "search")

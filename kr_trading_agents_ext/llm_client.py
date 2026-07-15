@@ -4,10 +4,22 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, TypeAlias, TypeGuard
 
 from .llm_schemas import LLMOutputError, extract_json_object, validate_llm_payload
+
+FakeResponseFactory: TypeAlias = Callable[[str, str, dict[str, Any]], dict[str, Any]]
+
+
+def _is_fake_response_map(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _is_fake_response_factory(value: object) -> TypeGuard[FakeResponseFactory]:
+    return callable(value)
 
 
 class LLMCallError(RuntimeError):
@@ -32,6 +44,7 @@ class CodexCLIClient(LLMClient):
         cwd: str | Path | None = None,
         timeout_seconds: int = 180,
         use_shell: bool | None = None,
+        cancel_requested: Callable[[], bool] | None = None,
     ) -> None:
         self.command = command
         self.model = model or os.environ.get("KR_TRADING_AGENTS_LLM_MODEL") or "gpt-5.5"
@@ -40,6 +53,9 @@ class CodexCLIClient(LLMClient):
         self.cwd = Path(cwd) if cwd else Path(__file__).resolve().parents[1]
         self.timeout_seconds = timeout_seconds
         self.use_shell = use_shell
+        self.cancel_requested = cancel_requested
+        self._process_lock = threading.RLock()
+        self._processes: set[subprocess.Popen[str]] = set()
 
     @classmethod
     def from_env(cls) -> "CodexCLIClient":
@@ -77,29 +93,79 @@ class CodexCLIClient(LLMClient):
             return subprocess.list2cmdline(command), True
         return command, False
 
+    def cancel(self) -> None:
+        with self._process_lock:
+            processes = list(self._processes)
+        for process in processes:
+            self._terminate_process(process)
+
+    def _is_cancel_requested(self) -> bool:
+        return bool(self.cancel_requested and self.cancel_requested())
+
+    def _register_process(self, process: subprocess.Popen[str]) -> None:
+        with self._process_lock:
+            self._processes.add(process)
+
+    def _unregister_process(self, process: subprocess.Popen[str]) -> None:
+        with self._process_lock:
+            self._processes.discard(process)
+
+    def _terminate_process(self, process: subprocess.Popen[str]) -> None:
+        if process.poll() is not None:
+            return
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+            except OSError:
+                process.kill()
+            return
+        process.terminate()
+
     def invoke_json(self, *, agent: str, prompt: str, schema: dict[str, Any], timeout: int | None = None) -> dict[str, Any]:
         schema_file = tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=f".{agent}.schema.json", delete=False)
         try:
             json.dump(schema, schema_file, ensure_ascii=False)
             schema_file.close()
             command, use_shell = self._build_command(schema_file.name)
+            if self._is_cancel_requested():
+                raise LLMCallError(f"{agent}: LLM 호출 취소됨")
             try:
-                completed = subprocess.run(
+                creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+                process = subprocess.Popen(
                     command,
-                    input=prompt,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
+                    encoding="utf-8",
                     shell=use_shell,
-                    capture_output=True,
-                    timeout=timeout or self.timeout_seconds,
-                    check=False,
                     cwd=str(self.cwd),
+                    creationflags=creationflags,
                 )
+                self._register_process(process)
+                try:
+                    output, stderr = process.communicate(input=prompt, timeout=timeout or self.timeout_seconds)
+                except subprocess.TimeoutExpired as exc:
+                    self._terminate_process(process)
+                    raise LLMCallError(f"{agent}: LLM timeout: 호출 시간이 초과되었습니다.") from exc
+                finally:
+                    self._unregister_process(process)
+            except LLMCallError:
+                raise
             except Exception as exc:  # pragma: no cover - 외부 CLI 의존
                 raise LLMCallError(f"{agent}: LLM 실행 실패: {type(exc).__name__}: {exc}") from exc
-            output = (completed.stdout or "").strip()
-            if completed.returncode != 0:
-                err = (completed.stderr or output or "").strip()
-                raise LLMCallError(f"{agent}: LLM returncode={completed.returncode}: {err[:800]}")
+            if self._is_cancel_requested():
+                raise LLMCallError(f"{agent}: LLM 호출 취소됨")
+            output = (output or "").strip()
+            if process.returncode != 0:
+                err = (stderr or output or "").strip()
+                raise LLMCallError(f"{agent}: LLM returncode={process.returncode}: {err[:800]}")
             data = extract_json_object(output)
             if not data:
                 raise LLMCallError(f"{agent}: JSON object를 찾지 못함: {output[:500]}")
@@ -117,16 +183,26 @@ class CodexCLIClient(LLMClient):
 class FakeLLMClient(LLMClient):
     """테스트용 deterministic client. 실제 운영 경로에서는 사용하지 않는다."""
 
-    def __init__(self, responses: Mapping[str, Any] | Callable[[str, str, dict[str, Any]], dict[str, Any]]) -> None:
-        self.responses = responses
+    _responder: FakeResponseFactory | None
+    _responses: dict[str, Any]
+
+    def __init__(self, responses: dict[str, Any] | FakeResponseFactory) -> None:
+        self._responses = {}
+        if _is_fake_response_map(responses):
+            self._responder = None
+            self._responses.update(responses)
+        elif _is_fake_response_factory(responses):
+            self._responder = responses
+        else:
+            raise TypeError("FakeLLMClient responses must be a dict or callable")
         self.calls: list[str] = []
 
     def invoke_json(self, *, agent: str, prompt: str, schema: dict[str, Any], timeout: int | None = None) -> dict[str, Any]:
         self.calls.append(agent)
-        if callable(self.responses):
-            data = self.responses(agent, prompt, schema)
+        if self._responder is not None:
+            data = self._responder(agent, prompt, schema)
         else:
-            raw = self.responses[agent]
+            raw = self._responses[agent]
             if isinstance(raw, list):
                 if not raw:
                     raise LLMCallError(f"{agent}: fake response exhausted")

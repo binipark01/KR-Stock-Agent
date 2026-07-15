@@ -1,0 +1,12 @@
+from __future__ import annotations
+
+from .prompts_core import COMMON_SYSTEM_RULES, CORE_AGENT_SYSTEM_PROMPTS
+from .prompts_research import RESEARCH_AGENT_SYSTEM_PROMPTS
+from .prompts_strategy import STRATEGY_AGENT_SYSTEM_PROMPTS
+
+AGENT_SYSTEM_PROMPTS: dict[str, list[str]] = {
+    **CORE_AGENT_SYSTEM_PROMPTS,
+    **RESEARCH_AGENT_SYSTEM_PROMPTS,
+    **STRATEGY_AGENT_SYSTEM_PROMPTS,
+}
+SYSTEM_RULES = COMMON_SYSTEM_RULES

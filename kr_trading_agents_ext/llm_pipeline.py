@@ -21,7 +21,7 @@ from .llm_agents import (
     run_trader,
 )
 from .llm_client import LLMCallError, LLMClient, build_default_llm_client
-from .llm_agents.common import build_prompt
+from .llm_agents.common import build_prompt, has_sensitive_text
 from .llm_schemas import LLMOutputError, SCAN_SCHEMA, claim_text, verdict_to_korean
 from .schemas import AnalysisConfig, EvidenceBundle
 
@@ -171,6 +171,8 @@ def _public_llm_error(error: str) -> str:
     if not text:
         return "LLM 호출이 중단되었습니다."
     lowered = text.lower()
+    if has_sensitive_text(text):
+        return "LLM 호출이 중단되었습니다."
     if "timeout" in lowered:
         return "LLM 호출 시간이 초과되었습니다."
     if "returncode" in lowered or "openai codex" in lowered or "session id" in lowered:
@@ -254,6 +256,10 @@ def _trader_unavailable(error: str) -> dict[str, Any]:
         "target_logic": "판단 보류",
         "position_size_logic": "판단 보류",
         "not_order_instruction": True,
+        "no_position_gate": {
+            "triggered": True,
+            "reasons": ["LLM 시나리오 생성 실패"],
+        },
         "error": _public_llm_error(error),
     }
 
@@ -336,6 +342,24 @@ def strategy_rows(strategy_table: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return rows
+
+
+def _reason_text(gate: Mapping[str, Any]) -> str:
+    reasons = gate.get("reasons")
+    if not isinstance(reasons, list):
+        return "사유 없음"
+    text = ", ".join(str(item).strip() for item in reasons if str(item).strip())
+    return text or "사유 없음"
+
+
+def _market_gate(result: dict[str, Any]) -> dict[str, Any] | None:
+    for report in result.get("analyst_reports") or []:
+        if not isinstance(report, dict):
+            continue
+        gate = report.get("market_gate")
+        if report.get("agent") == "market_analyst" and isinstance(gate, dict):
+            return gate
+    return None
 
 
 def strategy_group_label(name: str) -> str:
@@ -426,6 +450,13 @@ def llm_result_to_markdown(result: dict[str, Any]) -> str:
         confidence_text = f"{confidence:.2f}" if isinstance(confidence, (int, float)) else "-"
         lines.append(f"| {report.get('agent')} | {report.get('stance')} | {confidence_text} | {str(report.get('summary') or '').replace('|', '/')} |")
 
+    market_gate = _market_gate(result)
+    if market_gate is not None:
+        lines.append("")
+        lines.append("## 시황 게이트")
+        lines.append(f"- 상태: {market_gate.get('state', 'unknown')}")
+        lines.append(f"- 사유: {_reason_text(market_gate)}")
+
     lines.append("")
     lines.append("## 관련주 맵")
     related_stocks = result.get("related_stocks") or []
@@ -467,6 +498,10 @@ def llm_result_to_markdown(result: dict[str, Any]) -> str:
     lines.append(f"- Stop: {trader.get('stop_loss', '-')}")
     lines.append(f"- Target: {trader.get('target_logic', '-')}")
     lines.append(f"- Position: {trader.get('position_size_logic', '-')}")
+    no_position_gate = trader.get("no_position_gate")
+    if isinstance(no_position_gate, dict):
+        gate_state = "발동" if no_position_gate.get("triggered") else "미발동"
+        lines.append(f"- 무포지션 게이트: {gate_state} / {_reason_text(no_position_gate)}")
 
     lines.append("")
     lines.append("## 다음 확인")
@@ -550,8 +585,24 @@ def run_llm_analysis(evidence: EvidenceBundle, config: AnalysisConfig | None = N
             "fundamental_analyst": _safe_task("fundamental_analyst", lambda: run_fundamentals_analyst(client, normalized, feature_hints), lambda error: _analyst_unavailable("fundamental_analyst", error), llm_failures),
         }
         analyst_outputs = _run_named_tasks(analyst_tasks)
-        trace.extend(["market_analyst", "news_sentiment_analyst", "theme_peer_analyst", "strategy_analyst", "fundamental_analyst"])
         strategy_bundle = analyst_outputs["strategy_analyst"]
+        strategy_agents = [str(agent) for agent in strategy_bundle.get("_executed_agents") or [] if str(agent).strip()]
+        strategy_failures = [
+            {"agent": str(item.get("agent") or "strategy_specialist"), "error": _public_llm_error(str(item.get("error") or ""))}
+            for item in strategy_bundle.get("_llm_failures") or []
+            if isinstance(item, dict)
+        ]
+        llm_failures.extend(strategy_failures)
+        trace.extend(
+            [
+                "market_analyst",
+                "news_sentiment_analyst",
+                "theme_peer_analyst",
+                "strategy_analyst",
+                *strategy_agents,
+                "fundamental_analyst",
+            ]
+        )
         theme_peer_bundle = analyst_outputs["theme_peer_analyst"]
         analyst_reports = [
             analyst_outputs["market_analyst"],
@@ -603,9 +654,7 @@ def run_llm_analysis(evidence: EvidenceBundle, config: AnalysisConfig | None = N
         _normalize_final_rating(portfolio)
         trace.append("portfolio_manager")
 
-        # Portfolio가 전략표를 축약하면 strategy analyst의 표를 유지한다.
-        if not portfolio.get("strategy_table"):
-            portfolio["strategy_table"] = strategy_table
+        portfolio["strategy_table"] = strategy_table
         agent_sections = _build_agent_sections(analyst_reports)
         debate = {"bull": bull, "bear": bear, "research_manager": research}
         return {

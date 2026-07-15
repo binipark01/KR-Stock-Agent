@@ -9,10 +9,11 @@ from src.main import build_response
 from src.request_modes import infer_mode
 from kr_trading_agents_ext.adapters import build_evidence_from_sources, evidence_from_json
 from kr_trading_agents_ext.evidence_normalizer import normalize_evidence
+from kr_trading_agents_ext.llm_pipeline import llm_result_to_markdown, strategy_rows
 from kr_trading_agents_ext.mode_adapter import _llm_client_from_payload
 from kr_trading_agents_ext.pipeline import run_analysis
 from kr_trading_agents_ext.llm_client import FakeLLMClient
-from kr_trading_agents_ext.tests.test_llm_pipeline import fake_responses
+from kr_trading_agents_ext.tests.llm_fixtures import fake_responses
 from kr_trading_agents_ext.storage import load_cached_result, save_result
 
 
@@ -73,12 +74,39 @@ class KrTradingAgentsExtIntegrationTests(unittest.TestCase):
         self.assertEqual(payload["llm_trading_agents_result"]["status"], "ok")
         self.assertEqual(payload["llm_trading_agents_result"]["related_stocks"][0]["symbol"], "000660")
         self.assertIn("llm_theme_peer_analyst", payload["features"])
-        self.assertEqual(payload["short_term_rule_summary"][0]["score"], "0.64")
+        market_report = payload["llm_trading_agents_result"]["analyst_reports"][0]
+        self.assertEqual(market_report["market_gate"]["state"], "neutral")
+        self.assertTrue(market_report["market_gate"]["reasons"])
+        self.assertFalse(payload["llm_trading_agents_result"]["trader_scenario"]["no_position_gate"]["triggered"])
+        self.assertIn("시황 게이트", "\n".join(payload["focus"]))
+        self.assertIn("무포지션 게이트", payload["markdown"])
+        strategy_rows = {row["name"]: row for row in payload["short_term_rule_summary"]}
+        self.assertEqual(len(strategy_rows), 9)
+        self.assertNotIn("포지션 관리 및 금지 매매", strategy_rows)
+        self.assertIn("종가베팅 매매", strategy_rows)
+        self.assertIn("시가 베팅 및 오전장 매매", strategy_rows)
+        self.assertEqual(strategy_rows["돌파 매매"]["score"], "0.64")
         self.assertIn("KR LLM TradingAgents", payload["markdown"])
+
+    def test_legacy_cached_reports_without_new_gate_fields_still_render(self):
+        report_dir = Path(__file__).resolve().parents[1] / "data" / "reports" / "kr_trading_agents_ext"
+        report_paths = sorted(report_dir.glob("*.json"))
+
+        self.assertTrue(report_paths)
+        for path in report_paths:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            table = (data.get("portfolio_decision") or {}).get("strategy_table") or data.get("strategy_table") or []
+            rows = strategy_rows(table)
+            markdown = llm_result_to_markdown(data)
+
+            self.assertIsInstance(rows, list)
+            self.assertIn("KR LLM TradingAgents", markdown)
 
     def test_payload_llm_model_builds_codex_client_override(self):
         client = _llm_client_from_payload({"llm_model": "gpt-5.3-codex-spark", "llm_reasoning_effort": "medium"}, {})
 
+        if client is None:
+            self.fail("llm client should be created")
         self.assertEqual(client.model, "gpt-5.3-codex-spark")
         self.assertEqual(client.reasoning_effort, "medium")
 
@@ -248,7 +276,8 @@ class KrTradingAgentsExtIntegrationTests(unittest.TestCase):
             self.assertTrue(Path(paths["json"]).exists())
             self.assertTrue(Path(paths["markdown"]).exists())
             cached = load_cached_result("005930", as_of_date="2026-05-27", horizon="swing", report_dir=tmp)
-            self.assertIsNotNone(cached)
+            if cached is None:
+                self.fail("cached result should exist")
             self.assertEqual(cached["evidence"]["symbol"], "005930")
 
 

@@ -1,8 +1,17 @@
 Docs for KR Stock Agent.
 
-- [시세 초입 매매 기법 정리](market_opening_strategy.md)
-- [종가베팅 매매 기준](closing_bet_strategy.md)
-- [수급 매매 기준](supply_demand_trading_strategy.md)
-- [돌파 매매 기준](breakout_trading_strategy.md)
-- [짝꿍 매매 기준](pair_scalping_strategy.md)
-- [동시호가 매매 기준](closing_auction_strategy.md)
+## 매매기법 문서
+
+- [종가베팅 매매](종가베팅_매매.md)
+- [시세 초입 매매](시세_초입_매매.md)
+- [수급 매매](수급_매매.md)
+- [돌파 매매](돌파_매매.md)
+- [짝꿍 매매](짝꿍_매매.md)
+- [동시호가 매매](동시호가_매매.md)
+- [특수 이벤트 및 상황별 매매](특수_이벤트_상황별_매매.md)
+- [시가 베팅 및 오전장 매매](시가_베팅_오전장_매매.md)
+- [투매 잡기 및 해지 테마 매매](투매_잡기_해지_테마_매매.md)
+
+## 리스크/운영 문서
+
+- [포지션 관리 및 금지 매매](포지션_관리_금지_매매.md)

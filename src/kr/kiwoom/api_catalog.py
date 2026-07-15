@@ -324,7 +324,15 @@ KIWOOM_TRS: dict[str, KiwoomTR] = {
     # Theme/sector/ETF P0
     "ka90001": _tr("ka90001", "테마그룹별요청", "thme", priority="p0"),
     "ka90002": _tr("ka90002", "테마구성종목요청", "thme", default_body={"theme_grp_cd": ""}, priority="p0"),
-    "ka10051": _tr("ka10051", "업종별투자자순매수요청", "sect", priority="p0"),
+    "ka10051": _tr(
+        "ka10051",
+        "업종별투자자순매수요청",
+        "sect",
+        default_body={"mrkt_tp": "0", "amt_qty_tp": "0", "base_dt": "", "stex_tp": "3"},
+        row_keys=("inds_netprps",),
+        priority="p0",
+        notes="mrkt_tp=0 KOSPI, 1 KOSDAQ. amt_qty_tp=0 금액, 1 수량(천주). stex_tp=1 KRX, 2 NXT, 3 통합. 금액 필드값은 키움 HTS [0797] '금액(억)' 화면과 동일한 '억원' 단위로 그대로 표시한다(추가 환산 금지).",
+    ),
     "ka10010": _tr("ka10010", "업종프로그램요청", "sect", priority="p0"),
     "ka20003": _tr("ka20003", "전업종지수요청", "sect", priority="p0"),
     "ka40004": _tr("ka40004", "ETF전체시세요청", "etf", priority="p0"),

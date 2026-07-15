@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..llm_client import LLMClient
-from ..llm_schemas import ANALYST_SCHEMA, RELATED_STOCK_SCHEMA
+from ..llm_schemas import ANALYST_SCHEMA, MARKET_ANALYST_SCHEMA, RELATED_STOCK_SCHEMA
 from .common import invoke_agent
 
 
@@ -35,7 +35,7 @@ def run_market_analyst(client: LLMClient, normalized: dict[str, Any], feature_hi
                 "after_hours_inputs": domains.get("after_hours"),
             },
         },
-        schema=ANALYST_SCHEMA,
+        schema=MARKET_ANALYST_SCHEMA,
     )
 
 

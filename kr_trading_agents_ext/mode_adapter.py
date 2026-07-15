@@ -83,6 +83,29 @@ def _claim_text(item: Any) -> str:
     return str(item or "").strip()
 
 
+def _gate_reason_text(gate: Mapping[str, Any]) -> str:
+    reasons = gate.get("reasons")
+    if not isinstance(reasons, list):
+        return "사유 없음"
+    text = ", ".join(str(item).strip() for item in reasons if str(item).strip())
+    return text or "사유 없음"
+
+
+def _append_llm_gate_focus(focus: list[str], llm_result: Mapping[str, Any]) -> None:
+    for report in llm_result.get("analyst_reports") or []:
+        if not isinstance(report, Mapping):
+            continue
+        gate = report.get("market_gate")
+        if report.get("agent") == "market_analyst" and isinstance(gate, Mapping):
+            focus.append(f"- 시황 게이트: {gate.get('state', 'unknown')} / {_gate_reason_text(gate)}")
+            break
+    trader = llm_result.get("trader_decision") or llm_result.get("trader_scenario") or {}
+    if isinstance(trader, Mapping) and isinstance(trader.get("no_position_gate"), Mapping):
+        gate = trader["no_position_gate"]
+        state = "발동" if gate.get("triggered") else "미발동"
+        focus.append(f"- 무포지션 게이트: {state} / {_gate_reason_text(gate)}")
+
+
 def _save_llm_result(result: dict[str, Any], markdown: str, *, report_dir: str | Path | None = None, horizon: str | None = None) -> dict[str, str]:
     from .storage import DEFAULT_REPORT_DIR, report_stem
 
@@ -132,6 +155,7 @@ def _short_term_rule_rows(result) -> list[dict[str, Any]]:
                 "verdict": signal_verdict(signal),
                 "score": signal.score,
                 "confidence": signal.confidence,
+                "best_for": getattr(signal, "best_for", ""),
                 "good_reasons": signal.triggers[:4],
                 "bad_or_missing_reasons": signal.risks[:4],
                 "entry": signal.entry,
@@ -273,6 +297,7 @@ def build_agent_response(
         ]
         if not focus[1:]:
             focus.append(decision.get("summary") or "LLM 판단 결과 없음")
+        _append_llm_gate_focus(focus, llm_result)
         response = {
             "agent": "kr-trading-agents-ext",
             "mode": mode,
